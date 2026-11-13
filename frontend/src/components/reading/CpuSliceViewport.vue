@@ -24,6 +24,7 @@ import type { ReadingPreview, ReadingProbe, ReadingVolume, VoxelChange } from '.
 import { maskFileState, maskWorkingSource, branchMaskFileHistory, undoMaskFileOperation, redoMaskFileOperation } from '../../utils/reading/maskFiles'
 import { movingMaskIds, translateMask } from '../../utils/reading/maskTranslation'
 import { slicePhysicalPosition, sliceProbeSample, nativeToDisplay, displayToNative } from '../../utils/reading/spatialNavigation'
+import { headToFootAxis, headToFootSlice, sliceHeadToFootAxis } from '../../utils/reading/headToFoot'
 
 const props = withDefaults(defineProps<{
   source: ReadingSource | null
@@ -77,6 +78,8 @@ const physicalPosition = computed(() => volume.value && props.orientationVerifie
 const reversed = computed(() => physicalPosition.value?.reversed ?? false)
 const displaySlice = computed(() => nativeToDisplay(sliceIndex.value, volume.value?.originalDimensions[props.sliceAxis] ?? 1, reversed.value))
 const positionText = computed(() => physicalPosition.value ? `${physicalPosition.value.positionLabel}: ${physicalPosition.value.positionMm.toFixed(3)} mm` : `IJK: ${sliceIndex.value}`)
+const headToFootOrder = computed(() => props.orientationVerified && volume.value
+  ? props.source?.image.geometry ? headToFootAxis(props.source.image.geometry) : sliceHeadToFootAxis(volume.value, props.sliceAxis) : undefined)
 const windowCenter = ref(0), windowWidth = ref(1)
 let session: ReadingSession | null = null, controller: AbortController | null = null
 let mounted = false, generation = 0, renderRequest = 0, sliceTimer = 0
@@ -100,11 +103,13 @@ function publishProbe() {
   const local = hoverPoint ? imagePoint(...hoverPoint) : axes.map((axis, index) =>
     (crosshair.value?.[axis] ?? (data.originalDimensions[axis] - 1) / 2) / strides[index]) as [number, number]
   if (!local) return
+  const sample = sliceProbeSample(data, props.sliceAxis, local), order = headToFootOrder.value
   emit('probe', { sourceId: source.id, planeTitle: geometry.value!.title, axis: props.sliceAxis,
-    ...sliceProbeSample(data, props.sliceAxis, local), spacing: position.spacing,
+    ...sample, spacing: position.spacing,
     positionLabel: position.positionLabel, positionMm: position.positionMm,
     windowCenter: windowCenter.value, windowWidth: windowWidth.value, frameIndex: currentFrame.value,
-    hovered: hoverPoint !== null })
+    hovered: hoverPoint !== null, headToFootAxis: order?.axis,
+    headToFoot: sample.inside && order ? headToFootSlice(sample.ijk[order.axis], order) : null })
 }
 function requestProbe() {
   if (!mounted || probeRequest) return

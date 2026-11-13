@@ -11,6 +11,7 @@ import json
 
 import nibabel as nib
 import numpy as np
+from pds_image_standardizer import head_to_foot_order
 
 CONTRACT_VERSION = 'canonical-lpi-mm-v3'
 RAS_TO_LPS = np.diag([-1., -1., 1., 1.])
@@ -43,6 +44,7 @@ def describe_image(image, reference_id: str = '') -> dict:
     for name, world_axis, wanted_sign in [('axial', 2, -1), ('coronal', 1, 1), ('sagittal', 0, 1)]:
         axis = assignment[world_axis]
         axes[name] = {'axis': axis, 'reverse': bool(direction[world_axis, axis] * wanted_sign < 0), 'count': shape[axis]}
+    head_to_foot = head_to_foot_order(shape, affine, axis=axes['axial']['axis'])
     signature = json.dumps({'shape': shape, 'affine_lps': np.round(affine, 7).tolist()}, separators=(',', ':'))
     canonical = not issues and unit == 'mm' and tuple(nib.aff2axcodes(image.affine)) == ('L', 'P', 'I')
     return {'contract_version': CONTRACT_VERSION if canonical else 'native-lps-mm-v2',
@@ -50,7 +52,7 @@ def describe_image(image, reference_id: str = '') -> dict:
             'grid_id': sha256(signature.encode()).hexdigest()[:32],
             'shape': shape, 'affine_lps': affine.tolist(), 'spacing_mm': spacing.tolist(),
             'origin_lps': affine[:3, 3].tolist(), 'direction_lps': direction.ravel().tolist(),
-            'anatomical_axes': axes, 'spatial_verified': not issues, 'issues': issues,
+            'anatomical_axes': axes, 'head_to_foot': head_to_foot, 'spatial_verified': not issues, 'issues': issues,
             'reference_id': reference_id, 'source_units': unit,
             'selected_affine': 'sform' if int(scode) else 'qform' if int(qcode) else 'unspecified',
             'sform_code': int(scode), 'qform_code': int(qcode)}
@@ -75,21 +77,30 @@ def validate_range(selected: dict, geometry: dict, *, require_grid=True) -> dict
     if (require_grid and not grid_id) or (grid_id and grid_id != geometry['grid_id']):
         raise ValueError('影像网格已变化或范围缺少空间标识，请重新看图选择范围')
     axis = selected.get('axis', 2)
-    if axis != geometry['anatomical_axes']['axial']['axis']:
+    affine = np.asarray(geometry['affine_lps'])
+    # Recompute from the matrix at this boundary; stale/display labels never
+    # override the physical grid actually submitted to the model.
+    order = head_to_foot_order(geometry['shape'], affine)
+    if axis != order['axis']:
         raise ValueError('所选范围不是该影像的轴向切片，请重新看图选择')
     start, end = selected['start'], selected['end']
     if not 0 <= start <= end < geometry['shape'][axis]:
         raise ValueError('范围超出当前影像切片数量')
-    affine = np.asarray(geometry['affine_lps'])
     normal = affine[:3, axis] / np.linalg.norm(affine[:3, axis])
     center = (np.array(geometry['shape'], dtype=float) - 1) / 2
     planes = []
     for position in [start - .5, end + .5]:
         index = center.copy(); index[axis] = position
         planes.append((affine @ np.append(index, 1))[:3].tolist())
+    first, last = ((order['count'] - end, order['count'] - start) if order['reverse'] else (start + 1, end + 1))
+    display = {'start': first, 'end': last, 'index_base': 1, 'order': 'head_to_foot',
+        'first_center_z_mm': order['first_center_z_mm'] + (first - 1) * order['step_z_mm'],
+        'last_center_z_mm': order['first_center_z_mm'] + (last - 1) * order['step_z_mm']}
     return {**selected, 'axis': axis, 'grid_id': geometry['grid_id'],
             'contract_version': CONTRACT_VERSION, 'end_inclusive': True,
-            'boundary_centers_lps_mm': planes, 'normal_lps': normal.tolist()}
+            'boundary_centers_lps_mm': planes, 'normal_lps': normal.tolist(),
+            'head_to_foot_range': display,
+            'boundary_z_mm': sorted([point[2] for point in planes], reverse=True)}
 
 
 def native_crop(image, selected: tuple[int, int], axis: int = 2):

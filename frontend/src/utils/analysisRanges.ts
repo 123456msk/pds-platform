@@ -1,12 +1,20 @@
 import type { ReadingGeometry } from '../api/reading'
+import { headToFootAxis } from './reading/headToFoot'
 
-/** Native indices are zero based. Displayed anatomical slice numbers are one based. */
-export interface NativeAnalysisRange { start: number; end: number; axis?: number; grid_id?: string }
+/** Native indices are zero based. Displayed ranges use patient-Z head-to-foot ordinals. */
+export interface NativeAnalysisRange {
+  start: number
+  end: number
+  axis?: number
+  grid_id?: string
+  head_to_foot_range?: { start: number; end: number; index_base: 1; order: 'head_to_foot'; first_center_z_mm?: number; last_center_z_mm?: number }
+  boundary_z_mm?: [number, number]
+}
 export interface DisplayAnalysisRange { start: number; end: number }
 export interface AnalysisAxis { axis: 0 | 1 | 2; reverse: boolean; count: number }
 
 export function analysisAxis(geometry?: ReadingGeometry): AnalysisAxis | undefined {
-  const value = geometry?.anatomical_axes?.axial as Partial<AnalysisAxis> | undefined
+  const value = headToFootAxis(geometry)
   if (!geometry?.spatial_verified || !geometry.grid_id || !value || ![0, 1, 2].includes(value.axis ?? -1)
     || typeof value.reverse !== 'boolean' || !Number.isInteger(value.count) || (value.count ?? 0) < 1
     || geometry.shape[value.axis!] !== value.count) return undefined

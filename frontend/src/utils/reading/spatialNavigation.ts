@@ -2,17 +2,8 @@ import type { ReadingSource } from '../../api/reading'
 import type { ReadingVolume, Vec3 } from './types'
 import { externalGeometry, type ExternalGeometry } from './externalMasks'
 
-export type NativeAxis = 0 | 1 | 2
-export type AnatomicalAxes = [NativeAxis, NativeAxis, NativeAxis]
-
-/** One-to-one native axes for sagittal, coronal and axial planes. Never reorder pixels. */
-export function anatomicalAxes(direction: readonly number[]): AnatomicalAxes {
-  const permutations: AnatomicalAxes[] = [[0,1,2],[0,2,1],[1,0,2],[1,2,0],[2,0,1],[2,1,0]]
-  return permutations.reduce((best, candidate) => {
-    const score = (axes: AnatomicalAxes) => axes.reduce<number>((sum, native, physical) => sum + Math.abs(direction[native * 3 + physical] ?? 0), 0)
-    return score(candidate) > score(best) ? candidate : best
-  })
-}
+import type { NativeAxis } from './anatomicalAxes'
+export { anatomicalAxes, type AnatomicalAxes, type NativeAxis } from './anatomicalAxes'
 
 /** Slicer's radiological slice offsets increase toward S, A and L respectively. */
 export function slicePhysicalPosition(data: ReadingVolume) {

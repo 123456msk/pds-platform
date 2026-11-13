@@ -59,7 +59,7 @@ onBeforeUnmount(() => { version++ })
       <Viewport v-if="source" ref="viewport" :source="source" layout="axial" tool="navigate" :zone="1" :brush-size="5" :opacity="opacity" :visible-zones="zones" :visible-mask-ids="visibleMasks" :show-grid="false" :color-map="source.kind === 'pet' ? 'pet-hot' : 'grayscale'" @ready="loaded" @position="position" @probe="probe = $event" @error="error = $event; ready = false" />
     </div>
     <div class="sliders">
-      <div class="slice-number"><label>标准层序</label><ElInputNumber v-if="ready" :model-value="index" :min="1" :max="total" :controls="false" @update:model-value="jump" /><span v-else>—</span><span>/ {{ total }}</span><span v-if="originalSlice">原始层号 {{ originalSlice.instance }}</span></div>
+      <div class="slice-number"><label>从头到脚层序</label><ElInputNumber v-if="ready" :model-value="index" :min="1" :max="total" :controls="false" @update:model-value="jump" /><span v-else>—</span><span>/ {{ total }}</span><span v-if="originalSlice">原始层号 {{ originalSlice.instance }}</span></div>
       <div><label>Mask 透明度</label><ElSlider v-model="opacity" :min="0" :max="1" :step=".05" /></div>
     </div>
   </div>

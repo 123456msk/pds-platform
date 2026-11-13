@@ -58,6 +58,39 @@ def _geometry(image):
     return shape, affine, unit, int(scode), int(qcode)
 
 
+def head_to_foot_order(shape, affine_mm, *, axis=None) -> dict:
+    """Describe one-based slice order using patient-space Z, without voxels.
+
+    RAS and LPS share the same superior-positive Z coordinate. Oblique slices
+    retain their complete affine; their centres establish the head/foot order.
+    A descriptor is constant-size even for very large/4D volumes.
+    """
+    shape = tuple(int(value) for value in shape[:3])
+    affine = np.asarray(affine_mm, dtype=np.float64)
+    if len(shape) != 3 or any(value < 1 for value in shape) or affine.shape != (4, 4) or not np.isfinite(affine).all():
+        raise StandardizationError('Invalid geometry for patient Z slice ordering')
+    if axis is None:
+        orientation = io_orientation(affine)
+        candidates = np.flatnonzero(orientation[:, 0] == 2)
+        if len(candidates) != 1:
+            raise StandardizationError('Cannot determine the superior/inferior voxel axis')
+        axis = int(candidates[0])
+    if axis not in (0, 1, 2):
+        raise StandardizationError('Invalid superior/inferior voxel axis')
+    delta = float(affine[2, axis])
+    if abs(delta) <= max(1e-12, np.linalg.norm(affine[:3, axis]) * 1e-9):
+        raise StandardizationError('Slice centres do not establish a monotonic patient Z order')
+    count, reverse = shape[axis], delta > 0
+    center = (np.asarray(shape, dtype=np.float64) - 1) / 2
+    center[axis] = count - 1 if reverse else 0
+    first = float((affine @ np.append(center, 1))[2])
+    step = -abs(delta)
+    return {'axis': axis, 'reverse': bool(reverse), 'count': count, 'index_base': 1,
+        'coordinate': 'patient_z_mm', 'order': 'descending', 'reference': 'slice_center',
+        'first_center_z_mm': first, 'last_center_z_mm': first + step * (count - 1),
+        'step_z_mm': step}
+
+
 def describe_transform(image) -> dict:
     """Header-only signed permutation with index transforms in both directions."""
     shape, affine, unit, scode, qcode = _geometry(image)
@@ -67,6 +100,9 @@ def describe_transform(image) -> dict:
     standard_affine = affine @ standard_to_native
     axes = np.argsort(orientation[:, 0]).astype(int)
     standard_shape = [shape[axis] for axis in axes] + list(shape[3:])
+    head_to_foot = head_to_foot_order(standard_shape, standard_affine, axis=2)
+    if head_to_foot['reverse']:
+        raise StandardizationError('Canonical slice axis must run from head to feet in patient Z')
     return {
         'contract_version': CONTRACT_VERSION, 'target_axcodes': list(TARGET_AXCODES),
         'original_axcodes': list(nib.aff2axcodes(affine)), 'original_shape': list(shape),
@@ -79,6 +115,7 @@ def describe_transform(image) -> dict:
         'native_to_standard_index': native_to_standard.tolist(),
         'voxel_values': 'scaled_values_preserved', 'interpolation': 'none',
         'obliquity_preserved': True, 'trailing_dimensions_preserved': True,
+        'head_to_foot': head_to_foot,
     }
 
 
@@ -118,6 +155,9 @@ def canonicalize_image(image, *, checkpoint=lambda: None):
     result.header.set_slope_inter(1., 0.)
     if tuple(nib.aff2axcodes(result.affine)) != TARGET_AXCODES:
         raise StandardizationError('Failed to establish the requested LPI axes')
+    transform['head_to_foot'] = head_to_foot_order(result.shape, result.affine, axis=2)
+    if transform['head_to_foot']['reverse']:
+        raise StandardizationError('Output slice axis does not descend along patient Z')
     return result, transform
 
 

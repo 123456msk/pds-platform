@@ -15,7 +15,7 @@ import warnings
 import nibabel as nib
 import numpy as np
 
-from .core import CONTRACT_VERSION, StandardizationError, describe_transform, sha256_file, standardize_nifti, verify_same_grid
+from .core import CONTRACT_VERSION, TARGET_AXCODES, StandardizationError, describe_transform, head_to_foot_order, sha256_file, standardize_nifti, verify_same_grid
 from .dicom import dicom_layout, identify_dicom, standardize_dicom, enrich_source_slices
 
 
@@ -53,6 +53,20 @@ def _complete(path, source_hash):
         return metadata.get('contract_version') == CONTRACT_VERSION and metadata.get('source_sha256') == source_hash and metadata.get('output_sha256') == sha256_file(path)
     except (ValueError, OSError):
         return False
+
+
+def _refresh_order(path: Path, metadata: dict) -> bool:
+    """Upgrade an already verified output sidecar without rewriting pixels."""
+    image = nib.load(path)
+    transform = describe_transform(image)
+    if transform['original_axcodes'] != list(TARGET_AXCODES) or transform['original_units'] != 'mm':
+        raise StandardizationError('Completed output is not the canonical LPI/mm image recorded by its sidecar')
+    order = head_to_foot_order(image.shape, image.affine, axis=2)
+    if order['reverse']:
+        raise StandardizationError('Completed output slice order does not descend along patient Z')
+    changed = metadata.get('head_to_foot') != order
+    metadata['head_to_foot'] = order
+    return changed
 
 
 def discover(source: Path):
@@ -128,14 +142,14 @@ def main(argv=None):
                 else:
                     fingerprint = sha256_file(paths[0]) if kind == 'nifti' else _fingerprint(paths)
                     if _complete(target, fingerprint):
-                        refreshed = False
+                        metadata = json.loads(_sidecar(target).read_text(encoding='utf-8'))
+                        refreshed = _refresh_order(target, metadata)
                         if kind == 'dicom':
-                            metadata = json.loads(_sidecar(target).read_text(encoding='utf-8'))
-                            refreshed = enrich_source_slices(metadata, [frame.header for frames, _ in volumes for frame in frames])
-                            if refreshed:
-                                _json(_sidecar(target), metadata)
+                            refreshed = enrich_source_slices(metadata, [frame.header for frames, _ in volumes for frame in frames]) or refreshed
+                        if refreshed:
+                            _json(_sidecar(target), metadata)
                         item.update(status='skipped', metadata_updated=refreshed,
-                            reason='已补齐原始 DICOM 层号；影像哈希一致' if refreshed else '已处理且输入/输出哈希一致')
+                            reason='已补齐头脚层序或原始层号；影像哈希一致' if refreshed else '已处理且输入/输出哈希一致')
                     else:
                         metadata = (standardize_nifti(paths[0], target, overwrite=args.overwrite_derived) if kind == 'nifti'
                             else standardize_dicom(paths, target, overwrite=args.overwrite_derived))

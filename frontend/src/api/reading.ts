@@ -10,6 +10,18 @@ export interface ReadingSliceProvenance {
     frame_numbers?: (number | null)[]
   }[]
 }
+export interface ReadingHeadToFoot {
+  axis: 0 | 1 | 2
+  reverse: boolean
+  count: number
+  index_base: 1
+  coordinate: 'patient_z_mm'
+  order: 'descending'
+  reference: 'slice_center'
+  first_center_z_mm: number
+  last_center_z_mm: number
+  step_z_mm: number
+}
 export interface ReadingGeometry {
   contract_version?: string
   canonical_orientation?: string
@@ -23,6 +35,7 @@ export interface ReadingGeometry {
   reference_id?: string
   to_reference_lps?: number[][]
   frame_of_reference_uid?: string
+  head_to_foot?: ReadingHeadToFoot
   anatomical_axes?: Record<'axial' | 'coronal' | 'sagittal', { axis: 0 | 1 | 2; reverse: boolean; count: number }>
 }
 export interface ReadingImage {

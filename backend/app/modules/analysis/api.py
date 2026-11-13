@@ -29,6 +29,20 @@ def job_view(job: AnalysisJob) -> dict:
         if value['phase'] != 'segmentation' and isinstance(actual, (list, tuple)) and len(actual) == 2:
             key = f'{kind}_range'
             value['ranges'][key] = {**(value['ranges'].get(key) or {}), 'start': actual[0], 'end': actual[1]}
+    # Derive display ordinals from this task's own immutable input geometry.
+    # A later upload/classification must never reinterpret a historical ROI.
+    from app.modules.imaging.spatial import validate_range
+    for kind, key in [('t2w', 'mri_range'), ('ct', 'ct_range')]:
+        chosen = value['ranges'].get(key)
+        geometry = (job.input_snapshot.get('series', {}).get(kind, {}).get('model_input_metadata') or {}).get('geometry')
+        if chosen and geometry:
+            try:
+                checked = validate_range(chosen, geometry, require_grid=False)
+                value['ranges'][key] = {**chosen, **{field: checked[field] for field in
+                    ('axis', 'grid_id', 'head_to_foot_range', 'boundary_z_mm')}}
+            except (KeyError, TypeError, ValueError):
+                # Unverifiable legacy results remain viewable without invented labels.
+                pass
     return value
 
 

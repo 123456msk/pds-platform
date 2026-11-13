@@ -86,7 +86,7 @@ defineExpose({ open })
     <div class="preview-heading">
       <ElSelect v-if="rows.length > 1" v-model="selected" aria-label="查看序列"><ElOption v-for="row in rows" :key="row.id" :value="row.id" :label="row.series_description || row.series_type" /></ElSelect>
       <strong v-else>{{ current?.series_description || current?.series_type || '暂无可查看影像' }}</strong>
-      <span v-if="choosingRange">范围层序 {{ count ? index : 0 }} / {{ count }}</span><span v-else-if="originalSlice">原始层号 {{ originalSlice.instance }}<template v-if="originalSlice.frame"> · 帧 {{ originalSlice.frame }}</template></span>
+      <div class="preview-position"><span v-if="source && count">从头到脚层序 {{ index }} / {{ count }}</span><span v-if="originalSlice">原始层号 {{ originalSlice.instance }}<template v-if="originalSlice.frame"> · 帧 {{ originalSlice.frame }}</template></span></div>
     </div>
     <ElAlert v-if="error" :title="error" type="warning" :closable="false" />
     <div class="preview-canvas">
@@ -96,14 +96,15 @@ defineExpose({ open })
     </div>
     <div v-if="!source && count" class="fallback-slider"><ElSlider v-model="index" :min="1" :max="Math.max(2, count)" :disabled="count <= 1" :show-tooltip="false" /></div>
     <div v-if="choosingRange" class="range-picker">
-      <div><span>起始层</span><ElInputNumber v-model="start" :min="1" :max="count || undefined" :disabled="!rangeAvailable" controls-position="right" /><ElButton :disabled="loading || !rangeAvailable" @click="start = index">使用当前层</ElButton></div>
-      <div><span>结束层</span><ElInputNumber v-model="end" :min="1" :max="count || undefined" :disabled="!rangeAvailable" controls-position="right" /><ElButton :disabled="loading || !rangeAvailable" @click="end = index">使用当前层</ElButton></div>
-      <p v-if="rangeAvailable">从头侧向足侧选择，包含首尾层。</p><p v-if="start > end" class="range-error">起始层不能大于结束层</p>
+      <div><span>起始层序</span><ElInputNumber v-model="start" :min="1" :max="count || undefined" :disabled="!rangeAvailable" controls-position="right" /><ElButton :disabled="loading || !rangeAvailable" @click="start = index">使用当前层</ElButton></div>
+      <div><span>结束层序</span><ElInputNumber v-model="end" :min="1" :max="count || undefined" :disabled="!rangeAvailable" controls-position="right" /><ElButton :disabled="loading || !rangeAvailable" @click="end = index">使用当前层</ElButton></div>
+      <p v-if="rangeAvailable">按从头到脚层序选择，包含首尾层。</p><p v-if="start > end" class="range-error">起始层序不能大于结束层序</p>
     </div>
     <template #footer><ElButton @click="visible = false">关闭</ElButton><ElButton v-if="choosingRange" type="primary" :disabled="!validRange" @click="useRange">使用此范围</ElButton><ElButton v-else type="primary" :disabled="!source" @click="openWorkspace">进入阅片工作台</ElButton></template>
   </ElDialog>
 </template>
 
 <style scoped>
+.preview-position{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:5px 14px}
 .preview-heading{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:16px}.preview-heading strong{overflow-wrap:anywhere}.preview-heading .el-select{max-width:600px}.preview-heading span{color:#7a879a;font-size:12px;white-space:nowrap}.preview-canvas{margin:16px 0;background:#080f19;border-radius:8px;height:min(55vh,560px);min-height:280px;display:flex;align-items:center;justify-content:center;overflow:hidden;color:#8ba2ba}.preview-canvas img{max-width:100%;max-height:100%;object-fit:contain}.range-picker{display:flex;flex-wrap:wrap;gap:14px 24px}.range-picker>div{display:flex;align-items:center;gap:10px}.range-picker .el-input-number{width:125px}.range-picker p{width:100%;margin:0;font-size:12px;color:#7a879a}.range-picker .range-error{color:#d84646}@media(max-width:600px){.preview-heading{align-items:flex-start}.range-picker>div{gap:8px}.preview-canvas{height:45vh}}
 </style>

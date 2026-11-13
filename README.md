@@ -51,6 +51,8 @@ backend/migrations/       Alembic 数据库迁移
 
 ## 影像存储
 
+头脚层序统一依据患者物理 Z 从大到小，界面编号 1…N；前端和模型共用每个序列的标准 NIfTI。完整规则、已有数据整理和独立批处理见 [影像空间约定](docs/image-space-contract.md)。
+
 原始 DICOM/NIfTI 文件存于 `backend/data/imaging/`（可用环境变量 `PDS_IMAGING_ROOT` 指向任意磁盘）。采用「存储卷」机制：数据库只存 `volume_id + 相对路径`，真实磁盘位置由 `volumes.json` 映射，扩容只需登记新卷，代码与数据库均不改动。新上传使用 `v01/PT0016/2026-11-11_EX0021/` 这样的目录：`PT` 和 `EX` 后为数据库中的患者与检查 ID，日期为检查日期。`original/` 保存原始影像（DICOM 按序列归档，如 `original/mri/t2wi_001.zip`），`nifti/` 保存模型输入（如 `t2wi_001.nii.gz`），并预留 `segmentation/`、`prediction/` 和 `results/`；`manifest.json` 记录影像与文件的对应关系。旧版 Study/Series 目录仍支持读取，不会自动迁移。
 
 同批次的散装 DICOM、文件夹或多个 ZIP 会按 Study/Series 汇总，同名文件保存在独立暂存目录；重复导入使用独立存储目录。文件夹上传支持最多 10000 个文件（与 `PDS_MAX_ARCHIVE_MEMBERS` 共用配置）。每次上传默认最多 **20 GiB**（`PDS_MAX_UPLOAD_BYTES`），本批 ZIP 解压后默认最多 **80 GiB**（`PDS_MAX_ARCHIVE_UNCOMPRESSED_BYTES`）；前端上传超时为 **60 分钟**。检查详情下方的「影像核查与切片预览」可修改分类、确认核查和浏览 DICOM/NIfTI 切片。

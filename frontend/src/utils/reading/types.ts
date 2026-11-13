@@ -15,6 +15,8 @@ export interface ReadingProbe {
   hovered?: boolean
   positionLabel: 'S' | 'A' | 'L'
   positionMm: number
+  headToFoot?: { index: number; count: number } | null
+  headToFootAxis?: 0 | 1 | 2
 }
 export interface ReadingPreview {
   originalDimensions: Vec3

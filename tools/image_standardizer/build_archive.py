@@ -3,12 +3,16 @@ from pathlib import Path
 import hashlib
 import json
 import zipfile
+import ast
 
 root = Path(__file__).resolve().parent
-destination = root.parent.parent / 'deliverables' / 'PDS-image-standardizer-3.0.0.zip'
+module = ast.parse((root / 'pds_image_standardizer' / '__init__.py').read_text(encoding='utf-8'))
+version = next(ast.literal_eval(node.value) for node in module.body
+    if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == '__version__' for target in node.targets))
+destination = root.parent.parent / 'deliverables' / f'PDS-image-standardizer-{version}.zip'
 files = [root / name for name in ('pyproject.toml', 'requirements.txt', 'README.md', 'run.ps1')]
 files += sorted((root / 'pds_image_standardizer').glob('*.py'))
-manifest = {'version':'3.0.0', 'files':{file.relative_to(root).as_posix():hashlib.sha256(file.read_bytes()).hexdigest() for file in files}}
+manifest = {'version':version, 'files':{file.relative_to(root).as_posix():hashlib.sha256(file.read_bytes()).hexdigest() for file in files}}
 destination.parent.mkdir(parents=True, exist_ok=True)
 temporary = destination.with_suffix('.pending.zip')
 try:
