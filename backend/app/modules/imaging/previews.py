@@ -1,0 +1,65 @@
+from pathlib import Path
+from app.models import ImagingSeries
+from app.modules.imaging import parsing as imaging_service
+
+def _dicom_slice_png(path: Path, series: ImagingSeries) -> bytes | None:
+    """用 SimpleITK 读取 DICOM 单帧并转 PNG。"""
+    try:
+        import SimpleITK as sitk
+
+        image = sitk.ReadImage(str(path))
+        array = sitk.GetArrayFromImage(image)[0]
+        return _array_to_png(array, path.parent)
+    except Exception:
+        return None
+
+
+def _nifti_slice_png(path: Path, index: int, series: ImagingSeries) -> bytes | None:
+    try:
+        import nibabel as nib
+        import numpy as np
+
+        image = nib.load(str(path))
+        data = image.dataobj
+        if len(data.shape) == 3:
+            slice_array = data[:, :, min(index, data.shape[2] - 1)]
+        elif len(data.shape) == 4:
+            slice_array = data[:, :, min(index, data.shape[2] - 1), 0]
+        else:
+            slice_array = np.asanyarray(data)
+        # NIfTI stores x,y; PNG rows are y,x. Standard LPI needs no extra flip.
+        if slice_array.ndim == 2:
+            slice_array = slice_array.T
+        return _array_to_png(slice_array, path.parent)
+    except Exception:
+        return None
+
+
+def _array_to_png(array, directory: Path) -> bytes | None:
+    """生成内存 PNG，避免每次预览在影像卷中永久留下新文件。"""
+    try:
+        import numpy as np
+        from PIL import Image
+        from io import BytesIO
+
+        arr = np.asarray(array, dtype=np.float32)
+        if arr.size == 0:
+            return None
+        finite = arr[np.isfinite(arr)]
+        if finite.size == 0:
+            return None
+        lo, hi = float(finite.min()), float(finite.max())
+        if hi > lo:
+            arr = (arr - lo) / (hi - lo)
+        else:
+            arr = np.zeros_like(arr)
+        arr = np.clip(arr, 0, 1) * 255.0
+        arr = arr.astype(np.uint8)
+        image = Image.fromarray(arr)
+        out = BytesIO()
+        image.save(out, format="PNG")
+        return out.getvalue()
+    except Exception:
+        return None
+
+

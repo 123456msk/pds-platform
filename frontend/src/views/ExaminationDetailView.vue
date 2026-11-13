@@ -1,0 +1,330 @@
+<script setup lang="ts">
+import { computed, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { Delete, Plus, Upload, View, ArrowRight } from '@element-plus/icons-vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { patientsApi } from '../api/patients'
+import { imagingApi } from '../api/imaging'
+import WorkflowHeader from '../components/WorkflowHeader.vue'
+import { workflowApi, canEnterAnalysis, type Workflow } from '../api/workflow'
+import ImagingImportDialog from '../components/ImagingImportDialog.vue'
+import SeriesPreviewDialog from '../components/SeriesPreviewDialog.vue'
+import ImagingSeriesPanel from '../components/ImagingSeriesPanel.vue'
+import ImagingImportTasks from '../components/ImagingImportTasks.vue'
+import { useImagingImportsStore } from '../stores/imagingImports'
+import { imagingGroups, type ModalityGroup } from '../utils/imagingGroups'
+import { recordEditingState } from '../utils/recordEditing'
+const recordReadonly = recordEditingState.readonly
+import type { ExaminationRecord, ImagingSeriesRecord, ImagingSummary, Modality, PatientRecord } from '../types'
+
+const workflowHeader = ref<InstanceType<typeof WorkflowHeader>>()
+const workflowState = ref<Workflow>()
+const confirming = ref(false)
+const reviewIssues = ref<Record<number, string>>({})
+const preview = ref<InstanceType<typeof SeriesPreviewDialog>>()
+const previewLoading = ref('')
+async function viewGroup(group: ModalityGroup) {
+  previewLoading.value = group.key
+  try {
+    const { items } = await imagingApi.series(examinationId.value)
+    const matches = items.filter(row => row.modality === group.modality && row.series_type === group.seriesType)
+    if (matches.length) preview.value?.open(matches)
+    else ElMessage.info('影像正在上传或处理中，就绪后即可查看')
+  } catch (e) { ElMessage.error((e as Error).message) }
+  finally { previewLoading.value = '' }
+}
+async function refreshReview() { reviewIssues.value = {}; await load(true); await workflowHeader.value?.refresh() }
+async function confirmAll() {
+  if (recordReadonly.value || confirming.value) return
+  confirming.value = true
+  try {
+    const result = await workflowApi.action<{ confirmed: number; already_confirmed: number; skipped: number; items: { series_id: number; status: string; reason: string }[] }>(examinationId.value, 'workflow/confirm-series')
+    reviewIssues.value = Object.fromEntries(result.items.filter(item => item.reason).map(item => [item.series_id, item.reason]))
+    showReview.value = true
+    await load(true); await workflowHeader.value?.refresh()
+    if (result.skipped) ElMessage.warning('已确认 ' + (result.confirmed + result.already_confirmed) + ' 个序列；' + result.skipped + ' 个待处理，原因已列在序列下方')
+    else ElMessage.success(result.confirmed ? '已完成核查：' + result.confirmed + ' 个序列' : '全部序列已核查')
+  } catch (e) { ElMessage.error((e as Error).message) }
+  finally { confirming.value = false }
+}
+
+const route = useRoute()
+const router = useRouter()
+const imports = useImagingImportsStore()
+const examinationId = computed(() => Number(route.params.examinationId))
+const activeImports = computed(() => imports.activeTasks.filter(task => task.examinationId === examinationId.value))
+const examTasks = computed(() => imports.tasks.filter(task => task.examinationId === examinationId.value))
+const localSeries = computed(() => examTasks.value.flatMap(task => task.local.series))
+const hasMriTask = computed(() => activeImports.value.some(task => task.modality === 'MRI'))
+const hasPetctTask = computed(() => activeImports.value.some(task => task.modality !== 'MRI'))
+const mutationsDisabled = computed(() => recordReadonly.value || activeImports.value.length > 0 || !!workflowState.value?.archived)
+const analysisAvailable = computed(() => canEnterAnalysis(workflowState.value, activeImports.value.length > 0))
+const importingMri = computed(() => activeImports.value.some(task => task.modality === 'MRI'))
+const importingPetct = computed(() => activeImports.value.some(task => task.modality !== 'MRI'))
+
+const patient = ref<PatientRecord | null>(null)
+const exam = ref<ExaminationRecord | null>(null)
+const summary = ref<ImagingSummary | null>(null)
+const loading = ref(false)
+const error = ref('')
+const showReview = ref(false)
+const series = ref<ImagingSeriesRecord[]>([])
+
+// 导入弹窗状态
+const importVisible = ref(false)
+const importModality = ref<Modality>('MRI')
+const importSlotLabel = ref('')
+
+// 按模态类型汇总（基于轻量 summary，无需加载全量序列）
+const MRI_TYPE_ORDER = ['T2WI', 'DWI', 'ADC']
+const PETCT_TYPE_ORDER = ['CT', 'PET']
+const mriGroups = computed(() => imagingGroups(summary.value, localSeries.value, MRI_TYPE_ORDER, ['MRI']))
+const petctGroups = computed(() => imagingGroups(summary.value, localSeries.value, PETCT_TYPE_ORDER, ['CT', 'PET']))
+const hasMri = computed(() => mriGroups.value.length > 0)
+const hasPetct = computed(() => petctGroups.value.length > 0)
+
+function typeBadgeClass(modality: Modality) {
+  return modality === 'MRI' ? 'badge-mri' : modality === 'CT' ? 'badge-ct' : 'badge-pet'
+}
+
+function openImport(modality: Modality) {
+  if (recordReadonly.value) return
+  importModality.value = modality
+  importSlotLabel.value = modality === 'MRI' ? 'MRI' : 'PSMA PET/CT'
+  importVisible.value = true
+}
+
+async function removeGroup(group: ModalityGroup) {
+  if (recordReadonly.value) return
+  try {
+    await ElMessageBox.confirm(`确定删除「${group.label}」模态下的所有影像（${group.seriesCount} 个序列）吗？该操作不可恢复。`, '删除模态影像', { type: 'warning', confirmButtonText: '确认删除', cancelButtonText: '取消' })
+  } catch { return }
+  try {
+    await imagingApi.removeByModality(examinationId.value, group.modality, group.seriesType)
+    ElMessage.success('已删除')
+    await load()
+  } catch (e) { ElMessage.error((e as Error).message) }
+}
+
+async function clearModality(modality: Modality) {
+  if (recordReadonly.value) return
+  const label = modality === 'MRI' ? 'MRI' : 'PSMA PET/CT'
+  try {
+    await ElMessageBox.confirm(`确定清空「${label}」模块下的所有影像吗？该操作不可恢复。`, '清空模块影像', { type: 'warning', confirmButtonText: '确认清空', cancelButtonText: '取消' })
+  } catch { return }
+  try {
+    if (modality === 'MRI') {
+      await imagingApi.removeByModality(examinationId.value, 'MRI')
+    } else {
+      // PET/CT 模块包含 CT 与 PET 两种模态
+      await Promise.all([
+        imagingApi.removeByModality(examinationId.value, 'PET'),
+        imagingApi.removeByModality(examinationId.value, 'CT'),
+      ])
+    }
+    ElMessage.success('已清空')
+    await load()
+  } catch (e) { ElMessage.error((e as Error).message) }
+}
+
+let loadVersion = 0
+async function load(quiet = false) {
+  const version = ++loadVersion
+  if (!quiet) loading.value = true
+  error.value = ''
+  const terminalIds = examTasks.value.filter(task => ['ready', 'failed'].includes(task.stage)).map(task => task.id)
+  try {
+    const patientId = Number(route.params.patientId)
+    // 只加载轻量汇总（summary），序列明细按需加载，保证打开详情秒开
+    const [profile, record, sum, detail] = await Promise.all([
+      patientsApi.detail(patientId),
+      patientsApi.examination(patientId, examinationId.value),
+      imagingApi.summary(examinationId.value),
+      showReview.value ? imagingApi.series(examinationId.value) : Promise.resolve({ items: [] as ImagingSeriesRecord[] }),
+    ])
+    if (version !== loadVersion) return
+    patient.value = profile
+    exam.value = record
+    // Keep the pre-import snapshot until all local previews can be replaced.
+    // A server job may commit before its next poll, so merging a fresh summary
+    // into those previews would count the same upload twice.
+    if (activeImports.value.some(task => task.local.series.length > 0) && imports.summaries[examinationId.value]) summary.value = imports.summaries[examinationId.value]
+    else {
+      summary.value = sum
+      imports.summaries[examinationId.value] = sum
+      imports.acknowledge(terminalIds)
+    }
+    series.value = detail.items
+  } catch (e) { if (version === loadVersion) { error.value = (e as Error).message; if (!quiet) exam.value = null } } finally { if (version === loadVersion) loading.value = false }
+}
+
+function resumeImports() { void imports.resume(Number(route.params.patientId), examinationId.value) }
+
+onMounted(() => { void load(); resumeImports() })
+watch(() => route.fullPath, () => { showReview.value = false; importVisible.value = false; void load(); resumeImports() })
+watch(() => imports.revision, () => { void load(true) })
+async function toggleReview() { showReview.value = !showReview.value; if (showReview.value) await load(true) }
+</script>
+
+<template>
+  <ElAlert v-if="error" :title="error" type="error" show-icon :closable="false" class="page-alert"><template #default><ElButton link type="primary" @click="load()">重新加载</ElButton></template></ElAlert>
+  <ElSkeleton v-if="loading" :rows="8" animated class="content-panel skeleton-panel" />
+
+  <template v-else-if="exam">
+    <WorkflowHeader ref="workflowHeader" current="images" @loaded="workflowState=$event" />
+    <!-- 两大模块：MRI 与 PSMA PET/CT -->
+    <section class="module-cards">
+      <!-- MRI 模块 -->
+      <div class="module-card content-panel">
+        <div class="module-head">
+          <div class="module-head-left">
+            <span class="group-badge badge-mri">MRI</span>
+            <div class="module-title">
+              <h3>磁共振影像</h3>
+              <p>完整 T2WI / DWI / ADC 序列</p>
+            </div>
+          </div>
+          <ElButton v-if="hasMri" link type="danger" :icon="Delete" :disabled="mutationsDisabled" @click="clearModality('MRI')">清空</ElButton>
+        </div>
+
+        <div class="module-divider" />
+
+        <!-- 已上传序列列表（按模态类型汇总） -->
+        <div v-if="mriGroups.length" class="series-list">
+          <div v-for="g in mriGroups" :key="g.key" class="series-item">
+            <div class="series-meta">
+              <div class="series-meta-top">
+                <span class="series-type" :class="typeBadgeClass(g.modality)">{{ g.label }}</span>
+                <span v-if="g.seriesCount > 1" class="series-multi">{{ g.seriesCount }} 个序列</span>
+              </div>
+              <p class="series-desc" :title="g.description">{{ g.description || '—' }}</p>
+              <p class="series-stat">{{ g.sliceCount }} 张切片 · {{ g.width }}×{{ g.height }} · {{ g.fileFormat }}</p>
+            </div>
+            <div class="series-actions">
+              <ElButton size="small" plain type="primary" :icon="View" :loading="previewLoading === g.key" @click="viewGroup(g)">查看</ElButton>
+            <ElButton class="series-del" type="danger" link size="small" :icon="Delete" :disabled="mutationsDisabled" @click="removeGroup(g)">删除</ElButton>
+            </div>
+          </div>
+        </div>
+        <div v-else class="series-empty">
+          <ElIcon :size="28"><Upload /></ElIcon>
+          <p>{{ hasMriTask ? '已选择 MRI 影像文件' : '尚未导入 MRI 影像' }}</p>
+          <span>{{ hasMriTask ? '文件详情请查看下方序列核查' : '上传后自动识别 T2WI / DWI / ADC 目标序列' }}</span>
+        </div>
+
+        <div class="module-actions">
+          <ElButton type="primary" :icon="Plus" :disabled="recordReadonly || importingMri || workflowState?.archived" @click="openImport('MRI')">导入影像</ElButton>
+          <span class="module-tip">支持选择文件、文件夹或 ZIP，可多次导入累加</span>
+        </div>
+      </div>
+
+      <!-- PSMA PET/CT 模块 -->
+      <div class="module-card content-panel">
+        <div class="module-head">
+          <div class="module-head-left">
+            <span class="group-badge badge-pet">PSMA PET/CT</span>
+            <div class="module-title">
+              <h3>前列腺特异性膜抗原 PET/CT</h3>
+              <p>CT 影像 / PET 影像</p>
+            </div>
+          </div>
+          <ElButton v-if="hasPetct" link type="danger" :icon="Delete" :disabled="mutationsDisabled" @click="clearModality('PET')">清空</ElButton>
+        </div>
+
+        <div class="module-divider" />
+
+        <!-- 已上传序列列表（按模态类型汇总） -->
+        <div v-if="petctGroups.length" class="series-list">
+          <div v-for="g in petctGroups" :key="g.key" class="series-item">
+            <div class="series-meta">
+              <div class="series-meta-top">
+                <span class="series-type" :class="typeBadgeClass(g.modality)">{{ g.label }}</span>
+                <span v-if="g.seriesCount > 1" class="series-multi">{{ g.seriesCount }} 个序列</span>
+              </div>
+              <p class="series-desc" :title="g.description">{{ g.description || '—' }}</p>
+              <p class="series-stat">{{ g.sliceCount }} 张切片 · {{ g.width }}×{{ g.height }} · {{ g.fileFormat }}</p>
+            </div>
+            <div class="series-actions">
+              <ElButton size="small" plain type="primary" :icon="View" :loading="previewLoading === g.key" @click="viewGroup(g)">查看</ElButton>
+            <ElButton class="series-del" type="danger" link size="small" :icon="Delete" :disabled="mutationsDisabled" @click="removeGroup(g)">删除</ElButton>
+            </div>
+          </div>
+        </div>
+        <div v-else class="series-empty">
+          <ElIcon :size="28"><Upload /></ElIcon>
+          <p>{{ hasPetctTask ? '已选择 PET/CT 影像文件' : '尚未导入 PET/CT 影像' }}</p>
+          <span>{{ hasPetctTask ? '文件详情请查看下方序列核查' : '上传后自动识别 CT 与 PET 序列' }}</span>
+        </div>
+
+        <div class="module-actions">
+          <ElButton type="primary" :icon="Plus" :disabled="recordReadonly || importingPetct || workflowState?.archived" @click="openImport('PET')">导入影像</ElButton>
+          <span class="module-tip">支持选择文件、文件夹或 ZIP，可多次导入累加</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="content-panel review-panel">
+      <div class="review-heading">
+        <div><h3>序列核查</h3><p>核对序列分类、转换结果与切片内容</p></div>
+        <div class="review-actions"><ElButton @click="toggleReview">{{ showReview ? '收起序列' : '查看序列明细' }}</ElButton>
+        <ElButton type="primary" :loading="confirming" :disabled="mutationsDisabled || (!hasMri && !hasPetct)" @click="confirmAll">一键核查</ElButton>
+        </div>
+      </div>
+      <ImagingImportTasks :examination-id="examinationId" />
+      <ImagingSeriesPanel v-if="showReview" :examination-id="examinationId" :series="series" :review-issues="reviewIssues" :disabled="mutationsDisabled" @changed="refreshReview" />
+    </section>
+
+    <div class="page-actions content-panel">
+      <div><strong>下一步 · 影像分析</strong><p>{{ analysisAvailable ? '影像已就绪，进入分析后按步骤查看并确认结果。' : '请先完成本次检查的全部影像核查。' }}</p></div>
+      <ElButton type="primary" :icon="ArrowRight" :disabled="!analysisAvailable" @click="router.push(`${route.path}/analysis`)">进入 影像分析</ElButton>
+    </div>
+    <SeriesPreviewDialog ref="preview" :examination-id="examinationId" />
+    <ImagingImportDialog :key="examinationId" v-model="importVisible" :patient-id="Number(route.params.patientId)" :examination-id="examinationId" :modality="importModality" :slot-label="importSlotLabel" />
+  </template>
+</template>
+
+<style scoped>
+.review-panel { margin-top: 16px; padding: 20px 24px; }
+.review-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 14px; }
+.review-heading h3 { font-size: 16px; margin: 0; }
+.review-heading p { font-size: 12px; color: #98a2b3; margin: 6px 0 0; }
+.review-panel :deep(.series-group:first-child) { margin-top: 16px; }
+
+.module-cards { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; align-items: stretch; }
+.module-card { padding: 20px 24px; display:flex; flex-direction:column; min-width:0; }
+.module-head { display: flex; align-items: center; justify-content: space-between; }
+.module-head-left { display: flex; align-items: center; gap: 12px; }
+.group-badge { display: inline-block; padding: 4px 10px; border-radius: 4px; font-size: 13px; font-weight: 600; color: #fff; flex-shrink: 0; }
+.badge-mri { background: #2467b2; }
+.badge-ct { background: #278568; }
+.badge-pet { background: #b7791f; }
+.module-title h3 { font-size: 16px; font-weight: 600; color: #1f2937; margin: 0; }
+.module-title p { font-size: 12px; color: #98a2b3; margin: 4px 0 0; }
+.module-divider { height: 1px; background: #edf0f4; margin: 16px 0; }
+
+.series-list { display: flex; flex-direction: column; gap: 12px; max-height: 380px; overflow-y: auto; }
+.series-item { display: flex; align-items: center; gap: 14px; padding: 12px 14px; border: 1px solid #edf0f4; border-radius: 8px; background: #fafbfc; }
+.series-meta { flex: 1; min-width: 0; }
+.series-meta-top { display: flex; align-items: center; gap: 8px; }
+.series-type { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 12px; font-weight: 600; color: #fff; }
+.series-multi { font-size: 11px; color: #98a2b3; }
+.series-desc { font-size: 12px; color: #667085; margin: 6px 0 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.series-stat { font-size: 11px; color: #98a2b3; margin: 0; }
+.series-actions { display:flex; align-items:center; gap:12px; flex-shrink:0; }
+.series-actions .el-button + .el-button { margin-left:0; }
+
+.series-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 28px 0; color: #98a2b3; border: 1px dashed #d0d7e2; border-radius: 8px; text-align: center; }
+.series-empty .el-icon { color: #c0c7d1; }
+.series-empty p { margin: 0; font-size: 13px; color: #667085; }
+.series-empty span { font-size: 12px; }
+
+.module-actions { display: flex; align-items: center; gap: 12px; margin-top: auto; padding-top:20px; }
+.module-tip { font-size: 11px; color: #98a2b3; }
+
+.review-actions { display:flex; gap:12px; flex-wrap:wrap; }
+.review-actions .el-button + .el-button { margin-left:0; }
+.page-actions { display:flex; align-items:center; justify-content:space-between; gap:20px; padding:18px 24px; margin-top:16px; }
+.page-actions strong { font-size:14px; }.page-actions p { font-size:12px; color:#7a879a; margin:6px 0 0; }
+@media(max-width:600px) { .review-heading,.page-actions { align-items:flex-start; flex-direction:column; }.module-head-left { align-items:flex-start; }.series-item { flex-wrap:wrap; }.series-meta{flex-basis:100%;}.series-actions{margin-left:auto;}.module-actions{flex-wrap:wrap;} }
+@media (max-width: 900px) { .module-cards { grid-template-columns: 1fr; } }
+</style>

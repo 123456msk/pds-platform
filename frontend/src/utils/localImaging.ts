@@ -1,0 +1,169 @@
+import { parseDicom, type DataSet } from 'dicom-parser'
+import { Gunzip, Inflate } from 'fflate'
+import type { Modality } from '../types'
+
+export interface LocalImagingSeries {
+  key: string
+  modality: Modality
+  seriesType: string
+  description: string
+  sliceCount: number
+  width: number
+  height: number
+  fileFormat: string
+}
+export interface LocalImagingInfo { series: LocalImagingSeries[]; unreadable: number }
+// Read headers only. Large pixel arrays are never retained or decompressed in full.
+const HEADER_LIMIT = 256 * 1024
+const data = (bytes: Uint8Array) => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+const safeNumber = (n: bigint) => { if (n > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('ZIP offset too large'); return Number(n) }
+async function bytes(blob: Blob, start: number, length: number) {
+  return new Uint8Array(await blob.slice(start, start + length).arrayBuffer())
+}
+async function prefix(blob: Blob, compression: 'raw' | 'gzip' | 'store', limit = HEADER_LIMIT, partial = false) {
+  if (compression === 'store') return bytes(blob, 0, limit)
+  const output = new Uint8Array(limit)
+  let used = 0
+  const accept = (chunk: Uint8Array) => {
+    const part = chunk.subarray(0, limit - used)
+    output.set(part, used); used += part.length
+  }
+  const inflater = compression === 'gzip' ? new Gunzip(accept) : new Inflate(accept)
+  // Limit compressed input too: unsupported/corrupt headers fall back to server review.
+  for (let offset = 0; offset < Math.min(blob.size, 2 * HEADER_LIMIT) && used < limit; offset += 1024) {
+    const chunk = await bytes(blob, offset, 1024)
+    inflater.push(chunk, !partial && offset + chunk.length === blob.size)
+  }
+  return output.subarray(0, used)
+}
+
+function dicomInfo(header: Uint8Array): LocalImagingSeries | undefined {
+  let ds: DataSet | undefined
+  try {
+    // Also support preamble-less implicit-VR files, as the server does.
+    const part10 = header.length >= 132 && new TextDecoder().decode(header.subarray(128, 132)) === 'DICM'
+    ds = parseDicom(header, { untilTag: 'x7fe00010', ...(part10 ? {} : { TransferSyntaxUID: '1.2.840.10008.1.2' }) })
+  } catch (error) { ds = (error as { dataSet?: DataSet }).dataSet }
+  if (!ds) return
+  try {
+    const uid = ds.string('x0020000e'), study = ds.string('x0020000d') || ''
+    const rawModality = ds.string('x00080060')
+    const modality: Modality | undefined = rawModality === 'MR' ? 'MRI' : rawModality === 'CT' ? 'CT' : ['PT', 'PET'].includes(rawModality || '') ? 'PET' : undefined
+    const width = ds.uint16('x00280011') || 0, height = ds.uint16('x00280010') || 0
+    if (!uid || !modality || !width || !height) return
+    const characterSet = ds.string('x00080005') || ''
+    const label = (tag: string) => {
+      const element = ds!.elements[tag]
+      if (!element) return ''
+      const encoding = characterSet.includes('192') ? 'utf-8' : /GB18030|GBK|ISO_IR 58/.test(characterSet) ? 'gb18030' : 'windows-1252'
+      return new TextDecoder(encoding).decode(ds!.byteArray.subarray(element.dataOffset, element.dataOffset + element.length)).replace(/[\0 ]+$/, '')
+    }
+    const description = label('x0008103e') || label('x00181030')
+    const text = [description, ds.string('x00181030'), ds.string('x00080008')].join(' ').toLowerCase()
+    const seriesType = modality !== 'MRI' ? modality
+      : /adc|apparent diffusion/.test(text) ? 'ADC'
+      : /dwi|diffusion|b-value|b=/.test(text) ? 'DWI'
+      : /t2|tse|fse/.test(text) ? 'T2WI' : 'other'
+    return { key: `${study}::${uid}`, modality, seriesType, description, width, height, sliceCount: 1, fileFormat: 'dicom' }
+  } catch { return }
+}
+
+function niftiInfo(header: Uint8Array, name: string, modality: Modality): LocalImagingSeries | undefined {
+  if (header.length < 348) return
+  const view = data(header), little = [348, 540].includes(view.getInt32(0, true)), size = view.getInt32(0, little)
+  if (size !== 348 && size !== 540 || header.length < size) return
+  const magic = new TextDecoder().decode(header.subarray(size === 348 ? 344 : 4, size === 348 ? 348 : 8))
+  if (!(size === 348 ? /^n\+1\0$/.test(magic) : /^n\+2\0$/.test(magic))) return
+  const dim = (i: number) => size === 348 ? view.getInt16(40 + i * 2, little) : safeNumber(view.getBigInt64(16 + i * 8, little))
+  const dimensions = dim(0)
+  if (dimensions < 2 || dimensions > 4 || Array.from({ length: dimensions }, (_, i) => dim(i + 1)).some(n => n <= 0)) return
+  const tokens = new Set(name.split(/[\\/]/).pop()!.replace(/\.nii(\.gz)?$/i, '').toLowerCase().split(/[^a-z0-9]+/))
+  const has = (...words: string[]) => words.some(word => tokens.has(word))
+  const mri = has('adc') ? 'ADC' : has('dwi', 'diff', 'diffusion') ? 'DWI' : has('t2', 't2w', 't2wi') ? 'T2WI' : undefined
+  const kinds = [mri, has('ct') ? 'CT' : undefined, has('pet', 'pt') ? 'PET' : undefined].filter(Boolean)
+  const seriesType = kinds.length === 1 ? kinds[0]! : 'other'
+  if (seriesType !== 'other') modality = seriesType === 'CT' || seriesType === 'PET' ? seriesType : 'MRI'
+  return { key: name, modality, seriesType, description: name, width: dim(1), height: dim(2), sliceCount: dimensions >= 3 ? dim(3) : 1, fileFormat: 'nifti' }
+}
+
+// Walk the central directory and seek directly to each header; do not inflate an
+// entire ZIP just to display its contents. Supports STORE/DEFLATE and ZIP64.
+async function* zipEntries(file: File, maxEntries: number) {
+  const tail = await bytes(file, Math.max(0, file.size - 65557), 65557), view = data(tail)
+  let end = -1
+  for (let p = tail.length - 22; p >= 0; p--) {
+    if (view.getUint32(p, true) === 0x06054b50 && p + 22 + view.getUint16(p + 20, true) === tail.length) { end = p; break }
+  }
+  if (end < 0) throw new Error('Invalid ZIP directory')
+  let count = view.getUint16(end + 10, true), offset = view.getUint32(end + 16, true)
+  if (view.getUint16(end + 4, true) || view.getUint16(end + 6, true)) throw new Error('Multi-disk ZIP')
+  if (count === 65535 || offset === 0xffffffff) {
+    const absoluteEnd = file.size - tail.length + end
+    const locator = data(await bytes(file, absoluteEnd - 20, 20))
+    if (locator.getUint32(0, true) !== 0x07064b50) throw new Error('Missing ZIP64 locator')
+    const end64 = data(await bytes(file, safeNumber(locator.getBigUint64(8, true)), 56))
+    if (end64.getUint32(0, true) !== 0x06064b50) throw new Error('Invalid ZIP64 directory')
+    count = safeNumber(end64.getBigUint64(32, true)); offset = safeNumber(end64.getBigUint64(48, true))
+  }
+  if (count > maxEntries) throw new Error('Too many ZIP entries')
+  for (let index = 0; index < count; index++) {
+    const h = data(await bytes(file, offset, 46))
+    if (h.getUint32(0, true) !== 0x02014b50) throw new Error('Invalid ZIP entry')
+    const nameSize = h.getUint16(28, true), extraSize = h.getUint16(30, true)
+    const fields = await bytes(file, offset + 46, nameSize + extraSize)
+    const name = new TextDecoder().decode(fields.subarray(0, nameSize))
+    let packed = h.getUint32(20, true), position = h.getUint32(42, true)
+    const extra = data(fields.subarray(nameSize))
+    for (let p = 0; p + 4 <= extra.byteLength;) {
+      const tag = extra.getUint16(p, true), length = extra.getUint16(p + 2, true)
+      if (tag === 1) {
+        let q = p + 4
+        if (h.getUint32(24, true) === 0xffffffff) q += 8
+        if (packed === 0xffffffff) { packed = safeNumber(extra.getBigUint64(q, true)); q += 8 }
+        if (position === 0xffffffff) position = safeNumber(extra.getBigUint64(q, true))
+      }
+      p += 4 + length
+    }
+    offset += 46 + nameSize + extraSize + h.getUint16(32, true)
+    if (name.endsWith('/') || /(^|\/)\.|^__MACOSX\//.test(name)) continue
+    if (h.getUint16(8, true) & 1) { yield { name, content: undefined }; continue }
+    const local = data(await bytes(file, position, 30)), method = h.getUint16(10, true)
+    if (local.getUint32(0, true) !== 0x04034b50) throw new Error('Invalid ZIP local header')
+    const start = position + 30 + local.getUint16(26, true) + local.getUint16(28, true)
+    if (start + packed > file.size) throw new Error('ZIP entry exceeds file size')
+    yield { name, content: method === 0 || method === 8 ? await prefix(file.slice(start, start + packed), method === 0 ? 'store' : 'raw') : undefined }
+  }
+}
+
+export async function readLocalImaging(files: File[], suggestedModality: Modality, maxEntries = 100000): Promise<LocalImagingInfo> {
+  const groups = new Map<string, LocalImagingSeries>()
+  let unreadable = 0
+  const add = (header: Uint8Array | undefined, name: string, sourceKey: string) => {
+    if (!header) { unreadable++; return }
+    const info = /\.nii(\.gz)?$/i.test(name) ? niftiInfo(header, name, suggestedModality) : dicomInfo(header)
+    if (!info) { unreadable++; return }
+    if (info.fileFormat === 'nifti') info.key = sourceKey
+    const previous = groups.get(info.key)
+    if (previous && info.fileFormat === 'dicom') previous.sliceCount += info.sliceCount
+    else groups.set(info.key, info)
+  }
+  for (const [fileIndex, file] of files.entries()) {
+    try {
+      if (/\.zip$/i.test(file.name)) {
+        // A malformed archive must not leave an incomplete set of local cards.
+        const snapshot = new Map([...groups].map(([key, value]) => [key, { ...value }]))
+        try {
+          for await (const entry of zipEntries(file, maxEntries)) {
+            // ZIP 扫描只返回条目前缀，不能把截断的 gzip 当作完整流校验尾部。
+            if (/\.nii\.gz$/i.test(entry.name) && entry.content) add(await prefix(new Blob([entry.content as Uint8Array<ArrayBuffer>]), 'gzip', 540, true), entry.name, `${fileIndex}:${entry.name}`)
+            else add(entry.content, entry.name, `${fileIndex}:${entry.name}`)
+          }
+        } catch { groups.clear(); for (const [key, value] of snapshot) groups.set(key, value); unreadable++ }
+      } else {
+        const gzip = /\.nii\.gz$/i.test(file.name)
+        add(await prefix(file, gzip ? 'gzip' : 'store', /\.nii(\.gz)?$/i.test(file.name) ? 540 : HEADER_LIMIT), file.name, `${fileIndex}:${file.webkitRelativePath || file.name}`)
+      }
+    } catch { unreadable++ }
+  }
+  return { series: [...groups.values()], unreadable }
+}

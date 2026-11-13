@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pds-image-standardizer"
+version = "3.0.0"
+description = "Lossless LPI NIfTI standardization and independent DICOM batch conversion"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.26,<3", "nibabel>=5.2,<6", "pydicom>=2.4,<4", "SimpleITK>=2.3,<3"]
+
+[project.scripts]
+pds-standardize = "pds_image_standardizer.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["pds_image_standardizer*"]

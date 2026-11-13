@@ -1,0 +1,155 @@
+"""V1 PET PZ/TZ radiomics + clinical features; replace this provider independently."""
+import csv
+import math
+from itertools import product
+from app.modules.analysis.artifacts import write_json
+from app.modules.analysis.contracts import AnalysisError, MaskSet, PipelineContext, ZONES
+
+
+def native_pet_crop(image, reference):
+    """Extract the confirmed PET grid without changing stored pixel intensities.
+
+    NIfTI float32 headers can round a cropped origin by a few micrometres.
+    Resampling an otherwise identical lattice would interpolate stored counts.
+    Verify the whole reference lattice before accepting integer voxel offsets.
+    """
+    import numpy as np
+    import SimpleITK as sitk
+    size = np.asarray(reference.GetSize(), dtype=np.int64)
+    origin = np.asarray(image.TransformPhysicalPointToContinuousIndex(reference.GetOrigin()))
+    start = np.rint(origin).astype(np.int64)
+    for index in product(*[(0, int(count)-1) for count in size]):
+        physical = reference.TransformIndexToPhysicalPoint(index)
+        actual = image.TransformPhysicalPointToContinuousIndex(physical)
+        if not np.allclose(actual, start + index, atol=1e-3, rtol=0):
+            raise AnalysisError('当前预测模型要求 PET 原生网格，请重新对齐，不能插值改变原始 PET 强度')
+    if np.any(start < 0) or np.any(start + size > image.GetSize()):
+        raise AnalysisError('已确认 PET 范围超出原始影像')
+    return sitk.RegionOfInterest(image, size.tolist(), start.tolist()), start.tolist()
+
+
+def feature_range_for_masks(item: MaskSet) -> dict:
+    """Retain reviewed ROI context while including every confirmed mask voxel.
+
+    The viewer edits masks on the full standard grid. A later translation may
+    extend beyond the original alignment slab, so feature extraction must not
+    silently cut away the physician's confirmed changes.
+    """
+    import nibabel as nib
+    import numpy as np
+    selected = item.metadata.get('analysis_range')
+    if not isinstance(selected, dict):
+        raise AnalysisError('预测缺少已确认的对齐范围，请重新对齐')
+    axis, first, last = (selected.get(key) for key in ('axis', 'start', 'end'))
+    shape = nib.load(item.image).shape[:3]
+    if any(not isinstance(value, int) or isinstance(value, bool) for value in (axis, first, last)) or axis not in (0, 1, 2) or not 0 <= first <= last < shape[axis]:
+        raise AnalysisError('已确认的对齐范围无效，请重新对齐')
+    actual_first, actual_last = first, last
+    for zone in ZONES:
+        data = np.asanyarray(nib.load(item.masks[zone]).dataobj)
+        if data.ndim != 3 or data.shape != shape:
+            raise AnalysisError(f'{item.kind}/{zone} 标注网格与标准影像不一致')
+        occupied = np.flatnonzero(np.any(data, axis=tuple(value for value in range(3) if value != axis)))
+        if occupied.size:
+            actual_first = min(actual_first, int(occupied[0]))
+            actual_last = max(actual_last, int(occupied[-1]))
+        del data
+    requested = {'axis': axis, 'start': first, 'end': last}
+    actual = {'axis': axis, 'start': actual_first, 'end': actual_last}
+    return {'requested_alignment_range': requested, 'actual_feature_range': actual,
+        'expanded_for_confirmed_masks': actual != requested}
+
+
+class PetRadiomicsGbdtPredictor:
+    def __init__(self, model_subdir: str = 'prediction', pet_intensity_space: str = 'pet_raw'):
+        self.model_subdir = model_subdir
+        self.pet_intensity_space = pet_intensity_space
+
+    def predict(self, context: PipelineContext, aligned: list[MaskSet]) -> dict:
+        import joblib
+        import pandas as pd
+        from .clinical_features import CLINICAL_FEATURE_ORDER, build_clinical_features
+        from .radiomics_features import extract_pz_tz_features
+        directory = context.root / 'prediction'
+        views = directory / '.feature-input'
+        views.mkdir(parents=True)
+        by_kind = {item.kind: item for item in aligned}
+        pet = by_kind.get('pet')
+        if pet is None:
+            raise AnalysisError('预测缺少 PET 影像与分区 mask')
+        from app.modules.analysis.image_inputs import load_input
+        from app.modules.analysis.geometry import spatial_image, write_image, same_grid, validate_masks
+        # Display/registration retains quantitative rescaled PET. Only this
+        # provider's adapter chooses the declared training-input convention.
+        adapted = load_input(context, 'pet', target_space=self.pet_intensity_space)
+        if adapted.intensity_space != self.pet_intensity_space:
+            raise AnalysisError('PET 强度适配结果与模型契约不一致')
+        for kind in ['t2w', 'ct', 'pet']:
+            if kind not in by_kind:
+                raise AnalysisError(f'预测缺少 {kind.upper()} 影像与分区 mask')
+            validate_masks(by_kind[kind])
+        from app.modules.imaging.spatial import native_crop
+        import SimpleITK as sitk
+        feature_ranges = {kind: feature_range_for_masks(by_kind[kind]) for kind in ('t2w', 'ct', 'pet')}
+        def selection(item):
+            value = feature_ranges[item.kind]['actual_feature_range']
+            return (value['start'], value['end']), value['axis']
+        def crop(image, item):
+            interval, axis = selection(item)
+            return native_crop(image, interval, axis)
+        reference = crop(spatial_image(pet.image), pet)
+        model_pet, native_start = native_pet_crop(adapted.image, reference)
+        if not same_grid(model_pet, reference):
+            raise AnalysisError('PET 模型输入与已确认 mask 网格不一致')
+        pet_provenance = {**adapted.provenance, 'model_input_grid': 'native_crop_no_interpolation',
+            'model_input_native_start': native_start, 'model_input_size': list(model_pet.GetSize()),
+            'feature_range': feature_ranges['pet']}
+        model_pet_path = write_image(model_pet, directory / 'pet_model_input.nii.gz')
+        for kind, prefix in [('t2w', 'mri'), ('ct', 'ct'), ('pet', 'pet')]:
+            if kind not in by_kind:
+                raise AnalysisError(f'预测缺少 {kind.upper()} 影像与分区 mask')
+            item = by_kind[kind]
+            # Preserve this installed predictor's training preprocessing order.
+            # Shared inputs and exported masks stay on the complete LPI grid;
+            # only the feature adapter uses the selected ROI and legacy LPS axes.
+            feature_image = model_pet if kind == 'pet' else crop(spatial_image(item.image), item)
+            write_image(sitk.DICOMOrient(feature_image, 'LPS'), views / f'{prefix}.nii.gz')
+            for zone in ZONES:
+                mask = crop(spatial_image(item.masks[zone]), item)
+                write_image(sitk.DICOMOrient(mask, 'LPS'), views / f'{prefix}{zone}_mask.nii.gz')
+        context.checkpoint()
+        clinical, clinical_details = build_clinical_features(context.request['clinical'], views)
+        radiomics, radiomics_details = extract_pz_tz_features(views, context.model_root / self.model_subdir / 'radiomics_params.yaml')
+        features = {**radiomics, **{name: clinical[name] for name in CLINICAL_FEATURE_ORDER if name != 'volume_ml'}}
+        model = joblib.load(context.model_root / self.model_subdir / 'prostate_cancer_pipeline.pkl')
+        expected = list(model.feature_names_in_)
+        if set(expected) != set(features):
+            raise AnalysisError(f'预测特征与训练模型不一致：缺少 {len(set(expected) - set(features))} 项，多出 {len(set(features) - set(expected))} 项')
+        if any(not isinstance(value, (int, float)) or not math.isfinite(value) for value in features.values()):
+            raise AnalysisError('预测特征含空值、非数值或非有限数值')
+        context.checkpoint()
+        frame = pd.DataFrame([[features[name] for name in expected]], columns=expected)
+        probabilities = model.predict_proba(frame)[0]
+        classes = [value.item() if hasattr(value, 'item') else value for value in model.classes_]
+        if 1 not in classes:
+            raise AnalysisError('预测模型缺少恶性标签 1')
+        probability = float(probabilities[classes.index(1)])
+        if not math.isfinite(probability) or not 0 <= probability <= 1:
+            raise AnalysisError('预测模型返回了无效概率')
+        write_json(directory / 'features.json', {'feature_names': expected, 'values': [features[name] for name in expected],
+            'features': features, 'clinical_details': clinical_details, 'radiomics_details': radiomics_details,
+            'pet_intensity_space': self.pet_intensity_space, 'pet_input_provenance': pet_provenance,
+            'feature_preprocessing': {'roi': 'alignment_context_including_all_confirmed_mask_voxels',
+                'ranges': feature_ranges, 'voxel_axes': 'LPS',
+                'interpolation': 'none', 'shared_input_orientation': 'LPI'},
+            'excluded_from_model': ['volume_ml'], 'used_modalities': ['T2W masks', 'PET image/masks'],
+            'dwi_adc_used_by_current_predictor': False}, context.root)
+        with (directory / 'features.csv').open('w', newline='', encoding='utf-8-sig') as stream:
+            writer = csv.writer(stream); writer.writerow(expected); writer.writerow([features[name] for name in expected])
+        result = {'malignant_probability': probability, 'probability_percent': probability * 100,
+            'feature_count': len(expected), 'model_classes': classes, 'review_status': 'pending',
+            'risk_level': 'unknown', 'dwi_adc_used_by_current_predictor': False,
+            'feature_ranges': feature_ranges,
+            'pet_intensity_space': self.pet_intensity_space, 'pet_input_provenance': pet_provenance}
+        write_json(directory / 'result.json', result)
+        return result
