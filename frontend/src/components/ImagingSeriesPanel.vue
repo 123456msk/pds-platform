@@ -84,12 +84,6 @@ async function remove(row: ImagingSeriesRecord) {
   } catch (e) { ElMessage.error((e as Error).message) }
 }
 
-async function confirm(row: ImagingSeriesRecord) {
-  if (props.disabled) return
-  try { await imagingApi.confirm(props.examinationId, row.id); ElMessage.success('核查已确认'); emit('changed') }
-  catch (e) { ElMessage.error((e as Error).message) }
-}
-
 </script>
 
 <template>
@@ -108,7 +102,7 @@ async function confirm(row: ImagingSeriesRecord) {
         <ElTableColumn label="切片数" width="80"><template #default="{ row }">{{ row.slice_count }}</template></ElTableColumn>
         <ElTableColumn label="分辨率" width="110"><template #default="{ row }">{{ row.width }}×{{ row.height }}</template></ElTableColumn>
         <ElTableColumn label="状态" width="100"><template #default="{ row }"><ElTag :type="statusType(row)" size="small">{{ statusText(row) }}</ElTag></template></ElTableColumn>
-        <ElTableColumn label="操作" width="280" fixed="right"><template #default="{ row }"><ElButton size="small" plain type="primary" :icon="View" @click="openPreview(row)">查看</ElButton><ElButton link @click="details = row">详情</ElButton><ElButton v-if="row.review_status !== 'confirmed'" link type="primary" :disabled="disabled || row.conversion_status !== 'ready' || row.parse_status !== 'ready'" @click="confirm(row)">确认核查</ElButton><ElButton link type="danger" :disabled="disabled" :icon="Delete" @click="remove(row)">移除</ElButton></template></ElTableColumn>
+        <ElTableColumn label="操作" width="220" fixed="right"><template #default="{ row }"><ElButton size="small" plain type="primary" :icon="View" @click="openPreview(row)">查看</ElButton><ElButton link @click="details = row">详情</ElButton><ElButton link type="danger" :disabled="disabled" :icon="Delete" @click="remove(row)">移除</ElButton></template></ElTableColumn>
       </ElTable>
     </div>
 

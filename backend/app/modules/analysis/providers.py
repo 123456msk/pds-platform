@@ -3,7 +3,7 @@ import importlib
 import importlib.util
 from dataclasses import dataclass, field
 from app.core.config import Settings
-from .artifacts import sha256
+from .artifacts import sha256, cached_sha256
 from .contracts import AnalysisError
 
 
@@ -66,13 +66,15 @@ def availability(settings: Settings, spec: ProviderSpec) -> list[str]:
     return problems
 
 
-def snapshot(settings: Settings, selection: dict | None = None) -> dict:
+def snapshot(settings: Settings, selection: dict | None = None, stages=None) -> dict:
     result = {}
     for stage, spec in configured(settings, selection).items():
+        if stages is not None and stage not in stages:
+            continue
         files = sorted({path for pattern in spec.artifacts for path in settings.model_root.glob(pattern)})
         result[stage] = {'id': spec.id, 'version': spec.version, 'configuration': spec.configuration,
             'spatial_contract': spec.spatial_contract, 'output_masks': spec.output_masks,
-            'artifacts': {path.relative_to(settings.model_root).as_posix(): sha256(path) for path in files}}
+            'artifacts': {path.relative_to(settings.model_root).as_posix(): cached_sha256(path) for path in files}}
     return result
 
 

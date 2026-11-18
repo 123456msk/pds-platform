@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from app.core import storage
 from app.models import AnalysisJob, Examination, ImagingSeries, ImagingStudy, ImportJob, Patient
 from app.modules.imaging.storage import model_input_metadata, public_metadata
-from .artifacts import sha256, write_json
+from .artifacts import sha256, cached_sha256, write_json
 from .contracts import AnalysisError, PipelineContext, VolumeInput
 from .schemas import AnalysisInput
 
@@ -25,17 +25,10 @@ def ensure_analysis_idle(db: Session, examination_id: int):
         raise HTTPException(409, 'AI 分析正在排队或执行，请等待结束或取消后再修改影像')
 
 
-def validate_submission(db: Session, payload: AnalysisInput) -> tuple[Examination, dict]:
-    patient = db.get(Patient, payload.patient_id)
+def snapshot_inputs(db: Session, exam: Examination, payload: AnalysisInput) -> dict:
+    patient = db.get(Patient, exam.patient_id)
     if patient is None:
         raise HTTPException(404, '患者不存在')
-    exam = db.scalar(select(Examination).where(Examination.id == payload.examination_id).with_for_update())
-    if exam is None:
-        raise HTTPException(404, '检查不存在')
-    if exam.patient_id != payload.patient_id:
-        raise HTTPException(400, '检查不属于所选患者')
-    ensure_analysis_idle(db, exam.id)
-    ensure_images_reviewed(db, exam.id)
     result = payload.model_dump()
     result['clinical'] = {**(result.get('clinical') or {}), 'age': patient.age}
     result['series'] = {}
@@ -66,8 +59,8 @@ def validate_submission(db: Session, payload: AnalysisInput) -> tuple[Examinatio
             raise HTTPException(422, 'DWI 配准影像组超出第四维范围')
         archive = storage.absolute_path(series.volume_id, series.relative_path) if series.file_format == 'dicom' else None
         result['series'][kind] = {'series_id': series.id, 'series_type': required_type, 'volume_id': series.volume_id,
-            'nifti_path': series.nifti_path, 'sha256': sha256(image), 'shape': shape,
-            'archive_path': series.relative_path if archive else '', 'archive_sha256': sha256(archive) if archive and archive.is_file() else '',
+            'nifti_path': series.nifti_path, 'sha256': cached_sha256(image), 'shape': shape,
+            'archive_path': series.relative_path if archive else '', 'archive_sha256': cached_sha256(archive) if archive and archive.is_file() else '',
             'model_input_metadata': metadata}
     from app.modules.imaging.spatial import CONTRACT_VERSION, validate_range
     result['spatial_contract'] = CONTRACT_VERSION
@@ -78,7 +71,7 @@ def validate_submission(db: Session, payload: AnalysisInput) -> tuple[Examinatio
                 result['range_geometry'][key] = validate_range(selected.model_dump(), result['series'][kind]['model_input_metadata']['geometry'])
             except ValueError as error:
                 raise HTTPException(422, f'{kind.upper()}：{error}') from error
-    return exam, result
+    return result
 
 
 def materialize(snapshot: dict, root: Path, model_root: Path, checkpoint, timeout: int) -> PipelineContext:
@@ -90,7 +83,10 @@ def materialize(snapshot: dict, root: Path, model_root: Path, checkpoint, timeou
             raise AnalysisError(f'{kind.upper()} 输入已不存在')
         image = root / 'inputs' / f'{kind}.nii.gz'
         image.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, image)
+        # A verified parent already contains the exact immutable input. Avoid
+        # copying it a second time; still hash the task-owned bytes below.
+        if not image.is_file():
+            shutil.copy2(source, image)
         if sha256(image) != value['sha256']:
             raise AnalysisError(f'{kind.upper()} 影像已发生变化，请重新核查后提交')
         # Immutable byte-for-byte copy of the exact standard volume the viewer
@@ -162,10 +158,3 @@ def input_readiness(db: Session, examination_id: int) -> dict:
     return {'series': rows, 'selected_series': selected, 'problems': problems,
         'images_reviewed': reviewed, 'analysis_enabled': not problems,
         'images_pending': pending, 'active_imports': imports}
-
-
-def ensure_images_reviewed(db: Session, examination_id: int) -> dict:
-    readiness = input_readiness(db, examination_id)
-    if not readiness['images_reviewed']:
-        raise HTTPException(409, REVIEW_REQUIRED)
-    return readiness

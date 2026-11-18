@@ -35,7 +35,7 @@ def _extract_zone(extractor, image_path: Path, mask_path: Path, prefix: str) -> 
     return features
 
 
-def extract_pz_tz_features(results_directory: Path, params_path: Path) -> tuple[dict, dict]:
+def extract_pz_tz_features(results_directory: Path, params_path: Path, progress=lambda stage: None) -> tuple[dict, dict]:
     image_path = results_directory / "pet.nii.gz"
     pz_mask = results_directory / "petpz_mask.nii.gz"
     tz_mask = results_directory / "pettz_mask.nii.gz"
@@ -44,7 +44,9 @@ def extract_pz_tz_features(results_directory: Path, params_path: Path) -> tuple[
             raise FileNotFoundError(f"预测输入文件不存在：{required}")
 
     extractor = featureextractor.RadiomicsFeatureExtractor(str(params_path))
+    progress('CPU：提取 PET 外周带影像组学特征')
     pz_features = _extract_zone(extractor, image_path, pz_mask, "PZ")
+    progress('CPU：提取 PET 移行带影像组学特征')
     tz_features = _extract_zone(extractor, image_path, tz_mask, "TZ")
     merged = {**pz_features, **tz_features}
     return merged, {

@@ -1,9 +1,10 @@
-import type { VoxelChange } from './types'
+import type { Vec3, VoxelChange } from './types'
 
 type Delta = { index: number; before: number; after: number }
-export interface SliceEditSnapshot { baseline: Map<number, number>; values: Map<number, number>; undo: Delta[][]; redo: Delta[][] }
+export interface SliceEditSnapshot { baseline: Map<number, number>; values: Map<number, number>; undo: Delta[][]; redo: Delta[][]; saved?: Map<number, number> }
 /** Keep edits in global voxel indices without allocating a complete label volume. */
 export class SliceEditHistory {
+  private saved = new Map<number, number>()
   private baseline = new Map<number, number>()
   private values = new Map<number, number>()
   private stroke = new Map<number, Delta>()
@@ -11,11 +12,27 @@ export class SliceEditHistory {
   private redoStack: Delta[][] = []
   private labels?: Uint8Array
   private offset = 0
+  private dirtyCount = 0
+  // Three sparse plane indexes at most; no full-volume label buffers or per-voxel objects.
+  private planes = new Map<string, { axis: 0 | 1 | 2; dimensions: Vec3; slices: Map<number, number[]> }>()
+  private planeIndex(index: number, dimensions: Vec3, axis: 0 | 1 | 2) {
+    return axis === 0 ? index % dimensions[0] : axis === 1 ? Math.floor(index / dimensions[0]) % dimensions[1] : Math.floor(index / (dimensions[0] * dimensions[1]))
+  }
+  private indexValue(plane: { axis: 0 | 1 | 2; dimensions: Vec3; slices: Map<number, number[]> }, index: number) {
+    const slice = this.planeIndex(index, plane.dimensions, plane.axis)
+    let indices = plane.slices.get(slice)
+    if (!indices) { indices = []; plane.slices.set(slice, indices) }
+    indices.push(index)
+  }
   bind(labels: Uint8Array, offset: number) {
     this.labels = labels; this.offset = offset
     for (const [index, value] of this.values) if (index >= offset && index < offset + labels.length) labels[index - offset] = value
   }
   private put(index: number, value: number) {
+    const original = this.baseline.get(index), saved = this.saved.get(index) ?? original
+    const previous = this.values.get(index) ?? original
+    this.dirtyCount += Number(value !== saved) - Number(previous !== saved)
+    if (!this.values.has(index)) for (const plane of this.planes.values()) this.indexValue(plane, index)
     this.values.set(index, value)
     if (this.labels && index >= this.offset && index < this.offset + this.labels.length) this.labels[index - this.offset] = value
   }
@@ -33,10 +50,22 @@ export class SliceEditHistory {
     this.put(index, value)
   }
   get valuesForDisplay() { return this.values.entries() }
+  /** Visiting a slice costs its edited voxels, independent of edits on other slices. */
+  *valuesForPlane(dimensions: Vec3, axis: 0 | 1 | 2, slice: number): IterableIterator<[number, number]> {
+    const key = `${dimensions.join(':')}:${axis}`
+    let plane = this.planes.get(key)
+    if (!plane) {
+      plane = { axis, dimensions: [...dimensions], slices: new Map() }
+      for (const index of this.values.keys()) this.indexValue(plane, index)
+      this.planes.set(key, plane)
+      if (this.planes.size > 3) this.planes.delete(this.planes.keys().next().value!)
+    }
+    for (const index of plane.slices.get(slice) ?? []) yield [index, this.values.get(index)!]
+  }
   get canUndo() { return this.stroke.size > 0 || this.undoStack.length > 0 }
   get canRedo() { return this.redoStack.length > 0 }
-  snapshot(): SliceEditSnapshot { this.commit(); return { baseline: new Map(this.baseline), values: new Map(this.values), undo: this.undoStack.map(step => step.map(value => ({...value}))), redo: this.redoStack.map(step => step.map(value => ({...value}))) } }
-  restore(snapshot: SliceEditSnapshot) { this.baseline = new Map(snapshot.baseline); this.values = new Map(snapshot.values); this.undoStack = snapshot.undo.map(step => step.map(value => ({...value}))); this.redoStack = snapshot.redo.map(step => step.map(value => ({...value}))); this.stroke.clear(); this.labels = undefined }
+  snapshot(): SliceEditSnapshot { this.commit(); return { saved: new Map(this.saved), baseline: new Map(this.baseline), values: new Map(this.values), undo: this.undoStack.map(step => step.map(value => ({...value}))), redo: this.redoStack.map(step => step.map(value => ({...value}))) } }
+  restore(snapshot: SliceEditSnapshot) { this.saved = new Map(snapshot.saved); this.baseline = new Map(snapshot.baseline); this.values = new Map(snapshot.values); this.undoStack = snapshot.undo.map(step => step.map(value => ({...value}))); this.redoStack = snapshot.redo.map(step => step.map(value => ({...value}))); this.stroke.clear(); this.labels = undefined; this.planes.clear(); this.dirtyCount = 0; for (const [index, original] of this.baseline) if (this.values.get(index) !== (this.saved.get(index) ?? original)) this.dirtyCount++ }
   commit() {
     const deltas = [...this.stroke.values()].filter(delta => delta.before !== delta.after)
     this.stroke.clear()
@@ -62,6 +91,17 @@ export class SliceEditHistory {
     return [...this.baseline].filter(([index, original]) => this.values.get(index) !== original)
       .map(([index]) => ({ index, label: this.values.get(index)! })).sort((a, b) => a.index - b.index)
   }
-  get dirty() { for (const [index, original] of this.baseline) if (this.values.get(index) !== original) return true; return false }
-  markSaved() { this.baseline.clear(); this.values.clear(); this.stroke.clear(); this.undoStack = []; this.redoStack = [] }
+  getUnsavedChanges(limit: number): VoxelChange[] | undefined {
+    this.commit()
+    if (this.dirtyCount > limit) return undefined
+    const changes: VoxelChange[] = []
+    if (!this.dirtyCount) return changes
+    for (const [index, label] of this.values) {
+      const saved = this.saved.get(index) ?? this.baseline.get(index)
+      if (label !== saved) changes.push({ index, label })
+    }
+    return changes
+  }
+  get dirty() { return this.dirtyCount > 0 }
+  markSaved(preserve = false) { this.dirtyCount = 0; if (preserve) { this.commit(); this.saved = new Map(this.values); this.undoStack = []; this.redoStack = []; return } this.saved.clear(); this.baseline.clear(); this.values.clear(); this.stroke.clear(); this.undoStack = []; this.redoStack = []; this.planes.clear() }
 }

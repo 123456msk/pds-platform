@@ -4,6 +4,8 @@ import { externalZipFiles } from './externalZip'
 import { WORKSPACE_MANIFEST, parseWorkspaceManifest, restoredWorkspaceSource } from './workspaceFormat'
 
 self.onmessage = async ({ data }: MessageEvent<{ files: File[]; cacheDirectory: string }>) => {
+  // Returning File references in the same message graph preserves their identity in sources.
+  const inputRecords = data.files.map((file, index) => ({ file, index }))
   const sources: ReadingSource[] = [], warnings: string[] = []
   const groups = new Map<string, { files: File[]; headers: DicomHeader[] }>()
   const cacheRecords: { file: File; path: string }[] = []
@@ -60,7 +62,7 @@ self.onmessage = async ({ data }: MessageEvent<{ files: File[]; cacheDirectory: 
       const manifestPath=(directoryManifest.webkitRelativePath||directoryManifest.name).replaceAll('\\','/'),prefix=manifestPath.slice(0,-WORKSPACE_MANIFEST.length)
       const files=new Map(data.files.map(file=>[(file.webkitRelativePath||file.name).replaceAll('\\','/'),file]).filter(([path])=>(path as string).startsWith(prefix)).map(([path,file])=>[(path as string).slice(prefix.length),file as File]))
       await restoreWorkspace(directoryManifest,files)
-      self.postMessage({result:{sources,warnings,workspace},cacheRecords});return
+      self.postMessage({result:{sources,warnings,workspace},cacheRecords,inputRecords});return
     }
     for (const file of data.files) {
       progress(`正在读取 ${file.name}`)
@@ -99,6 +101,6 @@ self.onmessage = async ({ data }: MessageEvent<{ files: File[]; cacheDirectory: 
       } catch (error) { warnings.push(`${headers[0]?.description || files[0]?.name}：${(error as Error).message}`) }
     }
     if (unreadable > 30) warnings.push(`另有 ${unreadable - 30} 个文件无法读取`)
-    self.postMessage({ result: { sources, warnings, workspace }, cacheRecords })
+    self.postMessage({ result: { sources, warnings, workspace }, cacheRecords, inputRecords })
   } catch (error) { self.postMessage({ error: (error as Error).message }) }
 }

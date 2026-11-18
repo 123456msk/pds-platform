@@ -50,6 +50,8 @@ class PipelineContext:
     model_root: Path
     checkpoint: Callable[[], None] = lambda: None
     timeout_seconds: int = 14400
+    progress: Callable[[str], None] = lambda stage: None
+    model_identity: dict = field(default_factory=dict)
 
 
 class LocalizationProvider(Protocol):

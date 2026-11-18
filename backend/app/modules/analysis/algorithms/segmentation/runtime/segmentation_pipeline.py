@@ -13,16 +13,20 @@ from time import perf_counter
 warnings.filterwarnings('ignore')
 import logging
 nnUNet_raw = os.path.join("nnUnet_paths", "nnUNet_raw")
+progress = lambda stage: None
 
 def segmentor_pipeline_operation(output_volume:str, pats:dict):
     segmentor = Segmentor()
+    progress('准备完整 T2WI')
     started = perf_counter()
     segmentor.wg_model(pats)
     wg_completed = perf_counter()
+    progress('生成前列腺分区输入')
     segmentor.preparation_zones(input_patients=pats)
     zone_preparation_completed = perf_counter()
     segmentor.zones_model()
     zones_completed = perf_counter()
+    progress('分割后处理与空间恢复')
     segmentor.post_process_zones(output_patient_folder=output_volume, pats=pats)
     postprocess_completed = perf_counter()
     segmentor.saving()
@@ -36,10 +40,12 @@ def segmentor_pipeline_operation(output_volume:str, pats:dict):
         "postprocess": round(postprocess_completed - zones_completed, 3),
         "saving": round(saving_completed - postprocess_completed, 3),
         "cleanup": round(cleanup_completed - saving_completed, 3),
+        "models": segmentor.model_timings,
     }
 
 class Segmentor:
     def __init__(self):
+        self.model_timings = {}
         self.pats_for_wg_inference = None
         self.pats_for_wg = None
         self.wg_dict_original = None
@@ -57,6 +63,7 @@ class Segmentor:
         self.pats_for_wg = self.preparation_wg(input_patients = input_patients)
         wg_nn = nnUnet_call.WGNNUnet(input_path="Dataset016_WgSegmentationPNetAndPicai", output_path="OutcomesWG")
         wg_nn.prediction()
+        self.model_timings['whole_gland'] = wg_nn.timings
         self.pats_for_wg_inference = wg_nn.return_paths(pats_for_wg=self.pats_for_wg)
 
     def preparation_zones(self, input_patients:dict):
@@ -67,6 +74,7 @@ class Segmentor:
     def zones_model(self):
         zones_nn = nnUnet_call.ZonesNNUnet(input_path="Dataset019_ProstateZonesSegmentationWgFilteredLessDilated", output_path="OutcomesZones")
         zones_nn.prediction()
+        self.model_timings['zones'] = zones_nn.timings
         self.pats_for_zones = zones_nn.return_paths(pats_for_wg_inference=self.pats_for_wg_inference)
         logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
     

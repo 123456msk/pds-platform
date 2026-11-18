@@ -2,8 +2,15 @@
 import csv
 import math
 from itertools import product
+from functools import lru_cache
 from app.modules.analysis.artifacts import write_json
 from app.modules.analysis.contracts import AnalysisError, MaskSet, PipelineContext, ZONES
+
+
+@lru_cache(maxsize=2)
+def _load_model(path, verified_identity):
+    import joblib
+    return joblib.load(path)
 
 
 def native_pet_crop(image, reference):
@@ -66,7 +73,6 @@ class PetRadiomicsGbdtPredictor:
         self.pet_intensity_space = pet_intensity_space
 
     def predict(self, context: PipelineContext, aligned: list[MaskSet]) -> dict:
-        import joblib
         import pandas as pd
         from .clinical_features import CLINICAL_FEATURE_ORDER, build_clinical_features
         from .radiomics_features import extract_pz_tz_features
@@ -119,9 +125,11 @@ class PetRadiomicsGbdtPredictor:
                 write_image(sitk.DICOMOrient(mask, 'LPS'), views / f'{prefix}{zone}_mask.nii.gz')
         context.checkpoint()
         clinical, clinical_details = build_clinical_features(context.request['clinical'], views)
-        radiomics, radiomics_details = extract_pz_tz_features(views, context.model_root / self.model_subdir / 'radiomics_params.yaml')
+        radiomics, radiomics_details = extract_pz_tz_features(views, context.model_root / self.model_subdir / 'radiomics_params.yaml', context.progress)
         features = {**radiomics, **{name: clinical[name] for name in CLINICAL_FEATURE_ORDER if name != 'volume_ml'}}
-        model = joblib.load(context.model_root / self.model_subdir / 'prostate_cancer_pipeline.pkl')
+        context.progress('CPU：加载预测模型并计算风险')
+        model = _load_model(str((context.model_root / self.model_subdir / 'prostate_cancer_pipeline.pkl').resolve()),
+                            tuple(sorted(context.model_identity.items())))
         expected = list(model.feature_names_in_)
         if set(expected) != set(features):
             raise AnalysisError(f'预测特征与训练模型不一致：缺少 {len(set(expected) - set(features))} 项，多出 {len(set(features) - set(expected))} 项')
@@ -147,7 +155,7 @@ class PetRadiomicsGbdtPredictor:
         with (directory / 'features.csv').open('w', newline='', encoding='utf-8-sig') as stream:
             writer = csv.writer(stream); writer.writerow(expected); writer.writerow([features[name] for name in expected])
         result = {'malignant_probability': probability, 'probability_percent': probability * 100,
-            'feature_count': len(expected), 'model_classes': classes, 'review_status': 'pending',
+            'feature_count': len(expected), 'model_classes': classes,
             'risk_level': 'unknown', 'dwi_adc_used_by_current_predictor': False,
             'feature_ranges': feature_ranges,
             'pet_intensity_space': self.pet_intensity_space, 'pet_input_provenance': pet_provenance}

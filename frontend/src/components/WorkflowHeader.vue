@@ -12,7 +12,25 @@ const eid=Number(route.params.examinationId),base=`/patients/${route.params.pati
 const importing=computed(()=>imports.activeTasks.some(t=>t.examinationId===eid))
 let timer:ReturnType<typeof setTimeout>|undefined,stopped=false
 async function refresh(){try{const value=await workflowApi.get(eid);if(!stopped){state.value=value;error.value='';emit('loaded',value)}}catch(e){error.value=(e as Error).message}}
-async function poll(){await refresh();if(!stopped)timer=setTimeout(poll,4000)}
+async function poll(){
+  const active = Object.values(state.value?.stages || {}).some(job => ['queued','running'].includes(job.status))
+  if (active && state.value) {
+    try {
+      const updates = await workflowApi.status(eid)
+      if (stopped) return
+      let changed = false
+      const byId = new Map(updates.jobs.map(job => [job.id, job]))
+      for (const job of Object.values(state.value.stages)) {
+        const update = byId.get(job.id)
+        if (!update || update.status !== job.status) changed = true
+        else Object.assign(job, update)
+      }
+      if (changed) await refresh()
+      else emit('loaded', state.value)
+    } catch { await refresh() }
+  } else await refresh()
+  if(!stopped)timer=setTimeout(poll,active?1000:4000)
+}
 function go(key:string){router.push(base+({images:'',analysis:'/analysis',report:'/report',archive:'/archive'}[key]||''))}
 function backToPatient(){if(!openPatientPage(Number(route.params.patientId)))ElMessage.warning('浏览器阻止了新页面，请允许本站打开新标签页后重试')}
 function backToCases(){if(!openWorkspacePage('/patients'))ElMessage.warning('未能打开病例中心，请允许本站打开新标签页后重试')}

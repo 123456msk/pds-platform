@@ -46,27 +46,11 @@ class NnUNetProstateSegmenter:
         # A lossless axis permutation/flip makes equivalent native storage
         # orders identical for this model. It never selects or drops slices.
         model_input = write_image(sitk.DICOMOrient(reference, 'LPS'), directory / 'model_input.nii.gz')
-        command = [sys.executable, '-B', '-m', 'app.modules.analysis.algorithms.segmentation.runner',
-            '--input', str(model_input), '--weights', str(context.model_root / self.model_subdir),
-            '--output', str(directory), '--workspace', str(context.root / '.nnunet-workspace')]
-        log = directory / 'inference.log'
-        environment = {**os.environ, 'PYTHONUNBUFFERED': '1', 'PYTHONDONTWRITEBYTECODE': '1'}
-        with log.open('w', encoding='utf-8') as stream:
-            process = subprocess.Popen(command, cwd=Path(__file__).resolve().parents[5], env=environment,
-                stdout=stream, stderr=subprocess.STDOUT, start_new_session=os.name != 'nt',
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
-            started = time.monotonic()
-            try:
-                while process.poll() is None:
-                    context.checkpoint()
-                    if time.monotonic() - started > context.timeout_seconds:
-                        raise AnalysisError('分割推理超过任务时限')
-                    time.sleep(0.5)
-                if process.returncode:
-                    raise AnalysisError(f'分割推理失败（退出码 {process.returncode}），详情见 inference.log')
-            finally:
-                stop_process(process)
+        from .resident import infer
+        reused = infer(context, model_input, context.model_root / self.model_subdir, directory)
         runtime = json.loads((directory / 'runtime.json').read_text(encoding='utf-8'))
+        runtime['resident_reused'] = reused
+        context.progress('恢复标准影像网格并保存分割结果')
         for zone in ZONES:
             for suffix, interpolator, dtype in [('', sitk.sitkNearestNeighbor, sitk.sitkUInt8),
                 ('_probability', sitk.sitkLinear, sitk.sitkFloat32)]:

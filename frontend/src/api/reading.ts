@@ -1,3 +1,5 @@
+import type { Workflow } from './workflow'
+import { registerRecordResponse } from '../utils/recordEditing'
 import { request } from './client'
 import { reconcileReadingSources } from '../utils/reading/sourceRevision'
 
@@ -39,6 +41,7 @@ export interface ReadingGeometry {
   anatomical_axes?: Record<'axial' | 'coronal' | 'sagittal', { axis: 0 | 1 | 2; reverse: boolean; count: number }>
 }
 export interface ReadingImage {
+  streamable?: boolean
   url: string
   content_id?: string
   file?: File
@@ -80,12 +83,30 @@ export interface ReadingCatalog {
   exam_number: string
   sources: ReadingSource[]
   warnings: string[]
+  mask_patch_limit?: number
 }
 export interface VoxelChange { index: number; label: number }
+export type MaskZone = 'wg' | 'pz' | 'tz'
+export type MaskVoxelPatch = Partial<Record<MaskZone, VoxelChange[]>>
 function revisionBase(source: ReadingSource) {
   const grid = source.image.geometry?.grid_id, content = source.image.content_id
   if (!grid || !content) throw new Error('影像版本信息不完整，请刷新影像后再保存修改')
   return { base_grid_id: grid, base_image_content_id: content }
+}
+export interface MaskSaveResult {
+  job_id: number
+  source_id: string
+  review_status: string
+  is_current: boolean
+  can_confirm: boolean
+  validation_issues: { kind: string; issues: string[] }[]
+  workflow: Workflow
+}
+function acceptSavedRevision(id: number, result: MaskSaveResult) {
+  // The new job must be bound to its examination before a job-only confirmation mutation.
+  registerRecordResponse(`/examinations/${id}/workflow`, result.workflow)
+  window.dispatchEvent(new CustomEvent('pds:workflow-updated', { detail: { examinationId: id, workflow: result.workflow } }))
+  return result
 }
 export const readingApi = {
   catalog: (id: number, jobId?: number, seriesIds?: number[], kinds?: string[]) => {
@@ -101,16 +122,30 @@ export const readingApi = {
     })
   },
   save: (id: number, source: ReadingSource, changes: VoxelChange[]) =>
-    request<{ job_id: number; source_id: string }>(`/examinations/${id}/reading/revisions`, {
+    request<MaskSaveResult>(`/examinations/${id}/reading/revisions`, {
       method: 'POST',
       body: JSON.stringify({ job_id: source.job_id, kind: source.kind, base_source_id: source.id, ...revisionBase(source), changes }),
-    }, 120000),
-  saveFiles: (id: number, source: ReadingSource, masks: { zone: string; file: File }[]) => {
+    }, 120000).then(result => acceptSavedRevision(id, result)),
+  savePatch: (id: number, source: ReadingSource, masks: MaskVoxelPatch) =>
+    request<MaskSaveResult>(`/examinations/${id}/reading/revisions/patch`, {
+      method: 'POST',
+      body: JSON.stringify({ job_id: source.job_id, kind: source.kind, base_source_id: source.id, ...revisionBase(source), masks }),
+    }, 120000).then(result => acceptSavedRevision(id, result)),
+  saveFiles: async (id: number, source: ReadingSource, masks: { zone: string; file: File }[]) => {
     const base = revisionBase(source)
     const body = new FormData()
     body.set('job_id', String(source.job_id)); body.set('kind', source.kind); body.set('base_source_id', source.id)
     body.set('base_grid_id', base.base_grid_id); body.set('base_image_content_id', base.base_image_content_id)
-    for (const mask of masks) body.append('mask_files', mask.file, `${mask.zone}.nii`)
-    return request<{job_id:number;source_id:string;validation_issues?:{kind:string;issues:string[]}[]}>(`/examinations/${id}/reading/revisions/files`, {method:'POST',body}, 600000)
+    for (const { zone, file } of masks) {
+      if (file.size >= 1024 * 1024 && typeof CompressionStream !== 'undefined') {
+        const compressed = await new Response(file.stream().pipeThrough(new CompressionStream('gzip'))).blob()
+        if (compressed.size < file.size) {
+          body.append('mask_files', compressed, `${zone}.nii.gz`)
+          continue
+        }
+      }
+      body.append('mask_files', file, `${zone}.nii`)
+    }
+    return request<MaskSaveResult>(`/examinations/${id}/reading/revisions/files`, {method:'POST',body}, 600000).then(result => acceptSavedRevision(id, result))
   },
 }

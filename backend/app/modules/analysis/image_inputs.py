@@ -46,8 +46,8 @@ def load_input(context: PipelineContext, kind: str, target_space: str | None = N
             return ImageInput(image, space, source_format, provenance)
         # The legacy provider explicitly requests stored pixels. This is a
         # versioned compatibility convention, not an inferred SUV conversion.
-        from pds_image_standardizer import StandardizationError
-        from pds_image_standardizer.dicom import standardize_dicom
+        from app.modules.imaging.standardizer import StandardizationError
+        from app.modules.imaging.standardizer.dicom import standardize_dicom
         records = extract_dicom_zip(volume.archive, context.root / '.dicom' / kind)
         raw_path = context.root / '.model-inputs' / 'pet-stored.nii.gz'
         try:

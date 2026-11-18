@@ -2,13 +2,13 @@
 from functools import lru_cache
 import math
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 import nibabel as nib
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.routing import APIRoute
-from pydantic import BaseModel, ConfigDict, Field, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from starlette.formparsers import MultiPartException, MultiPartParser
@@ -22,6 +22,8 @@ from .probe import slice_provenance
 
 MAX_REVISION_BYTES = 200 * 1024 * 1024
 MAX_MASK_UPLOAD_BYTES = 4 * 1024 ** 3
+MAX_MASK_PATCH_VOXELS = 100_000
+MAX_MASK_PATCH_BYTES = 8 * 1024 * 1024
 
 
 class ReadingRoute(APIRoute):
@@ -47,13 +49,14 @@ class ReadingRoute(APIRoute):
                     return await handler(request)
                 finally:
                     await form.close()
-            if request.method == 'POST' and request.url.path.endswith('/reading/revisions'):
+            if request.method == 'POST' and request.url.path.endswith(('/reading/revisions', '/reading/revisions/patch')):
+                limit = MAX_MASK_PATCH_BYTES if request.url.path.endswith('/patch') else MAX_REVISION_BYTES
                 raw_length = request.headers.get('content-length', '')
-                if raw_length and (not raw_length.isdigit() or int(raw_length) > MAX_REVISION_BYTES):
+                if raw_length and (not raw_length.isdigit() or int(raw_length) > limit):
                     raise HTTPException(413, '标注差异数据过大，请分批修改并保存')
                 data = bytearray()
                 async for chunk in request.stream():
-                    if len(data) + len(chunk) > MAX_REVISION_BYTES:
+                    if len(data) + len(chunk) > limit:
                         raise HTTPException(413, '标注差异数据过大，请分批修改并保存')
                     data.extend(chunk)
                 request._body = bytes(data)
@@ -118,7 +121,7 @@ def _header(path: str, size: int, modified_ns: int) -> dict:
 
 def volume_info(path: Path, url: str) -> dict:
     info = path.stat()
-    return {'url': url, 'name': path.name, **_header(str(path), info.st_size, info.st_mtime_ns)}
+    return {'url': url, 'streamable': True, 'name': path.name, **_header(str(path), info.st_size, info.st_mtime_ns)}
 
 
 def job_volume_url(examination_id: int, job: AnalysisJob, kind: str, role: str, relative: str) -> str:
@@ -237,11 +240,11 @@ def reading_catalogue(examination_id: int, job_id: int | None = Query(None, gt=0
             except (KeyError, TypeError, OSError, ValueError, HTTPException, nib.filebasedimages.ImageFileError):
                 warnings.append(f'{job.job_no} 的 {KIND_LABELS[kind]} 结果文件不可读取')
     return {'examination_id': exam.id, 'patient_id': exam.patient_id, 'patient_name': patient.name if patient else '',
-        'exam_number': exam.exam_number, 'sources': sources, 'warnings': warnings}
+        'exam_number': exam.exam_number, 'sources': sources, 'warnings': warnings, 'mask_patch_limit': MAX_MASK_PATCH_VOXELS}
 
 
 @router.get('/examinations/{examination_id}/reading/jobs/{job_id}/{kind}/{role}')
-def read_volume(examination_id: int, job_id: int, kind: str, role: Literal['image', 'wg', 'pz', 'tz'],
+def read_volume(examination_id: int, job_id: int, kind: str, role: Literal['image', 'wg', 'pz', 'tz'], request: Request,
     user=Depends(clinical), db: Session = Depends(db_session)):
     exam_record(db, examination_id)
     job = db.get(AnalysisJob, job_id)
@@ -254,7 +257,8 @@ def read_volume(examination_id: int, job_id: int, kind: str, role: Literal['imag
     path = artifact_path(job, relative)
     if not path.name.lower().endswith(('.nii', '.nii.gz')):
         raise HTTPException(404, '结果不是 NIfTI 影像')
-    return FileResponse(path, media_type='application/octet-stream', filename=path.name)
+    from .streaming import slice_response
+    return slice_response(path, request) or FileResponse(path, media_type='application/octet-stream', filename=path.name)
 
 
 class VoxelChange(BaseModel):
@@ -263,14 +267,31 @@ class VoxelChange(BaseModel):
     label: StrictInt = Field(ge=0, le=3)
 
 
-class MaskRevisionInput(BaseModel):
+class MaskRevisionBase(BaseModel):
     model_config = ConfigDict(extra='forbid')
     job_id: StrictInt = Field(gt=0)
     kind: Literal['t2w', 'ct', 'pet', 'dwi', 'adc']
     base_source_id: str = Field(min_length=1, max_length=100)
     base_grid_id: str = Field(min_length=1, max_length=64)
     base_image_content_id: str = Field(min_length=1, max_length=64)
+
+
+class MaskRevisionInput(MaskRevisionBase):
     changes: list[VoxelChange] = Field(min_length=1, max_length=5_000_000)
+
+
+class BinaryVoxelChange(VoxelChange):
+    label: StrictInt = Field(ge=0, le=1)
+
+
+class MaskPatchInput(MaskRevisionBase):
+    masks: dict[Literal['wg', 'pz', 'tz'], Annotated[list[BinaryVoxelChange], Field(min_length=1, max_length=MAX_MASK_PATCH_VOXELS)]] = Field(min_length=1, max_length=3)
+
+    @model_validator(mode='after')
+    def limit_total_changes(self):
+        if sum(map(len, self.masks.values())) > MAX_MASK_PATCH_VOXELS:
+            raise ValueError('标注差异数据过大，请分批保存')
+        return self
 
 
 @router.post('/examinations/{examination_id}/reading/revisions/files', status_code=201)
@@ -304,3 +325,10 @@ def save_mask_revision(examination_id: int, payload: MaskRevisionInput, request:
     user=Depends(clinical), db: Session = Depends(db_session)):
     from .revisions import save_revision
     return save_revision(db, request, user, examination_id, payload)
+
+
+@router.post('/examinations/{examination_id}/reading/revisions/patch', status_code=201)
+def save_mask_patch(examination_id: int, payload: MaskPatchInput, request: Request,
+    user=Depends(clinical), db: Session = Depends(db_session)):
+    from .revisions import save_revision
+    return save_revision(db, request, user, examination_id, payload, mask_changes=payload.masks)

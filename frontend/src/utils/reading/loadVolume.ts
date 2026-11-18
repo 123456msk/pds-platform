@@ -10,7 +10,8 @@ const MAX_IDLE_DISK_BYTES = 2 * 1024 * 1024 * 1024
 const MAX_IDLE_FILES = 32
 const MAX_DECODED_BYTES = 128 * 1024 * 1024
 const MAX_DECODED_ITEM_BYTES = 48 * 1024 * 1024
-const decoded = new Map<string, { dependencies: string[]; volume: ReadingVolume; bytes: number }>()
+type Decoded = { dependencies: string[]; volume: ReadingVolume; bytes: number }
+const decoded = new Map<string, Decoded>()
 const runningSessions = new Set<{ stop(): void; background: boolean; used: number; dependencies: string[] }>()
 let sequence = 0
 let clearDicomFrames: (() => void) | undefined
@@ -27,7 +28,7 @@ function fileIdentity(file: File) {
 function identity(descriptor: ReadingFile) {
   if (descriptor.dicomFiles?.length) return `dicom:${descriptor.dicomFiles.map(fileIdentity).join(',')}`
   if (descriptor.file) return fileIdentity(descriptor.file)
-  if (descriptor.url) return localUrl(descriptor.url)
+  if (descriptor.url) return JSON.stringify([localUrl(descriptor.url), descriptor.content_id])
   throw new Error('缺少影像文件')
 }
 function acquire(descriptor: ReadingFile): ReadingFile {
@@ -38,7 +39,7 @@ function acquire(descriptor: ReadingFile): ReadingFile {
     entries.set(id, entry); entriesByKey.set(entry.key, entry)
   }
   entry.count++; entry.used = Date.now()
-  return { file: descriptor.file, url: descriptor.url ? localUrl(descriptor.url) : undefined,
+  return { streamable: descriptor.streamable, file: descriptor.file, url: descriptor.url ? localUrl(descriptor.url) : undefined,
     dicomFiles: descriptor.dicomFiles ? Array.from(descriptor.dicomFiles) : undefined, cacheKey: entry.key }
 }
 function removeDecoded(keys: Set<string>) {
@@ -73,21 +74,30 @@ function release(descriptor: ReadingFile) {
   else trimDiskCache()
 }
 function cloneVolume(data: ReadingVolume): ReadingVolume {
-  // Cornerstone destroys shared voxel buffers with fill(0); cached baselines must own their arrays.
-  return { ...data, pixels: data.pixels.slice(), labels: data.labels?.slice(), maskLayers: data.maskLayers?.map(layer => ({ id: layer.id, pixels: layer.pixels.slice() })) }
+  // Image intensities are read-only in the software viewer. Only editable masks need
+  // private buffers; sharing the image avoids an extra slice/preview copy per cache hit.
+  return { ...data, labels: data.labels?.slice(), maskLayers: data.maskLayers?.map(layer => ({ id: layer.id, pixels: layer.pixels.slice() })) }
 }
-function cacheDecoded(key: string, dependencies: string[], data: ReadingVolume) {
-  const bytes = data.pixels.byteLength + (data.labels?.byteLength ?? 0) + (data.maskLayers?.reduce((sum, layer) => sum + layer.pixels.byteLength, 0) ?? 0)
-  if (bytes > MAX_DECODED_ITEM_BYTES || dependencies.some(dependency => !entriesByKey.has(dependency) || entriesByKey.get(dependency)!.removing)) return
-  decoded.delete(key); decoded.set(key, { dependencies, volume: cloneVolume(data), bytes })
-  let total = [...decoded.values()].reduce((sum, item) => sum + item.bytes, 0)
-  for (const [oldKey, item] of decoded) {
-    if (total <= MAX_DECODED_BYTES) break
-    total -= item.bytes; decoded.delete(oldKey)
+function storeDecoded(cache: Map<string, Decoded>, key: string, entry: Decoded, limit: number) {
+  cache.delete(key); cache.set(key, entry)
+  let total = [...cache.values()].reduce((sum, item) => sum + item.bytes, 0)
+  for (const [oldKey, item] of cache) {
+    if (total <= limit && cache.size <= 1024) break
+    total -= item.bytes; cache.delete(oldKey)
   }
 }
+function decodedBytes(data: ReadingVolume) {
+  return data.pixels.byteLength + (data.labels?.byteLength ?? 0) + (data.maskLayers?.reduce((sum, layer) => sum + layer.pixels.byteLength, 0) ?? 0)
+}
 function decodedKey(request: VolumeRequest, options: ReadingLoadOptions) {
-  return JSON.stringify([request.image.cacheKey, request.masks.map(mask => [mask.zone, mask.id, mask.cacheKey]), options])
+  // A range-loaded plane must never bypass initial full staging in the workstation.
+  return JSON.stringify([[request.image.cacheKey, !!request.image.streamable],
+    request.masks.map(mask => [mask.zone, mask.id, mask.cacheKey, !!mask.streamable]), options])
+}
+function normalizeOptions(options: ReadingLoadOptions) {
+  return { mode: options.mode ?? 'volume', frameIndex: options.frameIndex ?? 0, previewSlice: options.previewSlice ?? false,
+    maxPixelBytes: options.maxPixelBytes ?? DEFAULT_PIXEL_BUDGET, maxTextureDimension: options.maxTextureDimension ?? DEFAULT_TEXTURE_DIMENSION,
+    sliceIndex: options.sliceIndex, sliceAxis: options.sliceAxis ?? 2, nativeSliceIfPreview: options.nativeSliceIfPreview ?? false }
 }
 
 export interface ReadingSession {
@@ -96,7 +106,7 @@ export interface ReadingSession {
 }
 type Pending = {
   resolve(value: ReadingVolume): void; reject(error: Error): void; progress?: (value: { loaded: number; total?: number }) => void
-  cleanup(): void; aborted: boolean; key: string
+  cleanup(): void; aborted: boolean
 }
 type WorkerReply = { id?: number; idle?: boolean; cancelled?: boolean; volume?: ReadingVolume; error?: string;
   cacheKey?: string; progress?: { loaded: number; total?: number }; prepared?: { cacheKey: string; size: number }; indexed?: { cacheKey: string; size: number } }
@@ -112,6 +122,7 @@ export function createReadingSession(source: VolumeRequest): ReadingSession {
   } catch (error) { acquired.forEach(release); throw error }
   const dependencies = acquired.map(descriptor => descriptor.cacheKey!)
   const pending = new Map<number, Pending>()
+  const progressByFile = new Map<string, { loaded: number; total?: number }>()
   let disposed = false, released = false, worker: Worker | undefined, idle = true, expiry = 0
   const runner = { stop: () => stop(), background: false, used: Date.now(), dependencies }
   runningSessions.add(runner)
@@ -131,11 +142,18 @@ export function createReadingSession(source: VolumeRequest): ReadingSession {
       if (data.progress || data.prepared || data.indexed) {
         const key = data.indexed?.cacheKey ?? data.prepared?.cacheKey ?? data.cacheKey, entry = key ? entriesByKey.get(key) : undefined
         if (entry) {
-          if (data.indexed) entry.indexBytes = data.indexed.size
-          else entry.stagedBytes = data.prepared?.size ?? data.progress!.loaded
+          if (data.indexed) entry.indexBytes = Math.max(entry.indexBytes, data.indexed.size)
+          else if (!data.prepared || data.prepared.size > 0) entry.stagedBytes = data.prepared?.size ?? data.progress!.loaded
           entry.bytes = entry.stagedBytes + entry.indexBytes; entry.used = Date.now(); trimDiskCache()
         }
-        if (data.progress) for (const item of pending.values()) if (!item.aborted) item.progress?.(data.progress)
+        if (data.progress && key) {
+          progressByFile.set(key, data.progress)
+          const files = [...progressByFile.values()]
+          const loaded = files.reduce((sum, file) => sum + file.loaded, 0)
+          const total = [...new Set(dependencies)].every(dependency => progressByFile.get(dependency)?.total !== undefined)
+            ? files.reduce((sum, file) => sum + file.total!, 0) : undefined
+          for (const item of pending.values()) if (!item.aborted) item.progress?.({ loaded, total })
+        }
         return
       }
       if (data.idle) { if (!pending.size) { idle = true; if (disposed) stop() }; return }
@@ -147,14 +165,13 @@ export function createReadingSession(source: VolumeRequest): ReadingSession {
       if (data.error) {
         if (data.error === 'SESSION_EXPIRED') window.dispatchEvent(new CustomEvent('pds:session-expired', { detail: 'expired' }))
         item.reject(new Error(data.error === 'SESSION_EXPIRED' ? '登录已过期，请重新登录' : data.error))
-      } else if (data.volume) {
-        cacheDecoded(item.key, dependencies, data.volume); item.resolve(data.volume)
-      } else item.reject(new Error('影像解码未返回有效数据'))
+      } else if (data.volume) item.resolve(data.volume)
+      else item.reject(new Error('影像解码未返回有效数据'))
     }
     worker.onerror = event => stop(new Error(event.message || '影像解码器启动失败'))
     return worker
   }
-  function loadWorker(options: ReadingLoadOptions, signal: AbortSignal, progress: Pending['progress'], key: string, workerRequest = request): Promise<ReadingVolume> {
+  function loadWorker(options: ReadingLoadOptions, signal: AbortSignal, progress: Pending['progress'], workerRequest = request): Promise<ReadingVolume> {
     if (disposed || signal.aborted) return Promise.reject(abortError())
     return new Promise((resolve, reject) => {
       const id = ++sequence, activeWorker = getWorker()
@@ -169,7 +186,7 @@ export function createReadingSession(source: VolumeRequest): ReadingSession {
         item.aborted = true; item.cleanup(); activeWorker.postMessage({ cancel: id }); reject(new Error('影像准备超时，请重试'))
       }, 600000)
       const cleanup = () => { window.clearTimeout(timeout); signal.removeEventListener('abort', abort) }
-      pending.set(id, { resolve, reject, progress, cleanup, aborted: false, key })
+      pending.set(id, { resolve, reject, progress, cleanup, aborted: false })
       signal.addEventListener('abort', abort, { once: true })
       if (signal.aborted) { abort(); pending.delete(id); return }
       idle = false
@@ -177,33 +194,47 @@ export function createReadingSession(source: VolumeRequest): ReadingSession {
       catch (cause) { pending.delete(id); cleanup(); reject(cause) }
     })
   }
+  async function decode(options: ReturnType<typeof normalizeOptions>, signal: AbortSignal, progress?: Pending['progress']) {
+    if (!request.image.dicomFiles) return loadWorker(options, signal, progress)
+    const { clearDicomFrameCache, decodeLocalDicom } = await import('./externalDicom')
+    clearDicomFrames = clearDicomFrameCache
+    const data = await decodeLocalDicom(request.image.dicomFiles, { signal, cacheKey: request.image.cacheKey, ...options })
+    if (disposed || signal.aborted) throw abortError()
+    if (request.masks.length) {
+      const masks = await loadWorker({ ...options, frameIndex: 0 }, signal, progress, { image: request.masks[0]!, masks: request.masks })
+      if (masks.dimensions.some((value, axis) => value !== data.dimensions[axis]) ||
+        masks.originalDimensions.some((value, axis) => value !== data.originalDimensions[axis]) ||
+        masks.spacing.some((value, axis) => Math.abs(value - data.spacing[axis]) > 0.001) ||
+        masks.origin.some((value, axis) => Math.abs(value - data.origin[axis]) > 0.01) ||
+        masks.direction.some((value, axis) => Math.abs(value - data.direction[axis]) > 0.001)) throw new Error('掩膜与 DICOM 影像空间坐标不一致，已停止叠加')
+      data.labels = masks.labels; data.maskLayers = masks.maskLayers
+    }
+    return data
+  }
+  async function load(options: ReadingLoadOptions, signal: AbortSignal, progress?: Pending['progress']) {
+    if (disposed || signal.aborted) throw abortError()
+    const normalized = normalizeOptions(options)
+    const key = decodedKey(request, normalized)
+    const exactKey = normalized.previewSlice && normalized.mode === 'slice'
+      ? decodedKey(request, { ...normalized, previewSlice: false }) : key
+    runner.used = Date.now()
+    for (const candidate of exactKey === key ? [key] : [exactKey, key]) {
+      const cached = decoded.get(candidate)
+      if (!cached) continue
+      storeDecoded(decoded, candidate, cached, MAX_DECODED_BYTES)
+      return cloneVolume(cached.volume)
+    }
+    const data = await decode(normalized, signal, progress)
+    if (disposed || signal.aborted) throw abortError()
+    const bytes = decodedBytes(data)
+    if (bytes <= MAX_DECODED_ITEM_BYTES && dependencies.every(dependency => entriesByKey.get(dependency)?.removing === false)) {
+      const cacheKey = !data.preview ? exactKey : key
+      storeDecoded(decoded, cacheKey, { dependencies, volume: cloneVolume(data), bytes }, MAX_DECODED_BYTES)
+    }
+    return data
+  }
   return {
-    load: (options, signal, progress) => {
-      if (disposed || signal.aborted) return Promise.reject(abortError())
-      const normalized = { mode: options.mode ?? 'volume', frameIndex: options.frameIndex ?? 0,
-        maxPixelBytes: options.maxPixelBytes ?? DEFAULT_PIXEL_BUDGET, maxTextureDimension: options.maxTextureDimension ?? DEFAULT_TEXTURE_DIMENSION,
-        sliceIndex: options.sliceIndex, sliceAxis: options.sliceAxis ?? 2, nativeSliceIfPreview: options.nativeSliceIfPreview ?? false }
-      const key = decodedKey(request, normalized), cached = decoded.get(key)
-      runner.used = Date.now()
-      if (cached) { decoded.delete(key); decoded.set(key, cached); return Promise.resolve(cloneVolume(cached.volume)) }
-      if (request.image.dicomFiles) return import('./externalDicom').then(module => {
-        clearDicomFrames = module.clearDicomFrameCache
-        return module.decodeLocalDicom(request.image.dicomFiles!, { signal, cacheKey:request.image.cacheKey, ...normalized })
-      }).then(async data => {
-        if (disposed || signal.aborted) throw abortError()
-        if (request.masks.length) {
-          const masks = await loadWorker({ ...normalized, frameIndex: 0 }, signal, progress, `masks:${key}`, { image: request.masks[0]!, masks: request.masks })
-          if (masks.dimensions.some((value, axis) => value !== data.dimensions[axis]) ||
-            masks.originalDimensions.some((value, axis) => value !== data.originalDimensions[axis]) ||
-            masks.spacing.some((value, axis) => Math.abs(value - data.spacing[axis]) > 0.001) ||
-            masks.origin.some((value, axis) => Math.abs(value - data.origin[axis]) > 0.01) ||
-            masks.direction.some((value, axis) => Math.abs(value - data.direction[axis]) > 0.001)) throw new Error('掩膜与 DICOM 影像空间坐标不一致，已停止叠加')
-          data.labels = masks.labels; data.maskLayers = masks.maskLayers
-        }
-        cacheDecoded(key, dependencies, data); return data
-      })
-      return loadWorker(normalized, signal, progress, key)
-    },
+    load,
     dispose: () => {
       if (disposed) return
       disposed = true; runner.background = true; runner.used = Date.now()
@@ -220,6 +251,13 @@ export function createReadingSession(source: VolumeRequest): ReadingSession {
       }
     },
   }
+}
+
+/** Restore the workstation's download-once path and keep subsequent slice I/O local. */
+export function createStagedReadingSession(source: VolumeRequest): ReadingSession {
+  if (!navigator.storage?.getDirectory || typeof DecompressionStream !== 'function') return createReadingSession(source)
+  return createReadingSession({ image: { ...source.image, streamable: false },
+    masks: source.masks.map(mask => ({ ...mask, streamable: false })) })
 }
 
 /** Closing a source invalidates only its image/mask caches; selection changes keep them warm. */

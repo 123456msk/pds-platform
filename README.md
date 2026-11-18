@@ -1,160 +1,195 @@
-# PDS 影像诊断平台
+# PDS 多模态影像诊断平台
 
-医生、管理员两种角色的账号登录、患者与检查管理、医生账号管理（单个添加 + CSV 批量导入）、分析任务/报告/模型版本链路，以及 MRI/CT/PSMA PET 医学影像导入、DICOM/NIfTI 解析、序列核查、阅片与标注修订。
+PDS 提供患者与检查管理、MRI / CT / PSMA PET 影像导入、阅片和 Mask 编辑，以及前列腺分割、跨模态对齐、风险预测和报告管理。
 
-患者资料支持编辑，患者编号固定；资料摘要用于检测并发修改。病例中心可删除患者及全部关联检查，提交前显示影响范围并重新核对；运行中的导入/分析任务和其他标签的编辑锁会阻止删除。文件清理按实际存储卷执行，清理失败会反馈，历史分析输入快照不随资料编辑改写。
+前端使用 Vue 3、TypeScript、Vite 和 Element Plus；后端使用 FastAPI、SQLAlchemy 和 Alembic；数据存储使用 MySQL，影像导入与 AI 分析通过 Celery + Redis 执行。
 
-密码规则统一为 6–128 位，不强制字符组合。医生账号 CSV 支持最多 10 MiB、5000 行，预览校验后按每批最多 50 行提交，保留原行号及逐项结果，可中止后续批次；已导入的行不会因重试重复创建。
+## 主要功能
 
-账号采用单会话策略：同一账号新登录成功后，旧会话失效；错误密码不会撤销原会话。并发登录在数据库用户行锁下串行处理，同一浏览器的标签页同步登录、退出状态。此机制不等同于对接医院统一身份认证（OIDC/SAML）。
-
-同源同会话的标签页共享真实操作时间，避免前台操作时后台阅片页误判空闲。可见页面中的点击、输入、滚轮及按住鼠标拖动触发节流活动心跳，纯本地阅片也计入活跃操作；后台接收同步、页面聚焦和身份轮询不会制造活动。空闲时不持续续期，服务端仍检查空闲及绝对到期时间、会话失效和 CSRF。
-
-患者详情、检查详情在独立标签页打开，重复进入优先激活原页面，保留其当前分析阶段和未提交内容。检查内的导入核查、分析、报告、归档和阅片共用同一检查标签页。病例中心、独立外部阅片、账号安全及系统管理各有可复用的工作区标签页；跨工作区导航保留原页面，重复进入聚焦已有标签，医生管理与存储位置在同一管理标签中切换。弹窗受阻时保留来源页面并提示，不悄然替换阅片工作区。使用浏览器原生 Web Locks 保证同一浏览器、同源页面中同一患者或检查只有一个编辑页；手动重复打开的页面只读，查看影像与结果不受影响。原编辑页关闭后，等待页会先重新加载业务数据，再接管编辑。写请求会持有资源锁直到请求结束，后台上传不因路由离开而提前释放；患者页删除检查也须取得目标检查的锁。该保护依赖现代 Chrome/Edge 的本机地址或 HTTPS，不替代服务端的数据权限校验。左侧全局导航始终保留，阅片工作台自动显示为图标栏。
-
-数据库使用 **MySQL 8.0**，长任务由 **Celery + Redis** 排队执行，影像文件存入可扩容的**存储卷**。开发、部署共用这套运行结构和依赖版本，环境差异只由配置项提供。
-
-AI 分析已按可替换算法接口接入：定位 MRI 前列腺范围、T2W 分割、将三套分区掩膜对齐到其他模态、提取特征并预测。预测和配准实现可通过算法提供器替换；当前使用的模型文件见 `backend/artifacts/models/`。
+- **账号与病例**：管理员和医生账号、患者与检查管理、病例包导入导出、CSV 批量导入。
+- **影像导入**：DICOM、NIfTI 和 ZIP，序列分类与核查、标准影像转换、上传及转换进度。
+- **阅片与标注**：轴位 / 冠状位 / 矢状位、三维 Mask 表面、窗宽窗位、画笔、橡皮、Mask 平移与撤销重做。本地影像可独立打开，Mask 可保存回本地文件。
+- **AI 分析**：T2WI 前列腺分区分割、跨模态 Mask 对齐、PET 影像组学与临床信息预测；各阶段支持查看、修改、确认、实际运行耗时和结果版本追溯。确认对齐后可将 PSMA PET 摄取分布反向映射到 T2WI 前列腺 Mask 内，显示连续热力图及高摄取区域的靶点位置，点击列表可定位 MRI 层号和坐标。
+- **报告与统计**：医生版、患者版两种报告与 PDF，共用“免穿刺恶性 / 免穿刺良性 / 建议穿刺”三种情况；系统提供有依据的提示，医生填写决策依据并确认。检查数量、风险分布和医生登记检出结论用于统计。
 
 ## 目录结构
 
 ```text
-frontend/src/
-  api/          请求、超时、CSRF、未登录处理（含 imaging 影像接口）
-  stores/       Pinia 状态
-  router/       路由与登录保护
-  layouts/      顶栏、侧栏
-  views/        登录、患者列表、患者详情、检查详情工作台、账号、医生管理
-  components/   检查表单、影像导入弹窗、影像序列核查面板
-  styles/       Element Plus 主题
-backend/app/
-  main.py                 FastAPI 入口与生命周期
-  cli.py                  管理员账户及演示数据命令
-  core/                   统一配置、数据库、安全、任务运行时、存储卷
-  modules/
-    accounts/             登录、会话、医生与管理员
-    patients/             患者、检查与旧数据迁移
-    imaging/              上传、DICOM/NIfTI 解析、序列核查与切片预览
-    reading/              阅片影像目录、标注修订与结果版本继承
-    analysis/             AI 任务、接口契约、算法注册、工作流与产物
-      algorithms/
-        localization/     MRI 前列腺范围定位
-        segmentation/     T2W 分割与独立推理运行时
-        alignment/        CT/PET 映射与 DWI/ADC MRI 配准
-        prediction/       影像组学与临床特征预测
-    reports/              分析报告
-    model_registry/       模型版本登记
-    storage/              存储卷管理 API
-  models.py               汇总各功能模块的数据库模型
-backend/migrations/       Alembic 数据库迁移
+pds-platform/
+├─ backend/
+│  ├─ app/
+│  │  ├─ main.py             API 与本地 Worker 启动入口
+│  │  ├─ cli.py              创建账号
+│  │  ├─ celery_app.py       任务队列配置
+│  │  ├─ core/               配置、数据库、安全、存储
+│  │  └─ modules/            账号、病例、影像、阅片、分析、报告等模块
+│  ├─ migrations/            数据库迁移
+│  ├─ tests/                 后端回归检查
+│  ├─ artifacts/models/      本地模型权重（不入库）
+│  ├─ data/                  影像、分析产物与本地备份（不入库）
+│  ├─ requirements-web.txt   网站与影像处理依赖
+│  └─ requirements.txt       完整 AI 依赖，包含网站依赖
+├─ frontend/
+│  ├─ src/                   页面、组件、接口与阅片逻辑
+│  ├─ public/                静态资源与界面配置
+│  └─ scripts/               本地保存与阅片性能回归检查
+└─ .venv/                    本机 Python 环境（不入库）
 ```
 
-## 影像存储
+## 本地启动（Windows PowerShell）
 
-头脚层序统一依据患者物理 Z 从大到小，界面编号 1…N；前端和模型共用每个序列的标准 NIfTI。完整规则、已有数据整理和独立批处理见 [影像空间约定](docs/image-space-contract.md)。
+以下命令使用本项目现有的 Conda 前缀环境 `.venv`，解释器位于 `.venv\python.exe`。若依赖和数据库尚未准备好，先完成下方“首次安装与初始化”。
 
-原始 DICOM/NIfTI 文件存于 `backend/data/imaging/`（可用环境变量 `PDS_IMAGING_ROOT` 指向任意磁盘）。采用「存储卷」机制：数据库只存 `volume_id + 相对路径`，真实磁盘位置由 `volumes.json` 映射，扩容只需登记新卷，代码与数据库均不改动。新上传使用 `v01/PT0016/2026-11-11_EX0021/` 这样的目录：`PT` 和 `EX` 后为数据库中的患者与检查 ID，日期为检查日期。`original/` 保存原始影像（DICOM 按序列归档，如 `original/mri/t2wi_001.zip`），`nifti/` 保存模型输入（如 `t2wi_001.nii.gz`），并预留 `segmentation/`、`prediction/` 和 `results/`；`manifest.json` 记录影像与文件的对应关系。旧版 Study/Series 目录仍支持读取，不会自动迁移。
+### 1. 确认 MySQL 与 Redis 已启动
 
-同批次的散装 DICOM、文件夹或多个 ZIP 会按 Study/Series 汇总，同名文件保存在独立暂存目录；重复导入使用独立存储目录。文件夹上传支持最多 10000 个文件（与 `PDS_MAX_ARCHIVE_MEMBERS` 共用配置）。每次上传默认最多 **20 GiB**（`PDS_MAX_UPLOAD_BYTES`），本批 ZIP 解压后默认最多 **80 GiB**（`PDS_MAX_ARCHIVE_UNCOMPRESSED_BYTES`）；前端上传超时为 **60 分钟**。检查详情下方的「影像核查与切片预览」可修改分类、确认核查和浏览 DICOM/NIfTI 切片。
-
-导入弹窗只等待本地读取影像头信息并完成打包：随后 MRI 或 PET/CT 卡片立即显示可识别的序列、切片数和分辨率。上传及服务器核验/转换状态统一显示在「序列核查」区域；服务器结果返回后替换本地预览，避免重复计数。切换页面后上传任务继续执行；上传期间需保持浏览器标签页打开，服务器接收后可从任务列表恢复进度。
-
-新增存储卷目前用于登记备用位置，上传仍写入默认 `v01` 卷；自动分配或切换写入卷尚未实现。
-
-同一序列包含多组 DWI 时，转换器根据 DICOM 标准扩散标签或 Siemens `SIEMENS MR HEADER` 私有标签中的 b 值、梯度方向和采集信息分组，校验各组切片完整且空间网格一致后生成 4D NIfTI，第四维为扩散影像组。旁边的同名 JSON（如 `dwi_784.json`）记录每组的实际 b 值、原始梯度标签、来源和层数，序列列表显示组数与 b 值。不会根据序列名称猜测 b 值或只保留某一组；无法区分的重复位置、缺片或不一致网格会保留原始归档并报告失败。后续模型若只接受 3D，需要根据模型训练时的输入约定选择相应组；JSON 中的厂商原始梯度不等同于已转换到 NIfTI 坐标的 b-vector。
-
-NIfTI 支持 `.nii`、`.nii.gz` 及 ZIP 内文件，前端本地读取 NIfTI-1/2 文件头展示尺寸，后端验证体素数据完整性、gzip 尾部及空间矩阵。文件名中的明确 T2W/T2WI、DWI、ADC、CT、PET/PT 标记仅作为分类建议，核查后用于分析；无法区分或多模态混合的名称保留“其他”。原始文件保持不变，模型输入统一为 NIfTI-1 gzip，第四维仅为 1 的影像转成 3D。2D 可导入预览，但不能进入当前 3D 分析；多组 4D 仅用于 DWI。对齐适配器统一使用三维影像与 LPS 空间信息，支持 DICOM、NIfTI 及混合输入；MRI/CT 继续使用股骨头定位和已确认范围内的层数映射，CT/PET 使用真实空间坐标进行最近邻 mask 映射，兼容反向切片顺序及不同网格。当前股骨头模型仍要求轴向影像。CT/PET NIfTI 的强度约定在序列核查页设置：CT 可直接使用 HU 或按明确参数换算；现有预测模型要求 PET 原始像素，已缩放的 PET 必须提供可逆换算参数，未知单位不能直接预测。设置保存在序列元数据并写入分析快照，修改后需重新分析，不改写原始文件。定位、对齐和预测适配版本更新为 1.1.0，历史产物保留。
-
-标签定义参考 [DICOM MR Diffusion Macro](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.8.13.5.9.html)；Siemens 私有标签可对照 [dcm2niix 读取实现](https://github.com/rordenlab/dcm2niix/blob/master/console/nii_dicom.cpp)。
-
-影像核查使用统一的单条/批量校验规则。批量核查返回每条序列的确认状态和未通过原因，并自动展开序列列表；重复核查不增加流程版本。转换及核查状态合并显示，NIfTI 强度换算入口在序列详情。查看序列支持多选，阅片目录按明确的序列 ID 或任务 ID 限定，服务端校验其检查归属。
-
-影像分析保留三步执行、查看与调整、确认流程，模型选择仍来自 provider 注册表。MRI/CT 范围可在 CPU 影像预览中直接设置，显示 1 基层号，对应原 NIfTI 网格的第 3 轴；不要使用原 DICOM 文件名或 InstanceNumber 替代该层号。对齐任务接受新的 CT 范围并重新计算 PET 物理覆盖，MRI 范围继承已确认分割；修改 MRI 范围须重新分割。定位失败会保存 alignment/diagnostics.json，包含实际使用范围及逐层检测信息，保持原算法阈值。分析记录按阶段筛选，展开查看版本产物。
-
-## 阅片工作台
-
-左侧「阅片工作台」打开独立全屏工作区：顶栏打开文件、文件夹或拖放影像，支持 NIfTI（含 gzip）、灰度 DICOM 序列和 ZIP。导入确认中可指定影像类型，并将单体积 NIfTI mask 关联到已有或本次导入的影像，确认时校验尺寸、间距、原点与方向。影像列表在左侧，Mask 图层及编辑属性在右侧，两侧均可收起。默认四视图为轴位、冠状位、矢状位和三维掩膜表面，均使用 Canvas2D 软件显示，不要求 WebGL 或硬件加速。三个切面按原始网格读取，共享体素定位点，可在各切面翻片和编辑；单窗使用相同的切片显示路径。4D 按当前体积读取，双窗独立浏览，不以不同模态的相同层号强制联动。
-
-点击视窗后仅当前窗口的边框与标题条高亮，方向键在当前切面翻片。每个四视图窗口右上角可单独放大，再点还原或按 Esc 返回四窗口；切面位置、缩放和 mask 草稿保持。工具栏「定位线」及快捷键 G 切换虚线十字线。三切面共享同一原始体素定位点：浏览工具点击或按住拖动时定位到同一处，悬停不移动；滑条、滚轮或方向键只更新对应轴的层号，其余两面更新参考线，无须重新读取未变化的切片。反向、轴置换及斜位网格按实际物理投影定位，画笔等工具不会改变定位点。定位在切换布局及返回影像后保留。翻片时保留上一张图像，不叠加读取切片文字；调窗参数未变化时不重复生成三个平面的像素。
-
-PET 默认使用与 3D Slicer PET-Heat 相同控制点的热色表，其他影像默认灰度，可在右侧「影像色表」中切换。色表仅映射已调窗的显示颜色，不改写原始像素、空间信息、掩膜或分析输入；掩膜图层仍使用独立颜色。各影像的色表偏好在本次工作区保留。
-
-外部文件在浏览器本地读取，无需建立患者档案，也不自动写入患者库。本地工作区属于当前标签页的登录会话，普通切页后返回仍保留文件引用与修改；独立新标签不复制这些文件。刷新或关闭标签后需重新选择文件，临时磁盘缓存不作为持久病例库。未导出的修改在离开阅片页面后仍有刷新/关页提醒；明确关闭影像或退出登录会清理工作区。外部 mask 的名称和数量不固定，每个文件作为独立二值图层，允许互相重叠；在右侧选择要编辑的 mask，可分别控制显示和颜色。画笔和橡皮仅修改所选图层，支持跨切片、跨切面撤销重做；切换影像或布局保留当前修改，保存保留在本次工作区。可导出所选 mask 或全部 mask，ZIP 内按实际文件名保存二值 NIfTI，保留原空间几何。原文件不会被覆盖，刷新前应先导出。患者检查仍保留原结果版本保存与确认流程，也可导出当前 mask。
-
-患者检查的当前分割、对齐结果可用画笔或橡皮修改，画笔直径单位为 mm，支持撤销、重做和未保存提醒。保存会创建独立 `EDIT-*` 结果版本，原文件不覆盖；新版本待确认，修改分割使后续对齐和预测需重做，修改对齐使预测需重做。原始影像、历史结果和已归档检查只读。现有分析模型的完整前列腺包含外周带及移行带，后两者互斥，三个 mask 都须非空；该分析契约不限制外部阅片的 mask 数量和名称。
-
-「移动 Mask」支持在切面拖动及按 X/Y/Z 体素偏移整体平移。外部影像只移动选中的独立 mask；现有患者分析结果将 wg/pz/tz 作为一组移动，保持分区关系。拖动期间只预览，松开后在 worker 中按切片生成临时二值 NIfTI，保留原空间几何；超出图像边界的体素会提示，并可撤销恢复。撤销/重做复用磁盘文件快照，历史按最多 8 次操作、48 MiB 稀疏记录预算回收，并保留最近一次操作。临时文件按标签页隔离，退出会话后释放。保存患者平移结果使用 multipart 文件接口，复用现有版本、权限、空间几何及分区校验。
-
-从检查页面打开阅片仅载入勾选的序列，从分析记录打开则仅载入该任务的结果；没有指定序列时先选择影像。结果阅片顶栏保留返回入口，隐藏重复的核查、分析和外部影像入口。窄屏下可收起两侧面板，工具栏次要操作进入更多菜单，平台图标保留在左侧导航顶部。
-
-NIfTI 已取消原先 512 MiB 解压上限。gzip 通过流式解压写入浏览器 OPFS 临时文件，随后按字节范围读取原始切片；未压缩本地 NIfTI 直接使用 File.slice。同一工作区内切换影像复用解压索引，不反复下载或解压。解码 worker 跨请求复用，拖条时读完当前请求再追上最新目标，不因连续输入反复中断解压；已有图像保持显示，连续拖动时持续更新切片。每个切面缓存 32 MiB，全局解码缓存 128 MiB，闲置磁盘缓存按 2 GiB / 32 文件回收。大帧的冠状位和矢状位共用一份原始字节分块索引，邻近切片复用最多 48 MiB 的块缓存，不必逐次扫描整卷；索引计入闲置磁盘预算，并另受 2 GiB 总量限制，无法建立时回退到原始切片读取。三个切面按需读取原始切片，无须常驻整份 4D 数据；三维掩膜表面在 worker 中按 24 MiB 数据预算、最多 8000 个面生成，由 Canvas2D 绘制，编辑后延迟合并更新。
-
-使用支持流式解压和 OPFS 的现代 Chrome/Edge，以及本机地址或 HTTPS。显示支持翻片、调窗、平移缩放、4D 时相、双窗对照和 mask 编辑，关闭浏览器图形加速仍可使用四视图。单切片按 16 MiB 像素预算读取；极大切片触发降采样时不允许编辑，避免修改落到错误体素。
-
-切换影像释放视窗资源并保留有界缓存；明确关闭影像、关闭工作区或退出登录时删除对应缓存及本地修改。文件句柄在当前登录会话中保留，刷新后需要重新选择文件。ZIP 提取文件随关闭序列或本地会话清除，异常退出的旧缓存下次进入时按时限清理。大 ZIP 成员也分块落盘，校验 CRC，当前单条目上限 1 GiB、一次展开上限 2 GiB。
-
-外部 DICOM 使用独立的两个解码 worker 按需读取，直接调用 JPEG、JPEG-LS、JPEG 2000、HTJ2K、JPEG XL 等像素 codec，并支持原始像素及 RLE。已移除 Cornerstone 渲染核心、图像加载 SDK、工具包及 VTK 依赖；像素 codec 不需要图形加速。原始多帧实例按 File.slice 读取目标帧，增强型 DICOM 文件头按需扩读，最大 32 MiB。序列按物理位置和时相组织，未验证的空间关系会明确拒绝重建。当前支持灰度 MONOCHROME2；彩色、MONOCHROME1、缺少必要逐帧位置的多帧影像及超过 512 MiB 的单个 DICOM 实例暂不支持。普通切片序列的总大小不受该单实例限制。切面沿原始体素网格显示，方向按真实空间矩阵计算；含剪切的 NIfTI 非正交网格会明确拒绝显示，避免错位。
-
-阅片的顶部位置条按 3D Slicer 规则向 S、A、L 增加，显示毫米位置。独立数据信息区显示实际物理坐标、原生 IJK、像素值、间距和原始 DICOM 层号；原始层号读取影像标签并按物理空间匹配，不从文件名推断。IJK 从 0 开始，分析范围另用从 1 开始的标准层序，三者不混用。探针只读取当前切片缓冲区，鼠标移动不额外下载或解码影像。
-
-显示和编辑与算法实现解耦：提供器只需遵守现有 `MaskSet` 契约，输出同一空间网格上的影像及 `wg/pz/tz` 三个二值 NIfTI mask，替换模型不需要重写工作台。前端代码位于 `components/reading/`、`utils/reading/` 和 `api/reading.ts`；后端位于 `modules/reading/`。
-
-## 启动环境
-
-依赖：MySQL 8.0、Redis 7+（本机已装 8.0.36 / 8.10.2）、64 位 Python 3.11、Node.js 22+。Python 3.11 与当前锁定的 scikit-learn 预测模型和 PyTorch 运行时兼容；开发机和部署机保持相同 Python 次版本。
-
-开发和生产共用同一套后端代码、Python 依赖、Alembic 迁移、MySQL 数据库类型、Redis 队列和模型目录约定。通过 `PDS_DATABASE_URL`、`PDS_REDIS_URL`、`PDS_IMAGING_ROOT` 与 `PDS_MODEL_ROOT` 注入运行机器上的地址；`PDS_ENV=production` 只打开安全 cookie 与生产校验，不切换算法实现。不得将本地开发库连接串当作生产密钥。
-
-### 数据库与 Redis（常驻，一次配置）
-
-- MySQL 已注册为 `MySQL` 服务（开机自启）。
-- Redis 首次需双击 `C:\software\environment\redis\install-service-as-admin.bat` 注册为 `pds-redis` 服务（UAC 授权一次）。
-
-### 后端（`backend` 目录）
+当前电脑的服务名为 `MySQL`、`pds-redis`，默认端口分别为 `3306`、`6379`：
 
 ```powershell
-$env:PDS_DEMO_MODE = 'true'
-..\.venv\python.exe -m app.main
+Get-Service -Name MySQL,pds-redis
 ```
 
-首次启动前先初始化表与演示数据：
+若显示 `Stopped`，在管理员 PowerShell 中启动对应服务：
 
 ```powershell
-$env:PDS_DEMO_MODE = 'true'
-..\.venv\python.exe -m alembic upgrade head
-..\.venv\python.exe -m app.cli init-demo
+Start-Service -Name MySQL,pds-redis
 ```
 
-`python -m app.main` 会自动拉起 Celery Worker 子进程，后端只需这一条命令（关闭时一并停止）。不想要 Worker 可设 `PDS_SKIP_WORKER=1`，或改用 `python -m uvicorn app.main:app --port 8200`。
+其他电脑请使用实际安装的服务名，或自行启动本地 MySQL / Redis 实例。
 
-### 前端（`frontend` 目录）
+### 2. 启动后端
+
+打开一个 PowerShell 窗口：
 
 ```powershell
+Set-Location C:\1Item\pds-app\pds-platform\backend
+..\.venv\python.exe -B -m app.main
+```
+
+该命令在 `127.0.0.1:8200` 启动 API，并自动启动 `imaging`、`analysis` 两个 Celery Worker。API、Worker 和模型推理共用同一 Python 环境；Windows 下 Worker 使用 `solo` 模式。无需启动脚本或另外启动 Worker。保持终端打开，按 `Ctrl+C` 停止后端时会一并停止其 Worker 子进程。
+
+### 3. 启动前端
+
+再打开一个 PowerShell 窗口：
+
+```powershell
+Set-Location C:\1Item\pds-app\pds-platform\frontend
 npm run dev
 ```
 
-打开 http://127.0.0.1:5180/login
+浏览器访问 [登录页面](http://127.0.0.1:5180/login)。前端通过 Vite 将 `/api` 请求代理到后端，请统一使用该前端地址操作系统。前端终端按 `Ctrl+C` 停止。
 
-| 演示账号 | 角色   | 密码         |
-| -------- | ------ | ------------ |
-| doctor   | 医生   | PdsDemo2026! |
-| admin    | 管理员 | PdsDemo2026! |
+后端检查入口：[健康检查](http://127.0.0.1:8200/api/health)、[API 文档](http://127.0.0.1:8200/docs)。健康检查仅表示 API 可响应，不代表数据库、Redis 或模型已就绪。
 
-## 安装
+## 首次安装与初始化
+
+### 1. 准备基础环境
+
+使用 64 位 Python 3.11、Node.js 24、MySQL 8.0 和 Redis 7 或以上版本。下例使用 Conda 创建项目内环境；已有 `.venv` 时直接复用。
+
+在项目根目录执行：
 
 ```powershell
 conda create --prefix .venv python=3.11 -y
 .\.venv\python.exe -m pip install -r backend\requirements.txt
-.\.venv\python.exe -m pip install --no-deps -e tools\image_standardizer
-cd frontend
+Set-Location frontend
 npm ci
+Set-Location ..
 ```
 
-## 检查
+完整 AI 环境安装 `requirements.txt` 即可。仅需网站、影像导入、阅片和人工 Mask 编辑时，可将安装命令中的清单换成 `backend\requirements-web.txt`，此时无法运行完整模型分析。
+
+如果使用标准库 `venv` 创建环境，Windows 解释器路径是 `.venv\Scripts\python.exe`，本文所有 Python 命令须相应替换。GPU 推理还需与现有模型、PyTorch 和本机驱动匹配的运行环境。
+
+### 2. 配置连接与存储
+
+配置从进程环境变量读取，程序不会自动加载 `.env` 文件。在执行迁移、创建账号和启动后端的同一个 PowerShell 窗口设置；新窗口需重新设置。
 
 ```powershell
-# backend 目录
-..\.venv\python.exe -m alembic check
-# frontend 目录
-npm run build
+# 按实际账号填写；连接串中的密码特殊字符需要 URL 编码。
+$env:PDS_DATABASE_URL = 'mysql+pymysql://你的账号:你的密码@127.0.0.1:3306/pds?charset=utf8mb4'
+$env:PDS_REDIS_URL = 'redis://127.0.0.1:6379/0'
+$env:PDS_ENV = 'development'
+$env:PDS_COOKIE_SECURE = 'false'
 ```
+
+现有电脑若使用代码默认连接配置，可直接使用前面的本地启动命令；新环境应明确设置自己的数据库连接。
+
+| 配置项                 | 默认值 / 用途                                                               |
+| ---------------------- | --------------------------------------------------------------------------- |
+| `PDS_DATABASE_URL`   | MySQL 连接串；本机默认数据库名为 `pds`，见 `backend/app/core/config.py` |
+| `PDS_REDIS_URL`      | `redis://127.0.0.1:6379/0`                                                |
+| `PDS_IMAGING_ROOT`   | `backend/data/imaging`；影像存储根目录，建议使用绝对路径                  |
+| `PDS_MODEL_ROOT`     | `backend/artifacts/models`；模型根目录，建议使用绝对路径                  |
+| `PDS_SKIP_WORKER`    | 默认启动 Worker；设为 `1` 或 `true` 时只启动 API                        |
+| `PDS_IDLE_MINUTES`   | 会话空闲期限，默认 30 分钟                                                  |
+| `PDS_ABSOLUTE_HOURS` | 会话最长有效期，默认 8 小时                                                 |
+
+### 3. 创建数据库、迁移并创建管理员
+
+首次在 MySQL 客户端中执行以下 SQL，并确保连接账号具备该库的建表和读写权限：
+
+```sql
+CREATE DATABASE IF NOT EXISTS pds CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+```
+
+回到已设置连接环境变量的 PowerShell，从项目根目录进入后端：
+
+```powershell
+Set-Location backend
+..\.venv\python.exe -B -m alembic upgrade head
+..\.venv\python.exe -B -m app.cli create-user --username admin --name 管理员 --role admin
+```
+
+按提示输入并确认初始密码，首次登录需要修改密码。系统没有预设登录密码，也不会自动创建演示病例。已有管理员时无需重复创建；更新代码后若有新迁移，先停止后端及任务，再执行 `alembic upgrade head`。
+
+### 4. 准备模型并启动
+
+AI 权重不随源码分发。将兼容模型放入 `backend/artifacts/models/`，或通过 `PDS_MODEL_ROOT` 指定位置，目录和文件名需满足 `backend/app/modules/analysis/providers.py` 的登记规则。缺少依赖或权重时，分析工作流会报告缺失项。
+
+完成初始化后，按“本地启动”分别启动后端、前端。
+
+## 数据与使用约定
+
+影像原件、标准 NIfTI、Mask 和分析产物保存在影像存储卷中，数据库保存卷 ID 和相对路径，`volumes.json` 维护卷的位置。迁移数据时需要同时保留数据库、影像目录和卷配置。新增卷目前用于登记备用位置，新上传仍使用默认 `v01` 卷。
+
+前端阅片与模型使用同一份标准影像。分析范围使用标准影像的 1 起始层号，不能用 DICOM 文件名或 `InstanceNumber` 替代。修改并保存患者的分割或对齐 Mask 会产生新结果版本，影响后续阶段的有效性，需重新确认或运行。
+
+独立阅片工作台在浏览器本地读取文件，不自动写入患者库。推荐使用 Chrome / Edge；保存本地 Mask 时按浏览器提示授予文件写入权限。刷新或关闭标签前应保存修改，之后需重新选择本地文件。
+
+远程大影像按当前切片读取，先显示只读小预览，再自动补齐原始分辨率；预览阶段禁止编辑。原始切片按原数据类型和强度无损传输，最近查看的层保存在有上限的内存缓存中，翻层取消过期请求。三维 Mask 按需加载采样表面，不下载完整灰度影像；这不改变模型输入、保存的 Mask 或原始影像。服务器首次打开压缩 NIfTI 仍需本地解压，缓存默认位于系统临时目录的 `pds-reading-cache`，可通过 `PDS_READING_CACHE` 指定位置。
+
+分割在独立常驻进程中使用 CUDA，连续任务复用模型；对齐和风险预测保留原有 CPU 算法。页面显示实际设备和阶段耗时，不根据等待时间模拟百分比。PSMA 热力图以连续冷暖色显示源 PET 摄取强弱，所有切片共用色标范围；支持显示范围、透明度、热力层与 Mask 边界开关。只有 PET Mask 内有效数据参与显示映射，颜色限制在 T2WI 的前列腺 Mask 内，不修改原影像或分割结果。当前逆向映射复用既有近似配准，医生须核对叠加位置。热力颜色不代表良恶性或病灶分级，系统不自动将其作为免穿刺依据。
+
+已有热力图直接复用，只有主动选择“重新计算”才重新生成。较早生成的热力图可在后台补齐靶点位置，无需重跑模型。位置来自映射后高摄取区域的峰值，表格显示 MRI 层号、LPS 毫米坐标和映射摄取值；它们用于阅片定位，不自动判定病灶性质。
+
+## 检查与常见问题
+
+后端数据库结构检查（在 `backend` 目录，使用与启动相同的连接配置）：
+
+```powershell
+..\.venv\python.exe -B -m alembic current
+..\.venv\python.exe -B -m alembic check
+```
+
+前端类型检查与构建（在 `frontend` 目录）：
+
+```powershell
+npm run build
+node scripts/check-local-save.mjs
+node scripts/check-reading-performance.mjs
+node scripts/check-progressive-slices.mjs
+```
+
+后端回归检查使用临时合成数据，不修改正式病例（在 `backend` 目录）：
+
+```powershell
+..\.venv\python.exe -B -m unittest discover -s tests -v
+```
+
+- **登录或病例接口报数据库错误**：检查 MySQL 服务、数据库连接配置及迁移是否完成。
+- **导入或分析一直排队**：检查 Redis 服务和后端终端中的两个 Worker；确保没有设置 `PDS_SKIP_WORKER=1`。使用 `python -m uvicorn app.main:app` 启动不会自动拉起 Worker，日常使用本文的 `python -m app.main` 命令。
+- **页面无法连接 API**：检查 `8200`、`5180` 端口是否被其他程序占用，以及后端是否仍在运行。
+- **本地 HTTP 登录异常**：检查是否误设置了 `PDS_ENV=production` 或 `PDS_COOKIE_SECURE=true`，修改后重启后端。
+- **模型不可用**：查看工作流显示的缺失依赖、权重或输入序列，确认使用完整 AI 环境和正确模型目录。
+
+后端结构与模型扩展见 [后端说明](backend/README.md)；标准影像规则和离线批处理见 [影像标准化模块说明](backend/app/modules/imaging/standardizer/README.md)。

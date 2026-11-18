@@ -1,5 +1,5 @@
 import { parseDicom, type DataSet } from 'dicom-parser'
-import { Gunzip, Inflate } from 'fflate'
+import { Gunzip, Inflate, inflateSync } from 'fflate'
 import type { Modality } from '../types'
 
 export interface LocalImagingSeries {
@@ -30,8 +30,8 @@ async function prefix(blob: Blob, compression: 'raw' | 'gzip' | 'store', limit =
   }
   const inflater = compression === 'gzip' ? new Gunzip(accept) : new Inflate(accept)
   // Limit compressed input too: unsupported/corrupt headers fall back to server review.
-  for (let offset = 0; offset < Math.min(blob.size, 2 * HEADER_LIMIT) && used < limit; offset += 1024) {
-    const chunk = await bytes(blob, offset, 1024)
+  for (let offset = 0; offset < Math.min(blob.size, 2 * HEADER_LIMIT) && used < limit; offset += 16384) {
+    const chunk = await bytes(blob, offset, 16384)
     inflater.push(chunk, !partial && offset + chunk.length === blob.size)
   }
   return output.subarray(0, used)
@@ -80,8 +80,9 @@ function niftiInfo(header: Uint8Array, name: string, modality: Modality): LocalI
   const tokens = new Set(name.split(/[\\/]/).pop()!.replace(/\.nii(\.gz)?$/i, '').toLowerCase().split(/[^a-z0-9]+/))
   const has = (...words: string[]) => words.some(word => tokens.has(word))
   const mri = has('adc') ? 'ADC' : has('dwi', 'diff', 'diffusion') ? 'DWI' : has('t2', 't2w', 't2wi') ? 'T2WI' : undefined
-  const kinds = [mri, has('ct') ? 'CT' : undefined, has('pet', 'pt') ? 'PET' : undefined].filter(Boolean)
+  const kinds = [mri, has('ct') ? 'CT' : undefined, has('pet', 'pt', 'psma') ? 'PET' : undefined].filter(Boolean)
   const seriesType = kinds.length === 1 ? kinds[0]! : 'other'
+  if (seriesType === 'other' && has('mri', 'mr')) modality = 'MRI'
   if (seriesType !== 'other') modality = seriesType === 'CT' || seriesType === 'PET' ? seriesType : 'MRI'
   return { key: name, modality, seriesType, description: name, width: dim(1), height: dim(2), sliceCount: dimensions >= 3 ? dim(3) : 1, fileFormat: 'nifti' }
 }
@@ -131,7 +132,7 @@ async function* zipEntries(file: File, maxEntries: number) {
     if (local.getUint32(0, true) !== 0x04034b50) throw new Error('Invalid ZIP local header')
     const start = position + 30 + local.getUint16(26, true) + local.getUint16(28, true)
     if (start + packed > file.size) throw new Error('ZIP entry exceeds file size')
-    yield { name, content: method === 0 || method === 8 ? await prefix(file.slice(start, start + packed), method === 0 ? 'store' : 'raw') : undefined }
+    yield { name, payload: file.slice(start, start + packed), method, content: method === 0 || method === 8 ? await prefix(file.slice(start, start + packed), method === 0 ? 'store' : 'raw') : undefined }
   }
 }
 
@@ -166,4 +167,44 @@ export async function readLocalImaging(files: File[], suggestedModality: Modalit
     } catch { unreadable++ }
   }
   return { series: [...groups.values()], unreadable }
+}
+
+/** Validate real headers before upload, including individual members of mixed archives. */
+export async function filterImagingFiles(files: File[], modality: Modality, maxEntries: number) {
+  const accepted: File[] = [], groups = new Map<string, LocalImagingSeries>()
+  let skipped = 0, inspected = 0
+  const inspect = async (header: Uint8Array | undefined, name: string) => {
+    if (++inspected > maxEntries) throw new Error('归档文件数量超过上限')
+    if (!header) return false
+    if (/\.nii\.gz$/i.test(name)) header = await prefix(new Blob([header as Uint8Array<ArrayBuffer>]), 'gzip', 540, true)
+    const info = /\.nii(\.gz)?$/i.test(name) ? niftiInfo(header, name, modality) : dicomInfo(header)
+    if (!info) return false
+    // PET/CT is one import group; retain each series' detected modality.
+    const matches = modality === 'MRI' ? info.modality === 'MRI' : info.modality === 'CT' || info.modality === 'PET'
+    if (!matches) return false
+    const previous = groups.get(info.key)
+    if (previous && info.fileFormat === 'dicom') previous.sliceCount += info.sliceCount
+    else groups.set(info.key, info)
+    return true
+  }
+  for (const file of files) {
+    if (/\.zip$/i.test(file.name)) {
+      for await (const entry of zipEntries(file, maxEntries)) {
+        let valid = false
+        try { valid = await inspect(entry.content, entry.name) } catch { /* Invalid members are filtered individually. */ }
+        if (!valid) { skipped++; continue }
+        if (!entry.payload) { skipped++; continue }
+        const content = entry.method === 0 ? entry.payload : new Blob([inflateSync(new Uint8Array(await entry.payload.arrayBuffer())) as Uint8Array<ArrayBuffer>])
+        accepted.push(new File([content], `${accepted.length}_${entry.name.split(/[\\/]/).pop()!}`))
+      }
+    } else {
+      try {
+        // Compressed NIfTI needs only its header for classification.
+        const header = await bytes(file, 0, HEADER_LIMIT)
+        if (await inspect(header, file.name)) accepted.push(file)
+        else skipped++
+      } catch { skipped++ }
+    }
+  }
+  return { files: accepted, local: { series: [...groups.values()], unreadable: skipped } }
 }

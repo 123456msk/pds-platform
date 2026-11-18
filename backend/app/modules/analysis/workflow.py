@@ -48,25 +48,87 @@ def current_jobs(db, exam):
     return chain, [job for job in jobs if job.status != 'deleted']
 
 
+def analysis_history(jobs):
+    """One visible record per execution, with the newest manual revision."""
+    by_id = {job.id: job for job in jobs}
+    seen, records = set(), []
+    for job in jobs:
+        root, visited = job, set()
+        while (root.result or {}).get('edited_from_job_id') and root.id not in visited:
+            visited.add(root.id)
+            parent = by_id.get(root.result['edited_from_job_id'])
+            if parent is None:
+                break
+            root = parent
+        run_id = (job.result or {}).get('analysis_run_id') or root.id
+        if run_id in seen:
+            continue
+        seen.add(run_id)
+        record = job_view(job)
+        record['created_at'] = root.created_at.isoformat() if root.created_at else record.get('created_at')
+        record['result'] = {**record['result'], 'analysis_run_id': run_id}
+        records.append(record)
+        if len(records) == 20:
+            break
+    return records
+
+
+def stage_states(chain, jobs):
+    """Describe invalidated downstream results without altering their historical snapshots."""
+    result = {}
+    for index, phase in enumerate(PHASES):
+        current = chain.get(phase)
+        previous = next((job for job in jobs if (job.input_snapshot or {}).get('phase') == phase), None)
+        if current is not None:
+            status = current.status
+            if status == 'succeeded' and phase != 'prediction':
+                status = 'confirmed' if current.result.get('review_status') == 'confirmed' else 'pending_confirmation'
+            result[phase] = {'status': status, 'job_id': current.id, 'reason': ''}
+        elif previous is not None:
+            result[phase] = {'status': 'needs_rerun', 'previous_job_id': previous.id,
+                'reason': '前置结果或输入影像已更新，需重新评估' if phase == 'prediction'
+                else '前置结果或输入影像已更新，需重新执行并确认'}
+        else:
+            result[phase] = {'status': 'not_started', 'reason': '等待上一步结果确认' if index else ''}
+    return result
+
+
 def state(db, exam):
     readiness = service.input_readiness(db, exam.id)
     rows, selected, problems = readiness['series'], readiness['selected_series'], readiness['problems']
     chain, jobs = current_jobs(db, exam)
+    stages_info = stage_states(chain, jobs)
+    history = analysis_history(jobs)
+    current_ids = {job.id for job in chain.values()}
+    for item in history:
+        item['is_current'] = item['id'] in current_ids
+        phase = item.get('phase')
+        item['stale_reason'] = '' if item['is_current'] else stages_info.get(phase, {}).get('reason') or '已有更新版本，此记录仅供历史查看'
     prediction = chain.get('prediction')
-    report = db.scalar(select(Report).where(Report.job_id == prediction.id)) if prediction else None
-    confirmed = prediction is not None and prediction.result.get('review_status') == 'confirmed'
+    from app.modules.reports.editor import current_report
+    report = current_report(db, exam, prediction)
+    prediction_complete = prediction is not None and prediction.status == 'succeeded'
+    report_ready = bool(report and not readiness['active_imports'] and not any(job.status in service.ACTIVE for job in jobs)
+                        and (report.job_id is None or bool((report.document or {}).get('finalized')) or (prediction_complete and not problems)))
+    if report_ready:
+        from app.modules.reports.ai_draft import report_evidence_current
+        report_ready = report_evidence_current(db, exam, report)
     workflow = exam.workflow or {}
-    archived = bool(report and report.status == 'confirmed' and workflow.get('archived_report_id') == report.id and confirmed and not problems)
+    archived = bool(report and report.status == 'confirmed' and workflow.get('archived_report_id') == report.id and report_ready)
     label = '待导入' if not rows else '待核查' if problems else '待分析'
-    if chain:
-        label = '分析中' if any(j.status in service.ACTIVE for j in chain.values()) else '分析失败' if any(j.status == 'failed' for j in chain.values()) else '待确认分析结果'
-    if confirmed:
-        label = '待报告确认'
-    if report and report.status == 'confirmed' and confirmed:
+    if prediction_complete:
+        label = '待完成报告'
+    elif any(job.status in service.ACTIVE for job in chain.values()):
+        label = '分析中'
+    elif any(job.status == 'failed' for job in chain.values()):
+        label = '分析失败'
+    elif any(stage['status'] == 'pending_confirmation' for stage in stages_info.values()):
+        label = '待确认分析结果'
+    if report and report.status == 'confirmed' and report_ready:
         label = '待归档'
     if archived:
         label = '已归档'
-    if problems:
+    if problems and not archived:
         label = '待核查' if rows else '待导入'
     patient = db.get(Patient, exam.patient_id)
     return {'exam_number': exam.exam_number, 'patient_name': patient.name, 'patient_id': exam.patient_id,
@@ -74,13 +136,14 @@ def state(db, exam):
         'images_reviewed': readiness['images_reviewed'], 'analysis_enabled': readiness['analysis_enabled'],
         'images_pending': readiness['images_pending'], 'active_imports': readiness['active_imports'],
         'clinical': workflow.get('clinical', {}), 'archived': archived,
+        'report_reset_revision': workflow.get('report_reset', {}).get('revision', 0),
         'model_stages': [], 'stages': {k: job_view(v) for k,v in chain.items()},
-        'jobs': [job_view(j) for j in jobs[:20]],
+        'jobs': history, 'stage_states': stages_info,
         'report': {'id': report.id, 'status': report.status, 'summary': report.summary, 'risk_level': report.risk_level} if report else None,
         'cards': [{'key':'images','title':'影像导入与核查','status':'已核查' if not problems else label if label in ['待导入','待核查'] else '待核查','enabled':True},
-            {'key':'analysis','title':'影像分析','status':'已确认' if confirmed else label if chain else '待分析','enabled':not problems},
-            {'key':'report','title':'诊断报告','status':'已确认' if report and report.status=='confirmed' else '待确认' if confirmed else '待生成','enabled':confirmed and not problems},
-            {'key':'archive','title':'归档','status':'已归档' if archived else '待归档','enabled':bool(report and report.status=='confirmed' and confirmed and not problems)}]}
+            {'key':'analysis','title':'影像分析','status':'已完成' if prediction_complete else label if chain else '待分析','enabled':not problems},
+            {'key':'report','title':'诊断报告','status':{'confirmed':'已完成','pending_review':'草稿','returned':'草稿','draft':'草稿'}.get(report.status,'草稿') if report else '待编写','enabled':True},
+            {'key':'archive','title':'归档','status':'已归档' if archived else '待归档','enabled':bool(report and report.status=='confirmed' and report_ready)}]}
 
 
 @router.get('/examinations/{eid}/workflow')
@@ -148,7 +211,7 @@ def start_stage(eid:int,payload:StageInput,request:Request,user=Depends(clinical
     service.ensure_analysis_idle(db,eid)
     if (exam.workflow or {}).get('archived_report_id'):
         raise HTTPException(409,'检查已归档')
-    rows,selected,problems=choices(db,exam)
+    _,selected,problems=choices(db,exam)
     if problems:
         raise HTTPException(409,'；'.join(problems))
     settings=request.app.state.settings
@@ -170,7 +233,7 @@ def start_stage(eid:int,payload:StageInput,request:Request,user=Depends(clinical
         exam.workflow={**(exam.workflow or {}), 'clinical':clinical_data}
         inputs=AnalysisInput(patient_id=exam.patient_id,examination_id=eid,
             **{f'{k}_series_id':v for k,v in selected.items()},clinical=clinical_data)
-        _,snapshot=service.validate_submission(db,inputs)
+        snapshot=service.snapshot_inputs(db,exam,inputs)
     else:
         parent=chain.get(PHASES[PHASES.index(payload.phase)-1])
         if parent is None or parent.status!='succeeded' or parent.result.get('review_status')!='confirmed':
@@ -181,13 +244,13 @@ def start_stage(eid:int,payload:StageInput,request:Request,user=Depends(clinical
             if payload.mri_range is None or payload.ct_range is None:
                 raise HTTPException(422, '请在影像中选择 MRI 和 CT 的对齐范围')
             from app.modules.imaging.storage import model_input_metadata
-            from .artifacts import sha256
+            from .artifacts import cached_sha256
             from app.core import storage
             # Older full-volume segmentations remain usable after their exact
             # original input and geometry have been revalidated.
             for kind, old in snapshot.get('series', {}).items():
                 row = db.get(ImagingSeries, old['series_id'])
-                if row is None or row.id != selected.get(kind) or sha256(storage.absolute_path(row.volume_id, row.nifti_path)) != old['sha256']:
+                if row is None or row.id != selected.get(kind) or cached_sha256(storage.absolute_path(row.volume_id, row.nifti_path)) != old['sha256']:
                     raise HTTPException(409, '分割对应的原始影像已变化，请重新分割')
                 old['model_input_metadata'] = model_input_metadata(row)
             snapshot['spatial_contract'] = CONTRACT_VERSION
@@ -207,7 +270,7 @@ def start_stage(eid:int,payload:StageInput,request:Request,user=Depends(clinical
         snapshot['clinical']={**values, 'age':db.get(Patient, exam.patient_id).age}
         exam.workflow={**(exam.workflow or {}), 'clinical':values}
     snapshot.update(phase=payload.phase,parent_job_id=parent.id if parent else None,workflow_revision=(exam.workflow or {}).get('revision',0))
-    identity=providers.snapshot(settings,{payload.phase:payload.provider_id})
+    identity=providers.snapshot(settings,{payload.phase:payload.provider_id}, stages=['localization', payload.phase])
     if parent:
         for phase in PHASES[:PHASES.index(payload.phase)]:
             identity[phase]=parent.provider_snapshot[phase]
@@ -230,13 +293,24 @@ def start_stage(eid:int,payload:StageInput,request:Request,user=Depends(clinical
 def confirm_stage(job_id:int,request:Request,user=Depends(clinical),db:Session=Depends(db_session)):
     job=db.get(AnalysisJob,job_id)
     if job is None: raise HTTPException(404,'任务不存在')
+    if job.status != 'succeeded': raise HTTPException(409, '任务尚未完成')
+    # Expensive legacy checks run before acquiring the examination write lock.
+    # Re-read and compare the exact version after locking before committing.
+    baseline = deepcopy(job.result)
+    if baseline.get('review_status') != 'confirmed':
+        from .confirmation import validate_for_confirmation
+        validate_for_confirmation(job)
     exam=examination(db,job.examination_id,True)
+    job = db.scalar(select(AnalysisJob).where(AnalysisJob.id == job_id).with_for_update().execution_options(populate_existing=True))
+    if job is None or job.result != baseline:
+        raise HTTPException(409, '结果版本已变化，请重新打开结果确认')
     service.ensure_analysis_idle(db,exam.id)
     chain,_=current_jobs(db,exam)
     if job not in chain.values() or job.status!='succeeded' or choices(db,exam)[2]:
         raise HTTPException(409,'该结果已过期或未完成，请使用当前流程结果')
-    from app.modules.reading.revisions import validate_revision_for_confirmation
-    validate_revision_for_confirmation(job)
+    # Older clients may still call this endpoint for a completed prediction.
+    if job == chain.get('prediction') or baseline.get('review_status') == 'confirmed':
+        return job_view(job)
     job.result={**job.result,'review_status':'confirmed','confirmed_by':user.id,'confirmed_at':now().isoformat()}
     audit(db,request,user,'确认分析结果',job.job_no)
     db.commit();return job_view(job)
@@ -249,13 +323,7 @@ class ReportInput(BaseModel):
 
 @router.post('/examinations/{eid}/workflow/report')
 def confirm_report(eid:int,payload:ReportInput,request:Request,user=Depends(clinical),db:Session=Depends(db_session)):
-    exam=examination(db,eid,True);service.ensure_analysis_idle(db,eid)
-    info=state(db,exam)
-    if not info['cards'][2]['enabled'] or info['archived']:
-        raise HTTPException(409,'当前报告不可确认')
-    report=db.get(Report,info['report']['id'])
-    report.summary=payload.summary;report.risk_level=payload.risk_level;report.status='confirmed';report.updated_at=now()
-    audit(db,request,user,'确认诊断报告',exam.exam_number);db.commit();return state(db,exam)
+    raise HTTPException(409, '请通过报告编辑页面保存或完成报告')
 
 
 @router.post('/examinations/{eid}/workflow/archive')
@@ -264,3 +332,30 @@ def archive(eid:int,request:Request,user=Depends(clinical),db:Session=Depends(db
     if not info['cards'][3]['enabled']: raise HTTPException(409,'请先确认诊断报告')
     exam.workflow={**(exam.workflow or {}),'archived_report_id':info['report']['id'],'archived_at':now().isoformat(),'archived_by':user.id}
     audit(db,request,user,'归档检查',exam.exam_number);db.commit();return state(db,exam)
+
+
+class UnarchiveInput(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    report_id: int = Field(gt=0)
+    revision: int = Field(ge=0)
+
+
+@router.post('/examinations/{eid}/workflow/unarchive')
+def unarchive(eid: int, payload: UnarchiveInput, request: Request, user=Depends(clinical), db: Session=Depends(db_session)):
+    from app.modules.reports.editor import Edit, change_report, current_report
+    exam = examination(db, eid, True)
+    service.ensure_analysis_idle(db, eid)
+    report = current_report(db, exam)
+    workflow = dict(exam.workflow or {})
+    if not workflow.get('archived_report_id'):
+        raise HTTPException(409, '检查已取消归档，请重新加载')
+    if (not report or report.id != payload.report_id or report.revision != payload.revision
+            or workflow['archived_report_id'] != report.id or report.status != 'confirmed'):
+        raise HTTPException(409, '归档报告已变化，请重新加载后操作')
+    archived = {key: workflow.pop(key, None) for key in ('archived_report_id', 'archived_at', 'archived_by')}
+    exam.workflow = workflow
+    change_report(db, exam, report, Edit(action='amend', revision=payload.revision, reason='取消归档后重新编辑'), user)
+    report.history = [*report.history[:-1], {**report.history[-1], 'previous_archive': archived}]
+    audit(db, request, user, '取消归档检查', exam.exam_number, f'报告 {report.id} 恢复草稿，版本 {report.revision}')
+    db.commit()
+    return state(db, exam)

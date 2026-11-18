@@ -493,7 +493,7 @@ def spatially_ordered_paths(directory: Path) -> list[Path]:
 
 def convert_to_nifti(dicom_paths: list[Path], output_path: Path) -> dict:
     """Shared standalone conversion: physical sorting, scaling once, LPI/mm output."""
-    from pds_image_standardizer import StandardizationError
+    from .standardizer import StandardizationError
     from .standardization import standardize_dicom
     try:
         return standardize_dicom(dicom_paths, output_path)

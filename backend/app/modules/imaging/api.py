@@ -264,7 +264,7 @@ async def upload_imaging(
 
 
 @router.get("/{examination_id}/imaging/series/{series_id}/model-input", dependencies=[Depends(clinical)])
-def download_model_input(examination_id: int, series_id: int, v: str | None = Query(None, max_length=64), db: Session = Depends(db_session)):
+def download_model_input(examination_id: int, series_id: int, request: Request, v: str | None = Query(None, max_length=64), db: Session = Depends(db_session)):
     series = db.get(ImagingSeries, series_id)
     if series is None or series.study.examination_id != examination_id:
         raise HTTPException(404, "序列不存在")
@@ -276,7 +276,8 @@ def download_model_input(examination_id: int, series_id: int, v: str | None = Qu
     from .standardization import file_version
     if v is not None and v != file_version(path):
         raise HTTPException(409, '影像文件已更新，请刷新影像目录后重新打开')
-    return FileResponse(path, filename=path.name, media_type="application/gzip")
+    from app.modules.reading.streaming import slice_response
+    return slice_response(path, request) or FileResponse(path, filename=path.name, media_type="application/gzip")
 
 
 
@@ -404,12 +405,15 @@ def preview_series(examination_id: int, series_id: int, index: int = Query(0, ge
         if png is None:
             raise HTTPException(404, '无法生成预览')
         return Response(png, media_type='image/png')
-    files = db.scalars(select(ImagingFile).where(ImagingFile.series_id == series_id).order_by(ImagingFile.archive_member, ImagingFile.relative_path, ImagingFile.id)).all()
-    if not files:
-        raise HTTPException(404, "序列无文件")
     is_nifti = series.file_format == "nifti"
-    idx = min(index, max(series.slice_count - 1, 0)) if is_nifti else min(index, len(files) - 1)
-    target = files[0] if is_nifti else files[idx]
+    idx = min(index, max(series.slice_count - 1, 0)) if is_nifti else index
+    ordering = (ImagingFile.archive_member, ImagingFile.relative_path, ImagingFile.id)
+    files = select(ImagingFile).where(ImagingFile.series_id == series_id).limit(1)
+    target = db.scalar(files.order_by(*ordering).offset(0 if is_nifti else min(idx, 2**63 - 1)))
+    if target is None and not is_nifti and idx:
+        target = db.scalar(files.order_by(*(column.desc() for column in ordering)))
+    if target is None:
+        raise HTTPException(404, "序列无文件")
     absolute = storage.absolute_path(target.volume_id, target.relative_path)
     if target.file_format == "nifti":
         png_path = _nifti_slice_png(absolute, idx, series)

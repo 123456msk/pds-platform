@@ -32,11 +32,26 @@ modules/analysis/
 
 运行时输入先复制到工作区并核对摘要。分析结果写入同一检查目录下 `analysis/<job>/attempt-*`，成功后原子发布；清单、范围、每个模态的图像和 mask、配准信息、预测特征及校验信息一同保存。三 mask 的空间网格和约束在分割及每次对齐后验证。
 
-## 开发与部署环境
+### 分割执行与耗时
 
-开发机、部署机和 Celery worker 使用 64 位 Python 3.11，并共享同一算法运行时与 `requirements.txt`。开发与发布统一安装 `requirements.txt`。固定 Python 次版本是为了让已序列化的 scikit-learn 模型和原生影像依赖采用相同运行环境。通过 `PDS_DATABASE_URL`、`PDS_REDIS_URL`、`PDS_IMAGING_ROOT` 和 `PDS_MODEL_ROOT` 指向当前机器的 MySQL、Redis、影像卷与模型目录。`PDS_ENV=production` 只启用 cookie/服务安全检查，不选择另一份算法实现。PyTorch 与 nnU-Net 使用同一版本；使用 CUDA 时，在同一个 Python 3.11 运行时中先安装与服务器 CUDA 驱动相配的 PyTorch wheel，再安装清单里的其余依赖。
+平台每个分割任务只有一个完整 T2WI。每个分析 Worker 持有一个隔离的常驻分割子进程，首次任务加载两个 nnU-Net 模型，后续任务复用已加载的网络；任务串行执行，每次使用独立工作目录，并明确切换输入输出路径。模型身份包含执行前完整核验的权重 SHA-256；权重变化、任务取消、超时或推理失败会终止该子进程，下次任务重新加载。正常关闭 Worker 会释放子进程，父进程退出后子进程的输入管道关闭，也会结束待命。GPU 显存由该进程持有至 Worker 停止。
 
-模型默认目录为 `backend/artifacts/models/`，权重文件应随同一版本的部署资源部署。`GET /api/examinations/{id}/workflow` 返回所需序列、核查状态和算法就绪情况；若依赖或权重未装齐，提交前会返回缺失项。
+单病例在隔离进程内顺序调用原有预处理、推理和导出函数，省去额外启动预处理进程、进程管理器及导出进程池的开销。多病例调用仍使用原批量路径。模型权重、fold 0、TTA、滑窗步长 0.5、高斯融合、概率图和后处理保持不变。对齐仍使用 CPU 上的原配准实现；预测仍使用 CPU 影像组学和 GBDT，已加载的预测模型按已核验身份缓存，未替换算法。
+
+`segmentation/t2w/runtime.json` 记录设备名称、CUDA 峰值已分配显存、总耗时及阶段耗时；`timings_seconds.models` 区分模型加载、预处理、实际推理与导出。结果元数据记录 `resident_reused`。当前 RTX 3060 Laptop GPU 上，同一病例含标准网格恢复的分割提供器实测冷启动 22.06 秒、常驻复用 7.05 秒；三个 Mask、三份概率图逐体素一致，且与独立进程基线输出一致。该病例 CUDA 峰值已分配约 1087 MiB。这些时间不包含任务排队、平台输入准备及最终产物发布，其他病例以实际记录为准。
+
+三个阶段的 `result.execution` 保存设备、实际阶段耗时和总耗时；分析页显示已排队/已运行时间、完成耗时及阶段详情。运行中使用每秒一次的轻量状态查询，不重复发送整份影像工作流。没有可测分母的步骤显示活动状态，不由时间推算百分比。提交时仅读取本阶段模型身份，复用文件版本对应的摘要；Worker 执行前仍对实际文件完整校验。确认复用与产物摘要绑定的成功几何校验，部分编辑及旧结果仍进行严格校验，耗时校验在获取检查写锁前完成，并在提交确认前再次核对结果版本。
+
+## 运行环境
+
+API 与 Celery worker 使用 64 位 Python 3.11。依赖只保留两份，通用依赖在一处固定版本：
+
+- `requirements-web.txt`：网站、影像导入、阅片和人工 Mask 编辑所需的依赖。
+- `requirements.txt`：通过 `-r requirements-web.txt` 复用网站依赖，再增加 PyTorch、nnU-Net、MedProIO 和预测依赖；本机完整 AI 环境安装这一份。
+
+两份清单对应不同功能范围，不需要重复安装。仅安装网站依赖时不包含 AI 推理运行时；启用模型分析时须另行安装完整清单和兼容权重。固定 Python 次版本是为了让已序列化的 scikit-learn 模型和原生影像依赖采用相同运行环境。通过 `PDS_DATABASE_URL`、`PDS_REDIS_URL`、`PDS_IMAGING_ROOT` 和 `PDS_MODEL_ROOT` 指向当前机器的 MySQL、Redis、影像卷与模型目录。`PDS_ENV=production` 只启用 cookie/服务安全检查，不选择另一份算法实现。使用 CUDA 时，在同一个 Python 3.11 环境中先安装与驱动及模型相配的 PyTorch wheel，再安装完整清单。
+
+模型默认目录为 `backend/artifacts/models/`，权重文件需与当前算法和依赖版本匹配。`GET /api/examinations/{id}/workflow` 返回所需序列、核查状态和算法就绪情况；若依赖或权重未装齐，提交前会返回缺失项。
 
 
 ## 当前项目运行环境
@@ -44,11 +59,12 @@ modules/analysis/
 环境随当前后端放在 项目根目录的 `.venv/`，Python 3.11，API、两个 Celery 队列和 nnU-Net 子进程共用它。运行环境不提交到 Git。启动：
 
 ```powershell
-# 从项目根目录运行
-powershell -ExecutionPolicy Bypass -File backend/start.ps1
+# 从项目根目录进入后端
+Set-Location backend
+..\.venv\python.exe -B -m app.main
 ```
 
-本机环境从已验证可运行 CUDA / nnU-Net / PyRadiomics 的环境克隆，原生库与模型依赖一并保留。`requirements-runtime.lock.txt` 记录本机实际安装版本；`environment-win64.explicit.txt` 记录 Conda 原生依赖，供相同 Windows 平台重建。其他机器需先用 Conda 清单创建环境，再安装锁定的 Python 依赖和对应 CUDA 版本的 PyTorch。
+该入口自动启动 API 和 imaging / analysis 两个 Celery Worker，按 Ctrl+C 停止时一并结束子进程。首次安装、数据库迁移、账号初始化和前端启动见 [系统 README](../README.md)。标准库 venv 环境请将解释器路径改为 `..\.venv\Scripts\python.exe`。
 
 ## 在页面中替换模型
 
@@ -80,11 +96,7 @@ powershell -ExecutionPolicy Bypass -File backend/start.ps1
 
 ## 标准影像与旧数据迁移
 
-后端与独立工具共用 `tools/image_standardizer`，在项目根目录安装到现有环境：
-
-```powershell
-.\.venv\python.exe -m pip install --no-deps -e tools\image_standardizer
-```
+影像标准化核心位于 `app/modules/imaging/standardizer/`，网站导入、分析适配器和批处理命令共用同一份实现。依赖由后端清单统一管理，无需额外安装独立包；代码内统一从 `app.modules.imaging.standardizer` 导入。
 
 导入后保留 `original/` 原件，只新建 `nifti/*_lpi_v3.nii.gz`。数组轴为 LPI（右到左、前到后、头到脚），NIfTI affine 仍使用 RAS 毫米坐标。标准化仅交换/翻转轴，不插值、不配准；各模态仍有各自的尺寸、间距和物理网格。DICOM 按位置和方向排序，RescaleSlope/Intercept 应用一次；PET 不自动改成 SUV。原生强度模型通过独立适配器读取原始计数，模型契约记录强度与空间版本。
 
@@ -101,4 +113,11 @@ powershell -ExecutionPolicy Bypass -File backend/start.ps1
 
 默认只预检；`--apply` 写新文件并切换数据库引用，保留原件、旧派生文件和迁移记录。历史结果只做空间迁移，不把旧算法结果标为新算法验证通过。迁移后重启 API/worker，旧页面需重新打开影像。
 
-单独批处理工具与中文用法见 `../tools/image_standardizer/README.md`，打包文件为 `../deliverables/PDS-image-standardizer-3.0.0.zip`。无需网站、数据库或模型即可运行。
+批处理无需启动网站、数据库或模型。在 `backend` 目录使用当前后端 Python 环境运行，输入和输出目录必须分开：
+
+```powershell
+..\.venv\python.exe -m app.modules.imaging.standardizer "D:\影像原件" "D:\影像标准化" --dry-run
+..\.venv\python.exe -m app.modules.imaging.standardizer "D:\影像原件" "D:\影像标准化"
+```
+
+完整参数、输出记录及几何/强度契约见 [标准化模块说明](app/modules/imaging/standardizer/README.md)。批处理只生成独立文件，不登记或修改平台数据库；已有平台病例整理仍使用上面的迁移命令。

@@ -1,6 +1,7 @@
 """Readable, immutable per-job artifacts and atomic manifests."""
 import hashlib
 import json
+from functools import lru_cache
 from pathlib import Path
 from uuid import uuid4
 
@@ -11,6 +12,25 @@ def sha256(path: Path) -> str:
         for block in iter(lambda: stream.read(1024 * 1024), b''):
             digest.update(block)
     return digest.hexdigest()
+
+
+def file_version(path: Path):
+    info = path.stat()
+    return (info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino)
+
+
+@lru_cache(maxsize=256)
+def _cached_sha256(path: str, version):
+    value = sha256(Path(path))
+    if file_version(Path(path)) != version:
+        raise ValueError('文件在校验期间发生变化')
+    return value
+
+
+def cached_sha256(path: Path):
+    """Fast submission identity; workers still verify the actual bytes afresh."""
+    path = path.resolve()
+    return _cached_sha256(str(path), file_version(path))
 
 
 def relative_values(value, root: Path):
@@ -27,7 +47,8 @@ def relative_values(value, root: Path):
 
 def write_json(path: Path, value, root: Path | None = None):
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f'.{path.name}.{uuid4().hex}.tmp')
+    # Keep the atomic sibling name short enough for deep Windows imaging volumes.
+    temporary = path.with_name(f'.{uuid4().hex[:16]}.tmp')
     try:
         temporary.write_text(json.dumps(relative_values(value, root) if root else value, ensure_ascii=False,
             indent=2, allow_nan=False), encoding='utf-8')

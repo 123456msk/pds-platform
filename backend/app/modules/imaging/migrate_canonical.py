@@ -17,7 +17,7 @@ import shutil
 import numpy as np
 import SimpleITK as sitk
 from sqlalchemy import select, func
-from pds_image_standardizer import transform_range
+from .standardizer import transform_range
 
 from app.core import storage
 from app.models import AnalysisJob, Examination, ImagingSeries, ImagingStudy, ImportJob, now

@@ -24,7 +24,7 @@ def _instance(value):
 
 @lru_cache(maxsize=64)
 def _archive_records(path: str, size: int, modified: int):
-    from pds_image_standardizer.dicom import read_frames
+    from app.modules.imaging.standardizer.dicom import read_frames
     records = []
     with zipfile.ZipFile(path) as archive:
         for member in archive.infolist():

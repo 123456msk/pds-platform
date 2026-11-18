@@ -1,5 +1,6 @@
 import type { ReadingSource } from '../../api/reading'
 import { EXTERNAL_CACHE_NAMESPACE } from './externalZip'
+import { inheritLocalFileAccess } from './localFileAccess'
 
 export interface ExternalImportProgress { completed: number; total: number; message: string }
 export interface ExternalImportOptions {
@@ -62,11 +63,12 @@ export async function prepareExternalImages(files: File[], options: ExternalImpo
     const abort = () => { dispose(); void removeDirectory(cacheDirectory); currentDirectories.delete(cacheDirectory); reject(new DOMException('Cancelled', 'AbortError')) }
     if (options.signal?.aborted) { abort(); return }
     options.signal?.addEventListener('abort', abort, { once: true })
-    worker.onmessage = async ({ data }: MessageEvent<{ progress?: ExternalImportProgress; result?: ExternalImportResult; error?: string; cacheRecords?: { file: File; path: string }[] }>) => {
+    worker.onmessage = async ({ data }: MessageEvent<{ progress?: ExternalImportProgress; result?: ExternalImportResult; error?: string; cacheRecords?: { file: File; path: string }[]; inputRecords?: {file:File;index:number}[] }>) => {
       if (data.progress) { options.onProgress?.(data.progress); return }
       dispose()
       if (data.error) { void removeDirectory(cacheDirectory); currentDirectories.delete(cacheDirectory); reject(new Error(data.error)) }
       else {
+        for (const record of data.inputRecords || []) if (files[record.index]) inheritLocalFileAccess(files[record.index]!, record.file)
         if(data.result?.workspace){
           try{
             const {externalGeometry}=await import('./externalMasks')

@@ -9,7 +9,8 @@ export const router = createRouter({
   routes: [
     { path: '/login', name: 'login', component: () => import('../views/LoginView.vue'), meta: { title: '账号登录', public: true } },
     { path: '/', component: () => import('../layouts/AppLayout.vue'), children: [
-      { path: '', redirect: '/patients' },
+      { path: '', component: () => import('../views/HomeView.vue'), meta: { title: '首页' } },
+      { path: 'statistics', redirect: '/' },
       { path: 'cases', redirect: '/patients' },
       { path: 'patients', component: () => import('../views/PatientsView.vue'), meta: { title: '病例中心' } },
       { path: 'reading', component: () => import('../views/ReadingWorkspaceView.vue'), meta: { title: '阅片工作台', readingWorkspace: true } },
@@ -33,7 +34,7 @@ router.beforeEach(async to => {
   catch { return to.name === 'login' ? true : { name: 'login', query: { reason: 'unavailable' } } }
   if (!to.meta.public && !auth.user) return { name: 'login' }
   if (auth.user?.must_change_password && to.path !== '/account') return '/account'
-  if (to.name === 'login' && auth.user) return '/patients'
+  if (to.name === 'login' && auth.user) return '/'
   if (to.meta.admin && !auth.isAdmin) return '/patients'
   if (to.meta.requiresReviewedImages) {
     const examinationId = Number(to.params.examinationId)

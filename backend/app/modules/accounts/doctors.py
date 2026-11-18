@@ -40,7 +40,7 @@ CSV_HEADERS = {"账号": "username", "姓名": "display_name", "科室": "depart
 
 
 def new_doctor(payload: DoctorInput):
-    return User(username=payload.username, display_name=payload.display_name, department=payload.department, roles=["doctor"], active=True, must_change_password=True, password_hash=hash_password(payload.temporary_password))
+    return User(username=payload.username, display_name=payload.display_name, department=payload.department, facility=payload.facility, roles=["doctor"], active=True, must_change_password=True, password_hash=hash_password(payload.temporary_password))
 
 
 def _get_doctor(db: Session, doctor_id: int) -> User:

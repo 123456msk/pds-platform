@@ -10,18 +10,16 @@ backend/data/
 .qa/
 .qa-tests/
 .qa-*.sql
-deploy/pds.env
 backup/
 
-backend/.runtime/
-backend/logs/
+.runtime/
+logs/
 
 .venv-previous/
 
 # Runtime data, model weights and local secrets are managed outside Git.
 backend/artifacts/
 .env.*
-!.env.example
 *.key
 *.pem
 *.nii
@@ -39,5 +37,4 @@ backend/artifacts/
 *.sqlite3
 *.log
 *.zip
-!deliverables/PDS-image-standardizer-*.zip
 .codex-tmp/

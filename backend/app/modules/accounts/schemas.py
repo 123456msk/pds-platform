@@ -32,6 +32,7 @@ class UserOutput(BaseModel):
     username: str
     display_name: str
     department: str
+    facility: str
     roles: list[Role]
     active: bool
     must_change_password: bool
@@ -44,18 +45,33 @@ class DoctorInput(BaseModel):
     username: str = Field(pattern=r"^[a-z][a-z0-9_.-]{2,31}$")
     display_name: str = Field(min_length=1, max_length=50)
     department: str = Field(min_length=1, max_length=80)
+    facility: str = Field(default="", max_length=150)
     temporary_password: str = Field(max_length=128)
     _policy = field_validator("temporary_password")(password_policy)
 
-    @field_validator("username", "display_name", "department", mode="before")
+    @field_validator("username", "display_name", "department", "facility", mode="before")
     @classmethod
     def trim(cls, value, info):
         if not isinstance(value, str):
             return value
         value = value.strip()
         if any(ord(char) < 32 for char in value):
-            raise ValueError("账号、姓名和科室不能包含换行或控制字符")
+            raise ValueError("账号、姓名、科室和医疗机构不能包含换行或控制字符")
         return value.lower() if info.field_name == "username" else value
+
+
+class ProfileInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    display_name: str = Field(min_length=1, max_length=50)
+    department: str = Field(min_length=1, max_length=80)
+    facility: str = Field(default="", max_length=150)
+
+    @field_validator("display_name", "department", "facility")
+    @classmethod
+    def plain_text(cls, value):
+        if any(ord(char) < 32 for char in value):
+            raise ValueError("账号资料不能包含换行或控制字符")
+        return value
 
 
 class DoctorImportInput(BaseModel):

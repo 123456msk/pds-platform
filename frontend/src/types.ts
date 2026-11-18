@@ -4,6 +4,7 @@ export interface User {
   username: string
   display_name: string
   department: string
+  facility: string
   roles: Role[]
   active: boolean
   must_change_password: boolean
@@ -66,7 +67,7 @@ export interface ExaminationRecord {
 export interface ExaminationInput { exam_date: string; modalities: string[]; notes: string }
 export type ExaminationStatus = 'pending_import' | 'pending_review' | 'confirmed'
 export interface Page<T> { items: T[]; total: number }
-export interface DoctorInput { username: string; display_name: string; department: string; temporary_password: string }
+export interface DoctorInput { username: string; display_name: string; department: string; facility?: string; temporary_password: string }
 export interface DoctorImportRow { row_number: number; username: string; display_name: string; department: string; valid: boolean; errors: string[]; created?: boolean }
 export interface DoctorImportPreview { rows: DoctorImportRow[]; total: number; valid_count: number; invalid_count: number }
 export interface DoctorImportResult { created_count: number; failed_count: number; rows: DoctorImportRow[] }

@@ -1,5 +1,5 @@
 <template>
-  <div ref="container" class="cpu-reading-canvas" :class="{ 'is-editing': editing, 'is-active': active }" @pointerdown.capture="emit('activate')">
+  <div ref="container" class="cpu-reading-canvas" :class="{ 'is-editing': editing, 'is-active': active && hovered }" @pointerenter="hovered = true; emit('activate')" @pointerleave="hovered = false" @pointerdown.capture="emit('activate')">
     <canvas ref="canvas" class="viewport-surface" aria-label="影像视窗"
       @contextmenu.prevent @pointerdown="pointerDown" @pointermove="pointerMove" @pointerup="pointerUp"
       @pointercancel="pointerCancel" @lostpointercapture="pointerCancel" @pointerleave="pointerLeave" @wheel.prevent="wheel" />
@@ -9,13 +9,15 @@
       <span class="direction direction-left">{{ geometry.left }}</span><span class="direction direction-right">{{ geometry.right }}</span>
     </template>
     <div v-if="!volume" class="canvas-message"><span v-if="busy" class="loading-ring" />{{ message }}</div>
+    <div v-else-if="busy" class="slice-quality" role="status">正在加载所选切片…</div>
+    <div v-else-if="volume.preview" class="slice-quality" role="status">只读影像预览</div>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import type { ReadingSource } from '../../api/reading'
-import { createReadingSession, type ReadingSession } from '../../utils/reading/loadVolume'
+import { createStagedReadingSession, type ReadingSession } from '../../utils/reading/loadVolume'
 import { rasterizeSlice, sliceGeometry } from '../../utils/reading/cpuSliceRenderer'
 import { getMaskDraft, LEGACY_MASK_ID, markSourceMasksSaved, sourceMaskChanges, sourceMaskDirty } from '../../utils/reading/maskDrafts'
 import { applyExternalEdits } from '../../utils/reading/externalMasks'
@@ -52,11 +54,13 @@ const emit = defineEmits<{
   changed: [dirty: boolean]
   error: [message: string]
   loading: [busy: boolean]
+  progress: [loadedBytes: number]
   activate: []
   toggleMaximize: []
   notice: [message: string]
   probe: [value: ReadingProbe]
 }>()
+const hovered = ref(false)
 const container = ref<HTMLDivElement>(), canvas = ref<HTMLCanvasElement>()
 const volume = shallowRef<ReadingVolume | null>(null)
 const geometry = computed(() => {
@@ -88,6 +92,7 @@ let usedDicomDecoder = false, currentSourceIsDicom = false
 let lastSourceId = ''
 let viewVersion = 0
 let requestedSlice = 0, requestedFrame = 0
+let loadingSelection: { frame: number; slice?: number } | null = null
 let observer: ResizeObserver | null = null
 let raster: HTMLCanvasElement | null = null, rgba: ImageData | null = null, rasterDirty = false
 let zoom = 1, pan: [number, number] = [0, 0]
@@ -210,7 +215,7 @@ async function updateMovePreview(){
   if(key!==previewSessionKey){previewSession?.dispose();previewSession=null;previewData=null;previewSessionKey=key;previewVersion++}
   const version=previewVersion
   try{
-    if(!previewSession){const working=maskWorkingSource(source),masks=working.masks.filter(mask=>move.ids.includes(mask.id||mask.zone));previewSession=createReadingSession({image:masks[0],masks})}
+    if(!previewSession){const working=maskWorkingSource(source),masks=working.masks.filter(mask=>move.ids.includes(mask.id||mask.zone));previewSession=createStagedReadingSession({image:masks[0],masks})}
     const result=await previewSession.load({mode:'slice',sliceAxis:props.sliceAxis,sliceIndex:slice,frameIndex:0,maxPixelBytes:16*1024*1024},new AbortController().signal)
     if(version!==previewVersion||source.id!==props.source?.id)return
     applyExternalEdits(source,result);applyDrafts(result);previewData=result;requestRender(true)
@@ -219,7 +224,7 @@ async function updateMovePreview(){
 }
 function reloadMaskFiles(){
   if(!props.source||!volume.value)return
-  generation++;controller?.abort();session?.dispose();previewSession?.dispose();previewSession=null;previewData=null;previewVersion++;sliceCache.clear();session=createReadingSession(maskWorkingSource(props.source));void loadDisplay(currentFrame.value,requestedSlice)
+  generation++;controller?.abort();session?.dispose();previewSession?.dispose();previewSession=null;previewData=null;previewVersion++;sliceCache.clear();session=createStagedReadingSession(maskWorkingSource(props.source));void loadDisplay(currentFrame.value,requestedSlice)
 }
 function rememberSlice(data: ReadingVolume) {
   const key = `${data.frameIndex}:${data.sliceIndex}`
@@ -243,30 +248,38 @@ async function loadDisplay(frame = 0, slice?: number, initial = false) {
   if (!session || !props.source) return
   const serial = ++generation
   controller?.abort(); controller = new AbortController(); window.clearTimeout(sliceTimer); sliceTimer = 0
-  busy.value = true; emit('loading', true); message.value = '正在准备原始影像…'
+  const currentController = controller, currentSession = session, source = props.source
+  loadingSelection = { frame, slice }
+  busy.value = true; emit('loading', true)
+  message.value = initial ? '正在建立本地切片索引 · 0 MB' : '正在加载所选切片…'
   pointerCancel()
   try {
-    usedDicomDecoder ||= Boolean(props.source.image.dicomFiles?.length)
-    const data = (slice !== undefined ? sliceCache.get(`${frame}:${slice}`) : undefined)
-      ?? await session.load({ mode: 'slice', sliceAxis: props.sliceAxis, frameIndex: frame, sliceIndex: slice, maxPixelBytes: 16 * 1024 * 1024, maxTextureDimension: 4096 }, controller.signal,
-        progress => { if (serial === generation) message.value = '正在建立本地切片索引 · ' + Math.round(progress.loaded / 1024 / 1024) + ' MB' })
-    if (serial !== generation) return
-    applyExternalEdits(props.source, data)
+    usedDicomDecoder ||= Boolean(source.image.dicomFiles?.length)
+    const cached = slice !== undefined ? sliceCache.get(`${frame}:${slice}`) : undefined
+    const data = cached ?? await currentSession.load({ mode: 'slice', sliceAxis: props.sliceAxis, frameIndex: frame,
+      sliceIndex: slice, maxPixelBytes: 16 * 1024 * 1024, maxTextureDimension: 4096 }, currentController.signal,
+      progress => {
+        if (serial !== generation || currentController.signal.aborted) return
+        message.value = `正在建立本地切片索引 · ${Math.round(progress.loaded / (1024 * 1024))} MB`
+        emit('progress', progress.loaded)
+      })
+    if (serial !== generation || currentController.signal.aborted) return
+    applyExternalEdits(source, data)
     applyDrafts(data)
-    if (initial || !volume.value) {
+    if (!volume.value || initial) {
       const saved = getSliceViewState(lastSourceId, props.sliceAxis)
       windowCenter.value = saved?.center ?? (data.windowLow + data.windowHigh) / 2; windowWidth.value = saved?.width ?? Math.max(1, data.windowHigh - data.windowLow)
       zoom = saved?.zoom ?? 1; pan = saved?.pan ? [...saved.pan] : [0, 0]
     }
     volume.value = data; currentFrame.value = data.frameIndex; sliceIndex.value = data.sliceIndex ?? 0; loadedFileRevision = fileState.value?.revision.value ?? 0
     if (initial) {
-      requestedSlice = ensureReadingCrosshair(props.source.id, data.originalDimensions)[props.sliceAxis]
+      requestedSlice = ensureReadingCrosshair(source.id, data.originalDimensions)[props.sliceAxis]
       requestedFrame = currentFrame.value
     }
     rememberSlice(data)
     await nextTick()
-    if (serial !== generation) return
-    rasterDirty = true; draw(); emitReady(); emit('position', sliceIndex.value); emit('changed', props.source ? sourceMaskDirty(props.source.id) : false)
+    if (serial !== generation || currentController.signal.aborted) return
+    rasterDirty = true; draw(); emitReady(); emit('position', sliceIndex.value); emit('changed', sourceMaskDirty(source.id))
   } catch (error) {
     if (serial !== generation || (error instanceof DOMException && error.name === 'AbortError')) return
     message.value = error instanceof Error ? error.message : '影像加载失败'
@@ -274,6 +287,7 @@ async function loadDisplay(frame = 0, slice?: number, initial = false) {
     emit('error', message.value)
   } finally {
     if (serial === generation) {
+      loadingSelection = null
       busy.value = false; emit('loading', false)
       if (volume.value && (requestedSlice !== sliceIndex.value || requestedFrame !== currentFrame.value)) scheduleSelection()
     }
@@ -294,7 +308,11 @@ async function loadSource() {
   lastSourceId = props.source?.id || ''
   viewVersion = sourceViewVersion(lastSourceId)
   if (!props.source) { busy.value = false; emit('loading', false); message.value = '请选择影像序列'; return }
-  try { const saved = getSliceViewState(lastSourceId, props.sliceAxis); session = createReadingSession(maskWorkingSource(props.source)); await loadDisplay(saved?.frame ?? 0, crosshair.value?.[props.sliceAxis] ?? saved?.index, true) }
+  try {
+    const saved = getSliceViewState(lastSourceId, props.sliceAxis), size = props.source.image.shape[props.sliceAxis]
+    session = createStagedReadingSession(maskWorkingSource(props.source))
+    await loadDisplay(saved?.frame ?? 0, crosshair.value?.[props.sliceAxis] ?? saved?.index ?? (size > 0 ? Math.floor(size / 2) : undefined), true)
+  }
   catch (error) { busy.value = false; emit('loading', false); message.value = error instanceof Error ? error.message : '影像加载失败'; emit('error', message.value) }
 }
 function setSlice(index: number) {
@@ -311,6 +329,11 @@ function updateCrosshairAxis(index: number) {
 function getCrosshair(): ReadingCrosshair | null { return crosshair.value ? [...crosshair.value] : null }
 function setCrosshair(point: ReadingCrosshair) { if (props.source && volume.value) { ensureReadingCrosshair(props.source.id, volume.value.originalDimensions); setReadingCrosshair(props.source.id, point) } }
 function scheduleSelection() {
+  if (busy.value && loadingSelection && (requestedFrame !== loadingSelection.frame || requestedSlice !== loadingSelection.slice)) {
+    // Abort the old network response immediately; stale layers never replace the
+    // user's latest selection, even if a server finishes after cancellation.
+    controller?.abort(); generation++; loadingSelection = null; busy.value = false; emit('loading', false)
+  }
   if (busy.value || sliceTimer) return
   if (requestedFrame === currentFrame.value && requestedSlice === sliceIndex.value) return
   sliceTimer = window.setTimeout(() => { sliceTimer = 0; if (!busy.value && (requestedFrame !== currentFrame.value || requestedSlice !== sliceIndex.value)) void loadDisplay(requestedFrame, requestedSlice) }, 16)
@@ -337,7 +360,7 @@ function localPoint(event: PointerEvent): [number, number] {
   const rect = canvas.value!.getBoundingClientRect(); return [event.clientX - rect.left, event.clientY - rect.top]
 }
 function pointerDown(event: PointerEvent) {
-  if (!volume.value || !canvas.value || busy.value) return
+  if (!volume.value || !canvas.value) return
   const mode = event.button === 1 || event.button === 2 ? 'pan' : props.tool
   if ((mode === 'brush' || mode === 'erase' || mode === 'mask-move') && !editing.value) return
   const [x, y] = localPoint(event)
@@ -348,7 +371,7 @@ function pointerDown(event: PointerEvent) {
   }
   canvas.value.setPointerCapture(event.pointerId)
   dragging = { pointerId: event.pointerId, mode, x, y }; event.preventDefault()
-  if (mode === 'brush' || mode === 'erase') brushAt(x, y)
+  if (mode === 'brush' || mode === 'erase') { if (brushAt(x, y)) publishBrushChanges() }
   else if (mode === 'navigate') locateAt(x, y)
   else if(mode==='mask-move'&&props.source&&fileState.value){try{dragging.start=imagePoint(x,y)??undefined;fileState.value.preview.value={ids:movingMaskIds(props.source,props.selectedMaskId||''),delta:[0,0,0],axis:props.sliceAxis}}catch(error){pointerUp();emit('error',error instanceof Error?error.message:'请选择掩膜')}}
 }
@@ -384,6 +407,7 @@ function brushAt(x: number, y: number) {
   const cy = (-orientation.b * px + orientation.a * py) / determinant + data.dimensions[1] / 2 - 0.5
   const radius = Math.max(0.5, props.brushSize / 2)
   const nx = data.dimensions[0], ny = data.dimensions[1]
+  let changed = false
   for (let iy = Math.max(0, Math.ceil(cy - radius / data.spacing[1])); iy <= Math.min(ny - 1, Math.floor(cy + radius / data.spacing[1])); iy++) {
     for (let ix = Math.max(0, Math.ceil(cx - radius / data.spacing[0])); ix <= Math.min(nx - 1, Math.floor(cx + radius / data.spacing[0])); ix++) {
       if (((ix - cx) * data.spacing[0]) ** 2 + ((iy - cy) * data.spacing[1]) ** 2 > radius ** 2) continue
@@ -392,11 +416,15 @@ function brushAt(x: number, y: number) {
       if (generic.value) value = props.tool === 'erase' ? 0 : 1
       else if (props.tool === 'erase') { if (props.zone === 1) value = 0; else if (previous === props.zone) value = 1 }
       else if (props.zone !== 1 || previous === 0) value = props.zone
-      entry.history.writeGlobal(global, previous, value); labels[index] = value
+      if (value !== previous) { entry.history.writeGlobal(global, previous, value); labels[index] = value; changed = true }
     }
   }
+  return changed
+}
+function publishBrushChanges() {
   if(props.source)branchMaskFileHistory(props.source.id)
-  entry.revision.value++; requestRender(true); emit('changed', props.source ? sourceMaskDirty(props.source.id) : false)
+  if(draft.value)draft.value.revision.value++
+  requestRender(true); emit('changed', props.source ? sourceMaskDirty(props.source.id) : false)
 }
 function pointerMove(event: PointerEvent) {
   if (!volume.value || !canvas.value) return
@@ -406,7 +434,9 @@ function pointerMove(event: PointerEvent) {
   const dx = x - dragging.x, dy = y - dragging.y
   if (dragging.mode === 'brush' || dragging.mode === 'erase') {
     const steps = Math.max(1, Math.ceil(Math.hypot(dx, dy) / 2))
-    for (let step = 1; step <= steps; step++) brushAt(dragging.x + dx * step / steps, dragging.y + dy * step / steps)
+    let changed = false
+    for (let step = 1; step <= steps; step++) changed = brushAt(dragging.x + dx * step / steps, dragging.y + dy * step / steps) || changed
+    if (changed) publishBrushChanges()
   } else if (dragging.mode === 'pan') { pan = [pan[0] + dx, pan[1] + dy]; requestRender() }
   else if (dragging.mode === 'zoom') { zoom = Math.max(0.1, Math.min(30, zoom * Math.exp(-dy / 180))); requestRender() }
   else if (dragging.mode === 'window') {
@@ -445,14 +475,16 @@ function localIndex(global: number, data: ReadingVolume) {
   const point = [global % nx, Math.floor(global / nx) % ny, Math.floor(global / (nx * ny))]
   if (point[props.sliceAxis] !== (data.sliceIndex ?? 0)) return -1
   const axes = [0, 1, 2].filter(value => value !== props.sliceAxis)
-  return point[axes[0]] + data.dimensions[0] * point[axes[1]]
+  const strides = data.preview?.strides ?? [1, 1, 1]
+  if (point[axes[0]] % strides[0] || point[axes[1]] % strides[1]) return -1
+  return point[axes[0]] / strides[0] + data.dimensions[0] * (point[axes[1]] / strides[1])
 }
 function applyDrafts(data: ReadingVolume) {
-  if (!props.source || data.preview) return
+  if (!props.source) return
   const layers = generic.value
     ? data.maskLayers?.map(layer => ({ id: layer.id, pixels: layer.pixels })) ?? []
     : data.labels ? [{ id: LEGACY_MASK_ID, pixels: data.labels }] : []
-  for (const layer of layers) for (const [index, value] of getMaskDraft(props.source.id, layer.id).history.valuesForDisplay) {
+  for (const layer of layers) for (const [index, value] of getMaskDraft(props.source.id, layer.id).history.valuesForPlane(data.originalDimensions, props.sliceAxis, data.sliceIndex ?? 0)) {
     const local = localIndex(index, data)
     if (local >= 0 && local < layer.pixels.length) layer.pixels[local] = value
   }
@@ -515,5 +547,6 @@ defineExpose({ setSlice, scrollSlice, getCrosshair, setCrosshair, setWindow, res
 .direction-left { left: 12px; top: 50%; }.direction-right { right: 12px; top: 50%; }
 .canvas-message { position: absolute; inset: 0; display: flex; flex-direction: column; gap: 14px; align-items: center; justify-content: center; background: #0a111bee; color: #a8bad0; font-size: 14px; text-align: center; padding: 36px; }
 .loading-ring { width: 28px; height: 28px; border: 2px solid #27394e; border-top-color: #65a8dc; border-radius: 50%; animation: spin .8s linear infinite; }
+.slice-quality { position:absolute;right:12px;bottom:12px;display:flex;align-items:center;gap:8px;padding:6px 9px;border-radius:4px;background:#0a111be6;color:#d4dfec;font-size:11px;pointer-events:none }
 @keyframes spin { to { transform: rotate(360deg); } }
 </style>

@@ -8,6 +8,7 @@ from .modules.patients import api as patients
 from .modules.imaging import api as imaging
 from .modules.analysis import api as analysis
 from .modules.reports import api as reports
+from .modules.reports import editor as report_editor
 from .modules.model_registry import api as model_registry
 from .modules.storage import api as storage
 from .celery_app import configure as configure_celery
@@ -60,15 +61,20 @@ def create_app(settings: Settings | None = None):
 
     app.include_router(auth.router, prefix="/api")
     app.include_router(patients.router, prefix="/api")
+    from .modules.patients import dashboard, transfer
+    app.include_router(dashboard.router, prefix="/api")
+    app.include_router(transfer.router, prefix="/api")
     app.include_router(doctors.router, prefix="/api")
     app.include_router(storage.router, prefix="/api")
     app.include_router(analysis.router, prefix="/api")
-    from .modules.analysis import workflow, preview
+    from .modules.analysis import workflow, preview, hotspots
     app.include_router(workflow.router, prefix="/api")
     app.include_router(preview.router, prefix="/api")
+    app.include_router(hotspots.router, prefix="/api")
     from .modules.reading import api as reading
     app.include_router(reading.router, prefix="/api")
     app.include_router(reports.router, prefix="/api")
+    app.include_router(report_editor.router, prefix="/api")
     app.include_router(model_registry.router, prefix="/api")
     app.include_router(imaging.router, prefix="/api")
     return app

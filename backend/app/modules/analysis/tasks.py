@@ -47,11 +47,12 @@ def _guard(job_id, token, timeout):
     return check
 
 
-def _progress(job_id, token, percent, stage):
+def _progress(job_id, token, stage, execution):
     with task_runtime.session() as db:
         job = _owned_job(db, job_id, token)
-        job.progress = max(job.progress, percent)
+        job.progress = 0
         job.stage = stage
+        job.result = {**(job.result or {}), 'execution': execution}
         job.lease_expires_at = now() + timedelta(seconds=90)
         db.commit()
 
@@ -101,6 +102,10 @@ def _run(job_id, celery_id):
         volume_id = job.volume_id
         db.commit()
     checkpoint = _guard(job_id, token, settings.analysis_soft_time_limit)
+    from .execution import ExecutionTrace
+    trace = ExecutionTrace(snapshot.get('phase'))
+    def progress(stage):
+        _progress(job_id, token, stage, trace.update(stage))
     native_temp = os.getenv('PDS_NATIVE_TEMP') or None
     with tempfile.TemporaryDirectory(prefix='pds-analysis-', dir=native_temp) as directory:
         root = Path(directory)
@@ -122,6 +127,7 @@ def _run(job_id, celery_id):
                 if snapshot.get('workflow_revision') != (exam.workflow or {}).get('revision', 0):
                     raise AnalysisError('影像核查状态已变化，请重新提交分析')
             previous = None
+            progress('校验上一步结果与准备输入')
             if snapshot.get('parent_job_id'):
                 with task_runtime.session() as db:
                     parent = db.get(AnalysisJob, snapshot['parent_job_id'])
@@ -136,12 +142,21 @@ def _run(job_id, celery_id):
                             raise AnalysisError('上一步产物发生变化，请重新执行并确认')
                     shutil.copytree(parent_root, root, dirs_exist_ok=True)
             context = materialize(snapshot, root, settings.model_root, checkpoint, settings.analysis_soft_time_limit)
+            context.progress = progress
             write_json(root / 'algorithms.json', identity)
+            progress('校验模型版本')
             resolved = providers.resolve_snapshot(settings, identity, ['localization', phase] if phase == 'segmentation' else [phase])
-            progress = lambda percent, stage: _progress(job_id, token, percent, stage)
-            result = run_phase(context, resolved, phase, previous, progress)
+            context.model_identity = identity.get(phase, {}).get('artifacts', {})
+            result = run_phase(context, resolved, phase, previous)
+            if phase == 'segmentation':
+                metadata = result['segmentation'].get('metadata', {})
+                trace.device = metadata.get('device', 'pending')
+                trace.device_name = metadata.get('device_name', '')
             checkpoint()
+            progress('保存结果文件')
             _publish(root, destination, checkpoint)
+            result['execution'] = trace.snapshot(finished=True)
+            write_json(destination / 'manifest.json', result)
             with task_runtime.session() as db:
                 job = _owned_job(db, job_id, token)
                 report = None
@@ -150,11 +165,12 @@ def _run(job_id, celery_id):
                     report = db.scalar(select(Report).where(Report.job_id == job.id))
                     if report is None:
                         report = Report(job_id=job.id, patient_id=job.patient_id, examination_id=job.examination_id,
-                            status='draft', risk_level='unknown', summary=f'模型估计恶性概率 {probability:.2f}%，待医生核查。',
-                            findings=[], created_by=job.created_by)
+                            status='draft', risk_level='unknown', summary=f'模型估计恶性概率 {probability:.2f}%。',
+                            findings=[], revision=(exam.workflow or {}).get('report_reset', {}).get('revision', 0), created_by=job.created_by)
                         db.add(report)
                         db.flush()
-                job.status, job.progress, job.stage, job.error = 'succeeded', 100, '已完成，待医生核查', ''
+                job.status, job.progress, job.error = 'succeeded', 100, ''
+                job.stage = '已完成' if phase == 'prediction' else '已完成，待医生核查'
                 job.finished_at, job.lease_expires_at = now(), None
                 job.result = result
                 job.output_path = storage.relative_path(volume_id, destination)
@@ -186,6 +202,7 @@ def _run(job_id, celery_id):
                 if logs:
                     job.output_path = storage.relative_path(volume_id, failure)
                     job.result = {'phase': phase, 'artifacts': artifact_index(failure)}
+                job.result = {**(job.result or {}), 'execution': trace.snapshot(finished=True)}
                 db.commit()
             return {'job_id': job_id, 'status': 'failed'}
 

@@ -6,7 +6,7 @@ const DIRECTORY_PREFIX = 'pds-reading-mask-work-v1-'
 export const MASK_WORK_DIRECTORY = DIRECTORY_PREFIX + crypto.randomUUID()
 export interface MaskMovePreview { ids: string[]; delta: Vec3; axis: 0 | 1 | 2 }
 interface Operation { before: Map<string, File>; after: Map<string, File>; beforeVersion: number; afterVersion: number; undo(): void; redo(): void; memoryBytes: number }
-interface State { files: Map<string, File>; revision: ShallowRef<number>; preview: ShallowRef<MaskMovePreview | null>; busy: ShallowRef<boolean>; lifecycle: AbortController; version: number; savedVersion: number; undo: Operation[]; redo: Operation[] }
+interface State { savedFiles: Map<string, File>; files: Map<string, File>; revision: ShallowRef<number>; preview: ShallowRef<MaskMovePreview | null>; busy: ShallowRef<boolean>; lifecycle: AbortController; version: number; savedVersion: number; undo: Operation[]; redo: Operation[] }
 const states = new Map<string, State>(), diskFiles = new Map<File, { sourceId: string; path: string }>()
 const leases = new Set<File>()
 // A tab owns its directory until it closes. Cleanup can never remove another live tab's files.
@@ -21,7 +21,7 @@ export function ensureMaskWorkspace() { return workspaceReady }
 let serial = 0, cleanupTimer: ReturnType<typeof setTimeout> | undefined
 export function maskFileState(id: string) {
   let state = states.get(id)
-  if (!state) { state = { files: new Map(), revision: shallowRef(0), preview: shallowRef(null), busy: shallowRef(false), lifecycle: new AbortController(), version: 0, savedVersion: 0, undo: [], redo: [] }; states.set(id, state) }
+  if (!state) { state = { savedFiles: new Map(), files: new Map(), revision: shallowRef(0), preview: shallowRef(null), busy: shallowRef(false), lifecycle: new AbortController(), version: 0, savedVersion: 0, undo: [], redo: [] }; states.set(id, state) }
   return state
 }
 export function maskWorkingSource(source: ReadingSource): ReadingSource {
@@ -52,13 +52,23 @@ export function redoMaskFileOperation(id: string) {
   state.files = new Map(operation.after); state.version = operation.afterVersion; operation.redo(); state.undo.push(operation); state.revision.value++; return true
 }
 export function branchMaskFileHistory(id: string) { const state = states.get(id); if (state?.redo.length) { state.redo = []; scheduleCleanup() } }
-export function markMaskFilesSaved(id: string) { const state = states.get(id); if (state) { state.savedVersion = state.version; state.undo = []; state.redo = []; scheduleCleanup() } }
-export function discardMaskFiles(id: string) { const state = states.get(id); if (state) { state.files.clear(); state.undo = []; state.redo = []; state.version = state.savedVersion = 0; state.preview.value = null; state.revision.value++; scheduleCleanup() } }
+export function markMaskFilesSaved(id: string) { const state = states.get(id); if (state) { state.savedFiles = new Map(state.files); state.savedVersion = state.version; state.undo = []; state.redo = []; scheduleCleanup() } }
+/** Keep an OPFS baseline before overwriting external files, whose older File snapshots can expire. */
+export function stageBakedLocalMasks(id: string, files: Map<string, File>) {
+  const state = maskFileState(id)
+  state.files = new Map([...state.files, ...files]); state.version = ++serial
+  state.undo = []; state.redo = []; state.preview.value = null; state.revision.value++; scheduleCleanup()
+}
+/** A partial multi-file save must still be reloadable after discarding the remaining changes. */
+export function markLocalMaskFileWritten(id: string, maskId: string, file: File) {
+  maskFileState(id).savedFiles.set(maskId, file)
+}
+export function discardMaskFiles(id: string) { const state = states.get(id); if (state) { state.files = new Map(state.savedFiles); state.undo = []; state.redo = []; state.version = state.savedVersion; state.preview.value = null; state.revision.value++; scheduleCleanup() } }
 export function clearMaskFileState(id?: string) { if (id) { states.get(id)?.lifecycle.abort(); states.delete(id) } else { for (const state of states.values()) state.lifecycle.abort(); states.clear() } scheduleCleanup() }
 function scheduleCleanup() { if (cleanupTimer) clearTimeout(cleanupTimer); cleanupTimer = setTimeout(() => { cleanupTimer = undefined; void cleanupUnusedMaskFiles() }, 1000) }
 async function cleanupUnusedMaskFiles() {
   if (!navigator.storage?.getDirectory) return
-  const isUsed = (file: File) => leases.has(file) || [...states.values()].some(state => [...state.files.values(), ...[...state.undo, ...state.redo].flatMap(operation => [...operation.before.values(), ...operation.after.values()])].includes(file))
+  const isUsed = (file: File) => leases.has(file) || [...states.values()].some(state => [...state.savedFiles.values(), ...state.files.values(), ...[...state.undo, ...state.redo].flatMap(operation => [...operation.before.values(), ...operation.after.values()])].includes(file))
   try {
     await workspaceReady
     const directory = await (await navigator.storage.getDirectory()).getDirectoryHandle(MASK_WORK_DIRECTORY, {create:true})

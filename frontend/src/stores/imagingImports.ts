@@ -148,6 +148,7 @@ export const useImagingImportsStore = defineStore('imagingImports', () => {
       if (generation !== version || !current(task)) return
       task.stage = 'uploading'
       task.local = prepared.local
+      if (prepared.local.unreadable) ElMessage.info(`已自动过滤 ${prepared.local.unreadable} 个其他模态或无效文件`)
       // Resolve at the packing boundary, not at the end of upload/conversion.
       void upload(task, prepared.uploads)
     } catch (error) {

@@ -15,6 +15,7 @@ class User(Base):
     username: Mapped[str] = mapped_column(String(32), unique=True, index=True)
     display_name: Mapped[str] = mapped_column(String(50))
     department: Mapped[str] = mapped_column(String(80), default="泌尿外科")
+    facility: Mapped[str] = mapped_column(String(150), default="", server_default="")
     password_hash: Mapped[str] = mapped_column(Text)
     roles: Mapped[list[str]] = mapped_column(JSON)
     active: Mapped[bool] = mapped_column(Boolean, default=True)

@@ -1,7 +1,7 @@
-"""Platform integration of the independently distributable standardizer."""
+"""Shared normalization for web imports and offline imaging batches."""
 from hashlib import sha256
 from pathlib import Path
-from pds_image_standardizer import standardize_nifti
+from .standardizer import standardize_nifti
 from .spatial import CONTRACT_VERSION, describe_path
 
 
@@ -15,7 +15,7 @@ def standardize(source: Path, target: Path, metadata: dict | None = None, checkp
 
 def standardize_dicom(paths: list[Path], target: Path, checkpoint=lambda: None) -> dict:
     """The web importer and offline batches use the exact same DICOM converter."""
-    from pds_image_standardizer.dicom import standardize_dicom as convert
+    from .standardizer.dicom import standardize_dicom as convert
     record = convert(paths, target, checkpoint=checkpoint)
     provenance = ('source_format', 'source_slices', 'volumes', 'fourth_dimension',
                   'reference_id', 'frame_of_reference_uid', 'dicom_intensity')
@@ -31,11 +31,11 @@ def file_version(path: Path) -> str:
 
 
 def canonicalize_sitk(image):
-    """Use exactly the standalone package's signed permutation for adapters."""
+    """Use the shared imaging module's signed permutation for adapters."""
     import nibabel as nib
     import numpy as np
     import SimpleITK as sitk
-    from pds_image_standardizer import canonicalize_image
+    from .standardizer import canonicalize_image
     affine = np.eye(4)
     affine[:3, :3] = np.asarray(image.GetDirection()).reshape(3, 3) @ np.diag(image.GetSpacing())
     affine[:3, 3] = image.GetOrigin()

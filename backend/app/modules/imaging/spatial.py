@@ -11,7 +11,7 @@ import json
 
 import nibabel as nib
 import numpy as np
-from pds_image_standardizer import head_to_foot_order
+from .standardizer import head_to_foot_order
 
 CONTRACT_VERSION = 'canonical-lpi-mm-v3'
 RAS_TO_LPS = np.diag([-1., -1., 1., 1.])

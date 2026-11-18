@@ -14,6 +14,7 @@ from app.models import User
 from app.models import now
 from app.modules.accounts.schemas import LoginInput
 from app.modules.accounts.schemas import PasswordInput
+from app.modules.accounts.schemas import ProfileInput
 from app.modules.accounts.schemas import UserOutput
 from app.core.security import COOKIE
 from app.core.security import DUMMY_HASH
@@ -90,6 +91,15 @@ def me(request: Request, user: User = Depends(current_user)):
 def activity(_user: User = Depends(current_user)):
     """Real browser input refreshes the existing idle deadline, never absolute expiry."""
     return None
+
+
+@router.patch("/profile", response_model=UserOutput)
+def update_profile(payload: ProfileInput, request: Request, user: User = Depends(current_user), db: DBSession = Depends(db_session)):
+    for key, value in payload.model_dump().items():
+        setattr(user, key, value)
+    audit(db, request, user, "修改账号资料", user.username, "更新姓名、科室和医疗机构")
+    db.commit()
+    return user
 
 
 @router.post("/logout", status_code=204)

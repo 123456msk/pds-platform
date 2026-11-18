@@ -1,6 +1,6 @@
 from pathlib import Path
 from app.models import ImagingSeries
-from app.modules.imaging import parsing as imaging_service
+from app.modules.reading.streaming import raw_path, reading_volume, version
 
 def _dicom_slice_png(path: Path, series: ImagingSeries) -> bytes | None:
     """用 SimpleITK 读取 DICOM 单帧并转 PNG。"""
@@ -19,14 +19,18 @@ def _nifti_slice_png(path: Path, index: int, series: ImagingSeries) -> bytes | N
         import nibabel as nib
         import numpy as np
 
-        image = nib.load(str(path))
-        data = image.dataobj
-        if len(data.shape) == 3:
-            slice_array = data[:, :, min(index, data.shape[2] - 1)]
-        elif len(data.shape) == 4:
-            slice_array = data[:, :, min(index, data.shape[2] - 1), 0]
-        else:
-            slice_array = np.asanyarray(data)
+        revision = version(path)
+        with reading_volume(revision):
+            image = nib.load(str(raw_path(path, revision)))
+            data = image.dataobj
+            if len(data.shape) == 3:
+                slice_array = data[:, :, min(index, data.shape[2] - 1)]
+            elif len(data.shape) == 4:
+                slice_array = data[:, :, min(index, data.shape[2] - 1), 0]
+            else:
+                slice_array = np.asanyarray(data)
+            if revision != version(path):
+                return None
         # NIfTI stores x,y; PNG rows are y,x. Standard LPI needs no extra flip.
         if slice_array.ndim == 2:
             slice_array = slice_array.T

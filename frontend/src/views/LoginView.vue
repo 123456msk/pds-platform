@@ -56,7 +56,7 @@ async function submit() {
     await auth.login(fields.username.trim(), fields.password)
     fields.password = ''
     retryUntil.value = 0
-    await router.replace(auth.user?.must_change_password ? '/account' : '/patients')
+    await router.replace(auth.user?.must_change_password ? '/account' : '/')
   } catch (e) {
     error.value = (e as Error).message
     retryUntil.value = e instanceof ApiError && e.retryAfter ? Date.now() + e.retryAfter * 1000 : 0

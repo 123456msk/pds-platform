@@ -3,11 +3,14 @@ import argparse
 import json
 import os
 import shutil
+import sys
+import traceback
+from contextlib import redirect_stdout, redirect_stderr
 from pathlib import Path
 from time import perf_counter
 
 
-def run(input_path: Path, weights: Path, output: Path, workspace: Path):
+def run(input_path: Path, weights: Path, output: Path, workspace: Path, progress=lambda stage: None):
     started = perf_counter()
     workspace.mkdir(parents=True, exist_ok=False)
     os.chdir(workspace)
@@ -16,14 +19,23 @@ def run(input_path: Path, weights: Path, output: Path, workspace: Path):
     os.environ['nnUNet_results'] = str(weights)
     # The original trusted checkpoints contain model metadata, not just tensors.
     import torch
-    original_load = torch.load
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
+    original_load = getattr(torch.load, '_pds_original', torch.load)
 
     def load_checkpoint(*args, **kwargs):
         kwargs.setdefault('weights_only', False)
         return original_load(*args, **kwargs)
 
+    load_checkpoint._pds_original = original_load
     torch.load = load_checkpoint
-    from .runtime import input_check, helpers, segmentation_pipeline
+    from .runtime import input_check, helpers, segmentation_pipeline, nnunet
+    # nnU-Net captures paths on import. Refresh its wrapper for every request;
+    # loaded networks remain reusable, but no file path belongs to an old job.
+    nnunet.nnUNet_raw = os.environ['nnUNet_raw']
+    nnunet.nnUNet_results = str(weights)
+    nnunet.progress = progress
+    segmentation_pipeline.progress = progress
     import numpy as np
     import SimpleITK as sitk
     for relative in [
@@ -62,16 +74,62 @@ def run(input_path: Path, weights: Path, output: Path, workspace: Path):
         shutil.copy2(paths[f'{zone}_probs'], output / f'{zone}_probability.nii.gz')
     (output / 'runtime.json').write_text(json.dumps({
         'device': 'cuda' if torch.cuda.is_available() else 'cpu', 'torch_version': str(torch.__version__),
+        'device_name': torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU',
+        'gpu_peak_allocated_bytes': torch.cuda.max_memory_allocated() if torch.cuda.is_available() else 0,
         'timings_seconds': timings, 'total_seconds': perf_counter() - started,
         'overlap_voxels_resolved': int(overlap.sum()), 'overlap_rule': 'max_zone_probability_ties_to_tz',
     }, indent=2), encoding='utf-8')
+
+
+def atomic_json(path, value):
+    path = Path(path)
+    temporary = path.with_suffix('.writing')
+    temporary.write_text(json.dumps(value, ensure_ascii=False), encoding='utf-8')
+    temporary.replace(path)
+
+
+def report_progress(path: Path, stage: str):
+    # On Windows the poller's open handle can block a rename. The poller can
+    # skip a partial JSON read, and progress must never interrupt inference.
+    try:
+        path.write_text(json.dumps({'stage': stage}), encoding='utf-8')
+    except OSError:
+        pass
+
+
+def serve():
+    initial_cwd = Path.cwd()
+    for line in sys.stdin:
+        request = json.loads(line)
+        output = Path(request['output'])
+        progress_file = Path(request['progress'])
+        output.mkdir(parents=True, exist_ok=True)
+        with (output / 'inference.log').open('w', encoding='utf-8') as log, redirect_stdout(log), redirect_stderr(log):
+            try:
+                run(*(Path(request[key]).resolve() for key in ('input', 'weights', 'output', 'workspace')),
+                    progress=lambda stage: report_progress(progress_file, stage))
+                result = {'ok': True}
+            except Exception as error:
+                traceback.print_exc()
+                result = {'ok': False, 'error': f'分割失败：{error}'}
+            finally:
+                # Parent removes the per-job workspace after publishing.
+                os.chdir(initial_cwd)
+            log.flush()
+        atomic_json(request['response'], result)
 
 
 if __name__ == '__main__':
     import multiprocessing
     multiprocessing.freeze_support()
     parser = argparse.ArgumentParser()
+    parser.add_argument('--serve', action='store_true')
     for name in ['input', 'weights', 'output', 'workspace']:
-        parser.add_argument(f'--{name}', type=Path, required=True)
+        parser.add_argument(f'--{name}', type=Path)
     args = parser.parse_args()
-    run(args.input.resolve(), args.weights.resolve(), args.output.resolve(), args.workspace.resolve())
+    if args.serve:
+        serve()
+    else:
+        if any(getattr(args, key) is None for key in ('input', 'weights', 'output', 'workspace')):
+            parser.error('--input, --weights, --output and --workspace are required')
+        run(args.input.resolve(), args.weights.resolve(), args.output.resolve(), args.workspace.resolve())

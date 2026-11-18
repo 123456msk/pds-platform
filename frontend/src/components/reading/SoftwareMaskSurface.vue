@@ -1,5 +1,5 @@
 <template>
-  <div ref="container" class="software-surface" :class="{ 'is-active': active }" @pointerdown.capture="emit('activate')">
+  <div ref="container" class="software-surface" :class="{ 'is-active': active && hovered }" @pointerenter="hovered = true; emit('activate')" @pointerleave="hovered = false" @pointerdown.capture="emit('activate')">
     <div class="surface-title">3D 掩膜视图<span class="surface-actions"><button type="button" @click="reset">重置</button><button type="button" class="maximize-window" :aria-label="maximized ? '还原四窗口' : '放大当前窗口'" :title="maximized ? '还原四窗口' : '放大当前窗口'" @click="emit('toggleMaximize')">{{ maximized ? '⊡' : '⛶' }}</button></span></div>
     <canvas ref="canvas" @contextmenu.prevent @pointerdown="down" @pointermove="move" @pointerup="up" @pointercancel="up" @lostpointercapture="up" @wheel.prevent="wheel" />
     <div v-if="!positions.length" class="surface-empty">{{ busy ? '正在生成掩膜表面…' : message || '添加 mask 后显示三维表面' }}</div>
@@ -10,13 +10,14 @@
 <script setup lang="ts">
 import { computed,onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import type { ReadingSource } from '../../api/reading'
-import { createReadingSession, type ReadingSession } from '../../utils/reading/loadVolume'
+import { createStagedReadingSession, type ReadingSession } from '../../utils/reading/loadVolume'
 import { applyExternalEdits } from '../../utils/reading/externalMasks'
 import { sourceMaskChanges, LEGACY_MASK_ID } from '../../utils/reading/maskDrafts'
 import { maskFileState,maskWorkingSource,type MaskMovePreview } from '../../utils/reading/maskFiles'
 import { sourceRevision } from '../../utils/reading/sourceRevision'
 const props=defineProps<{source:ReadingSource|null;revision:number;opacity:number;visibleZones:string[];visibleMaskIds?:string[];maskColors?:Record<string,string>;active?:boolean;maximized?:boolean}>()
-const emit=defineEmits<{activate:[];toggleMaximize:[]}>()
+const emit=defineEmits<{activate:[];toggleMaximize:[];settled:[];progress:[loadedBytes:number]}>()
+const hovered=ref(false)
 const container=ref<HTMLDivElement>(),canvas=ref<HTMLCanvasElement>(),busy=ref(false),message=ref(''),positions=shallowRef<Float32Array>(new Float32Array())
 const fileState=computed(()=>props.source?maskFileState(props.source.id):null)
 let colors:Uint8Array=new Uint8Array(),center=[0,0,0],radius=1,yaw=.45,pitch=-.3,zoom=1,pan=[0,0]
@@ -24,15 +25,18 @@ let faceIds:string[]=[],nativeSpacing=[1,1,1],direction=[1,0,0,0,1,0,0,0,1],load
 let session:ReadingSession|null=null,controller:AbortController|null=null,worker:Worker|null=null,observer:ResizeObserver|null=null
 let mounted=false,serial=0,timer=0,request=0,sourceId='',sourceKey='',drag:{id:number;x:number;y:number;pan:boolean}|null=null
 function schedule(){window.clearTimeout(timer);timer=window.setTimeout(()=>{void build()},260)}
+function settled(){busy.value=false;draw();emit('settled')}
 async function build(){
   const source=props.source,id=++serial;controller?.abort();worker?.terminate();worker=null
-  if(!source?.masks.length){session?.dispose();session=null;sourceId='';sourceKey='';positions.value=new Float32Array();busy.value=false;requestDraw();return}
+  if(!source?.masks.length){session?.dispose();session=null;sourceId='';sourceKey='';positions.value=new Float32Array();message.value='';settled();return}
   const fileRevision=fileState.value?.revision.value??0
   const key=sourceRevision(source)
-  if(source.id!==sourceId||key!==sourceKey||fileRevision!==loadedRevision){session?.dispose();session=createReadingSession(maskWorkingSource(source));if(source.id!==sourceId||key!==sourceKey){positions.value=new Float32Array();pendingMove=null;reset()}sourceId=source.id;sourceKey=key;loadedRevision=fileRevision}
   controller=new AbortController();busy.value=true;message.value=''
   try{
-    const volume=await session!.load({mode:'volume',frameIndex:0,maxPixelBytes:24*1024*1024,maxTextureDimension:512},controller.signal)
+    if(source.id!==sourceId||key!==sourceKey||fileRevision!==loadedRevision){session?.dispose();const working=maskWorkingSource(source);session=createStagedReadingSession({image:working.masks[0],masks:working.masks});if(source.id!==sourceId||key!==sourceKey){positions.value=new Float32Array();pendingMove=null;reset()}sourceId=source.id;sourceKey=key;loadedRevision=fileRevision}
+    const volume=await session!.load({mode:'volume',frameIndex:0,maxPixelBytes:24*1024*1024,maxTextureDimension:512},controller.signal,progress=>{
+      if(mounted&&id===serial)emit('progress',progress.loaded)
+    })
     if(!mounted||id!==serial)return
     applyExternalEdits(source,volume)
     nativeSpacing=volume.spacing.map((value,axis)=>value/(volume.preview?.strides[axis]??1));direction=[...volume.direction]
@@ -45,25 +49,29 @@ async function build(){
     const current=new Worker(new URL('../../utils/reading/softwareSurface.worker.ts',import.meta.url),{type:'module'});worker=current
     current.onmessage=({data}:MessageEvent<{positions:Float32Array;colors:Uint8Array;faceIds:string[]}>)=>{
       current.terminate();if(id!==serial||!mounted)return
-      worker=null;positions.value=data.positions;colors=data.colors;faceIds=data.faceIds;meshRevision=fileRevision;pendingMove=null;busy.value=false
-      if(!data.positions.length){message.value='当前可见图层没有掩膜';requestDraw();return}
+      worker=null;positions.value=data.positions;colors=data.colors;faceIds=data.faceIds;meshRevision=fileRevision;pendingMove=null
+      if(!data.positions.length){message.value='当前可见图层没有掩膜';settled();return}
       const low=[Infinity,Infinity,Infinity],high=[-Infinity,-Infinity,-Infinity]
       for(let i=0;i<data.positions.length;i++) {const axis=i%3;low[axis]=Math.min(low[axis],data.positions[i]);high[axis]=Math.max(high[axis],data.positions[i])}
-      center=low.map((v,a)=>(v+high[a])/2);radius=Math.max(1,Math.hypot(...low.map((v,a)=>high[a]-v))/2);requestDraw()
+      center=low.map((v,a)=>(v+high[a])/2);radius=Math.max(1,Math.hypot(...low.map((v,a)=>high[a]-v))/2);settled()
     }
-    current.onerror=()=>{current.terminate();if(id===serial){busy.value=false;message.value='无法显示当前掩膜表面'}}
+    current.onerror=()=>{current.terminate();if(id===serial){worker=null;message.value='无法显示当前掩膜表面';settled()}}
     // All DTO arrays are ordinary objects; Vue proxies never cross the worker boundary.
     const dto={...volume,dimensions:[...volume.dimensions],originalDimensions:[...volume.originalDimensions],spacing:[...volume.spacing],origin:[...volume.origin],direction:[...volume.direction],pixels:new Uint8Array(),maskLayers:volume.labels?undefined:volume.maskLayers,preview:undefined}
-    current.postMessage({volume:dto,visibleIds:[...(props.visibleMaskIds??source.masks.map(mask=>mask.id||mask.zone))],colors:{...props.maskColors},zones:[...props.visibleZones]})
-  }catch(error){if(id===serial&&!(error instanceof DOMException&&error.name==='AbortError')){busy.value=false;message.value='无法显示当前掩膜表面'}}
+    // Session loads own their editable mask arrays. Transfer only these private
+    // buffers, never the shared read-only image intensities, to avoid another clone.
+    const transfer:Transferable[]=dto.labels?[dto.labels.buffer]:dto.maskLayers?.map(layer=>layer.pixels.buffer)??[]
+    current.postMessage({volume:dto,visibleIds:[...(props.visibleMaskIds??source.masks.map(mask=>mask.id||mask.zone))],colors:{...props.maskColors},zones:[...props.visibleZones]},{transfer})
+  }catch(error){if(id===serial&&!(error instanceof DOMException&&error.name==='AbortError')){message.value='无法显示当前掩膜表面';settled()}}
 }
 function requestDraw(){if(!request&&mounted)request=requestAnimationFrame(()=>{request=0;draw()})}
 function draw(){
   if(!canvas.value||!container.value)return
   const width=Math.max(1,container.value.clientWidth),height=Math.max(1,container.value.clientHeight-54),ratio=Math.min(devicePixelRatio||1,1.5)
-  canvas.value.width=Math.round(width*ratio);canvas.value.height=Math.round(height*ratio)
+  const pixelWidth=Math.round(width*ratio),pixelHeight=Math.round(height*ratio)
+  if(canvas.value.width!==pixelWidth||canvas.value.height!==pixelHeight){canvas.value.width=pixelWidth;canvas.value.height=pixelHeight}
   const ctx=canvas.value.getContext('2d',{alpha:false});if(!ctx)return
-  ctx.fillStyle='#070d16';ctx.fillRect(0,0,canvas.value.width,canvas.value.height);ctx.scale(ratio,ratio)
+  ctx.setTransform(1,0,0,1,0,0);ctx.globalAlpha=1;ctx.fillStyle='#070d16';ctx.fillRect(0,0,canvas.value.width,canvas.value.height);ctx.scale(ratio,ratio)
   const cos=Math.cos(yaw),sin=Math.sin(yaw),cp=Math.cos(pitch),sp=Math.sin(pitch),scale=Math.min(width,height)*.38/radius*zoom
   const faces:{points:number[];depth:number;color:string}[]=[]
   const move=fileState.value?.preview.value??pendingMove,shift=move?[0,1,2].map(row=>move.delta.reduce((sum,value,axis)=>sum+value*nativeSpacing[axis]*direction[axis*3+row],0)):[0,0,0]
@@ -84,6 +92,7 @@ function move(event:PointerEvent){if(!drag)return;const dx=event.clientX-drag.x,
 function up(){if(drag&&canvas.value?.hasPointerCapture(drag.id))canvas.value.releasePointerCapture(drag.id);drag=null}
 function wheel(event:WheelEvent){zoom=Math.max(.2,Math.min(8,zoom*Math.exp(-event.deltaY/500)));requestDraw()}
 watch(()=>[props.source,props.revision,fileState.value?.revision.value,...props.visibleZones,...(props.visibleMaskIds??[]),JSON.stringify(props.maskColors)],schedule)
+watch(()=>props.source,()=>{serial++;controller?.abort();worker?.terminate();worker=null},{flush:'sync'})
 watch(()=>fileState.value?.preview.value,(move,previous)=>{if(!move&&previous&&(fileState.value?.revision.value??0)!==meshRevision)pendingMove=previous;requestDraw()})
 watch(()=>props.opacity,requestDraw)
 onMounted(()=>{mounted=true;observer=new ResizeObserver(requestDraw);if(container.value)observer.observe(container.value);schedule()})

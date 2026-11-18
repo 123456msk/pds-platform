@@ -23,6 +23,47 @@ const rangeAvailable = computed(() => !!analysisAxis(source.value?.image.geometr
 const validRange = computed(() => rangeAvailable.value && !loading.value && Number.isInteger(start.value) && Number.isInteger(end.value)
   && start.value >= 1 && start.value <= end.value && end.value <= count.value)
 const fallback = computed(() => !source.value && current.value && count.value ? imagingApi.previewUrl(props.examinationId, current.value.id, index.value - 1) : '')
+const fallbackImage = ref('')
+const pngCache = new Map<string, Blob>()
+const PNG_CACHE_BYTES = 12 * 1024 * 1024
+let pngCacheBytes = 0
+async function readPreview(url: string, signal: AbortSignal) {
+  const cached = pngCache.get(url)
+  if (cached) return cached
+  const response = await fetch(url, { credentials: 'same-origin', cache: 'no-store', signal })
+  if (response.status === 401) window.dispatchEvent(new CustomEvent('pds:session-expired', { detail: 'expired' }))
+  if (!response.ok) throw new Error('切片加载失败')
+  const blob = await response.blob()
+  if (signal.aborted) throw signal.reason
+  if (blob.size <= PNG_CACHE_BYTES && !pngCache.has(url)) {
+    pngCache.set(url, blob); pngCacheBytes += blob.size
+    for (const [key, item] of pngCache) {
+      if (pngCacheBytes <= PNG_CACHE_BYTES && pngCache.size <= 96) break
+      pngCache.delete(key); pngCacheBytes -= item.size
+    }
+  }
+  return blob
+}
+watch(visible, shown => { if (!shown) { pngCache.clear(); pngCacheBytes = 0 } })
+watch(() => visible.value && fallback.value, async (url, _, onCleanup) => {
+  fallbackImage.value = ''
+  if (!url || !current.value) return
+  const controller = new AbortController()
+  let objectUrl: string | undefined
+  onCleanup(() => { controller.abort(); if (objectUrl) URL.revokeObjectURL(objectUrl) })
+  try {
+    const blob = await readPreview(url, controller.signal)
+    if (controller.signal.aborted) return
+    objectUrl = URL.createObjectURL(blob)
+    const image = new Image()
+    image.src = objectUrl
+    await image.decode()
+    if (controller.signal.aborted) return
+    fallbackImage.value = objectUrl; error.value = ''
+  } catch {
+    if (!controller.signal.aborted) error.value = '切片加载失败'
+  }
+}, { flush: 'post' })
 let version = 0, initialPosition = false
 async function load() {
   const token = ++version, row = current.value
@@ -38,9 +79,13 @@ async function load() {
       if (choosingRange.value && !analysisAxis(source.value.image.geometry)) throw new Error('该影像空间信息尚未确认，不能选择模型范围')
     } else {
       if (choosingRange.value) throw new Error('影像处理完成后可选择范围')
-      const files = await imagingApi.files(props.examinationId, row.id)
-      if (token !== version) return
-      count.value = row.file_format === 'nifti' ? row.slice_count : files.items.length
+      let slices = row.slice_count
+      if (!slices && row.file_format !== 'nifti') {
+        const files = await imagingApi.files(props.examinationId, row.id)
+        if (token !== version || !visible.value) return
+        slices = files.items.length
+      }
+      count.value = slices
       index.value = Math.max(1, Math.ceil(count.value / 2))
       loading.value = false
     }
@@ -56,6 +101,11 @@ function ready(value: { index: number; slices: number }) {
     }
   }
 }
+function selectSlice(value: number) {
+  const axis = analysisAxis(source.value?.image.geometry)
+  if (source.value) viewport.value?.setSlice(axis?.reverse ? axis.count - value : value - 1)
+  else index.value = value
+}
 function position(native: number) {
   const axis = analysisAxis(source.value?.image.geometry)
   index.value = axis?.reverse ? axis.count - native : native + 1
@@ -66,7 +116,7 @@ function openWorkspace() {
   visible.value = false
   const patientId = Number(route.params.patientId)
   const path = patientId ? '/patients/' + patientId + '/examinations/' + props.examinationId + '/reading' : '/reading'
-  void router.push({ path, query: { examinationId: String(props.examinationId), seriesIds: String(current.value.id), source: 'series-' + current.value.id } })
+  void router.push({ path, query: { mode: 'view', returnTo: route.fullPath, examinationId: String(props.examinationId), seriesIds: String(current.value.id), source: 'series-' + current.value.id } })
 }
 function open(series: ImagingSeriesRecord[], range?: { start: number; end: number }) {
   rows.value = series; visible.value = true; choosingRange.value = !!range
@@ -91,10 +141,10 @@ defineExpose({ open })
     <ElAlert v-if="error" :title="error" type="warning" :closable="false" />
     <div class="preview-canvas">
       <Viewport v-if="source && visible" ref="viewport" :source="source" layout="axial" tool="navigate" :zone="1" :brush-size="5" :opacity="0" :visible-zones="[]" :show-grid="false" :color-map="source.kind === 'pet' ? 'pet-hot' : 'grayscale'" @ready="ready" @position="position" @probe="probe = $event" @loading="loading = $event" @error="error = $event; loading = false" />
-      <img v-else-if="fallback" :src="fallback" alt="当前序列切片" @error="error = '切片加载失败'" />
+      <img v-else-if="fallbackImage" :src="fallbackImage" alt="当前序列切片" @error="error = '切片加载失败'" />
       <span v-else>{{ error || '正在打开影像…' }}</span>
     </div>
-    <div v-if="!source && count" class="fallback-slider"><ElSlider v-model="index" :min="1" :max="Math.max(2, count)" :disabled="count <= 1" :show-tooltip="false" /></div>
+    <div v-if="count && !source" class="fallback-slider"><ElSlider :model-value="index" @update:model-value="selectSlice" :min="1" :max="Math.max(2, count)" :disabled="count <= 1" :show-tooltip="false" /></div>
     <div v-if="choosingRange" class="range-picker">
       <div><span>起始层序</span><ElInputNumber v-model="start" :min="1" :max="count || undefined" :disabled="!rangeAvailable" controls-position="right" /><ElButton :disabled="loading || !rangeAvailable" @click="start = index">使用当前层</ElButton></div>
       <div><span>结束层序</span><ElInputNumber v-model="end" :min="1" :max="count || undefined" :disabled="!rangeAvailable" controls-position="right" /><ElButton :disabled="loading || !rangeAvailable" @click="end = index">使用当前层</ElButton></div>

@@ -24,20 +24,21 @@ const phase = computed(() => {
   return task?.packTotal ? `本地打包 ${task.packedCount}/${task.packTotal}…` : '正在准备…'
 })
 
-const modalityLabel: Record<Modality, string> = { MRI: 'MRI', CT: 'CT', PET: 'PSMA PET' }
+const modalityLabel: Record<Modality, string> = { MRI: 'MRI', CT: 'CT', PET: 'PSMA PET/CT' }
 const hintText: Record<Modality, string> = {
   MRI: '支持 DICOM（.dcm / .ima / 无扩展名）与 NIfTI（.nii / .nii.gz），可打包为 ZIP',
-  CT: '支持 DICOM 与 NIfTI，可打包为 ZIP。PET/CT 混合目录会自动区分 CT 与 PET 序列',
-  PET: '支持 DICOM 与 NIfTI，可打包为 ZIP。DICOM 中 PET 通常以 PT 模态标识',
+  CT: '支持 DICOM 与 NIfTI，可打包为 ZIP。PET/CT 混合目录会保留并区分 CT 与 PET 序列',
+  PET: '支持同时导入 CT 与 PET 的 DICOM、NIfTI 或 ZIP，自动区分序列；PET 的 DICOM 模态通常标记为 PT',
 }
 
 // 支持的影像格式：DICOM（.dcm/.ima/无扩展名）、NIfTI（.nii/.nii.gz）、ZIP 归档
-const DICOM_SUFFIXES = new Set(['.dcm', '.ima'])
+const DICOM_SUFFIXES = new Set(['.dcm', '.ima', '.dicom'])
 function isSupportedFile(name: string): boolean {
   const lowered = name.toLowerCase()
   if (lowered.endsWith('.zip')) return true
   if (lowered.endsWith('.nii') || lowered.endsWith('.nii.gz')) return true
   const dot = lowered.lastIndexOf('.')
+  if (/^[0-9]+(?:\.[0-9]+)+$/.test(lowered)) return true
   if (dot < 0) return true // 无扩展名视为 DICOM
   const ext = lowered.slice(dot)
   return DICOM_SUFFIXES.has(ext)
@@ -59,11 +60,15 @@ function onFolderChange(event: Event) {
 }
 function addFiles(list: File[]) {
   if (busy.value || recordReadonly.value) return
+  const existingKeys = new Set(files.value.map(file => `${file.webkitRelativePath || file.name}:${file.size}`))
+  const added: File[] = []
   for (const f of list) {
     const name = f.webkitRelativePath || f.name
     if (!isSupportedFile(f.name)) { skippedCount.value++; continue }
-    if (!files.value.some(existing => (existing.webkitRelativePath || existing.name) === name && existing.size === f.size)) files.value.push(f)
+    const key = `${name}:${f.size}`
+    if (!existingKeys.has(key)) { added.push(f); existingKeys.add(key) }
   }
+  files.value = [...files.value, ...added]
 }
 function onDrop(event: DragEvent) {
   dragging.value = false
@@ -103,7 +108,7 @@ function humanSize(bytes: number) {
       <ElIcon :size="40"><UploadFilled /></ElIcon>
       <p class="drop-title">拖拽影像文件到此处，或点击选择</p>
       <p class="drop-hint">{{ hintText[modality] }}</p>
-      <p class="drop-sub">本地识别并打包后即展示影像信息，上传与后台处理进度见「序列核查」</p>
+      <p class="drop-sub">上传前在本地验证影像类型，自动过滤其他模态与无效文件；进度见「序列核查」</p>
       <input ref="inputRef" type="file" multiple class="hidden-input" @change="onInputChange" />
     </div>
 
@@ -117,11 +122,12 @@ function humanSize(bytes: number) {
 
     <div v-if="files.length" class="file-list">
       <div class="file-list-head"><span>已选 {{ files.length }} 个文件</span><ElButton link type="primary" size="small" :disabled="busy" @click="files = []; skippedCount = 0">清空</ElButton></div>
-      <div v-for="(file, index) in files" :key="index" class="file-item">
+      <div v-for="(file, index) in files.slice(0, 100)" :key="index" class="file-item">
         <span class="file-name">{{ file.webkitRelativePath || file.name }}</span>
         <span class="file-size">{{ humanSize(file.size) }}</span>
         <ElButton link type="danger" size="small" :disabled="busy" @click.stop="removeFile(index)">移除</ElButton>
       </div>
+      <p v-if="files.length > 100" class="drop-sub">仅展示前 100 个文件，其余文件仍会验证并导入。</p>
     </div>
 
     <ElAlert v-if="error" :title="error" type="error" show-icon :closable="false" class="upload-error" />

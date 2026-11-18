@@ -1,5 +1,5 @@
 export type Vec3 = [number, number, number]
-export type ReadingPixels = Uint8Array | Int16Array | Uint16Array | Float32Array
+export type ReadingPixels = Uint8Array | Int16Array | Uint16Array | Float32Array | Float64Array
 export interface ReadingProbe {
   sourceId: string
   planeTitle: string
@@ -53,8 +53,9 @@ export interface VolumeRequest {
   masks: (ReadingFile & { zone: string; id?: string })[]
 }
 
-export interface ReadingFile { url?: string; file?: File; dicomFiles?: File[]; cacheKey?: string }
+export interface ReadingFile { streamable?: boolean; url?: string; content_id?: string; file?: File; dicomFiles?: File[]; cacheKey?: string }
 export interface ReadingLoadOptions {
+  previewSlice?: boolean
   mode?: 'volume' | 'slice'
   frameIndex?: number
   sliceIndex?: number

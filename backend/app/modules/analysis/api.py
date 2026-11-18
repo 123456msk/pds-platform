@@ -19,6 +19,8 @@ def job_view(job: AnalysisJob) -> dict:
         'status', 'progress', 'stage', 'attempts', 'error', 'created_at', 'started_at', 'finished_at',
         'provider_snapshot', 'result']}
     value['phase'] = job.input_snapshot.get('phase', '')
+    from .execution import public_execution
+    value['execution'] = public_execution(job)
     value['spatial_contract'] = job.input_snapshot.get('spatial_contract', '')
     value['spatial_compatible'] = value['spatial_contract'] == CONTRACT_VERSION
     value['ranges'] = {key: None if value['phase'] == 'segmentation' else job.input_snapshot.get(key)
@@ -44,6 +46,15 @@ def job_view(job: AnalysisJob) -> dict:
                 # Unverifiable legacy results remain viewable without invented labels.
                 pass
     return value
+
+
+@router.get('/examinations/{examination_id}/analysis/status')
+def execution_status(examination_id: int, user=Depends(clinical), db: Session = Depends(db_session)):
+    from .execution import public_execution
+    rows = db.scalars(select(AnalysisJob).where(AnalysisJob.examination_id == examination_id,
+        AnalysisJob.status != 'deleted').order_by(AnalysisJob.id.desc()).limit(100))
+    return {'jobs': [{'id': row.id, 'status': row.status, 'stage': row.stage, 'progress': row.progress,
+        'error': row.error, 'execution': public_execution(row)} for row in rows]}
 
 
 @router.get('/analysis-jobs')
@@ -84,6 +95,26 @@ def delete_job(job_id: int, payload: AnalysisDeleteInput, request: Request,
     user=Depends(clinical), db: Session = Depends(db_session)):
     from .deletion import delete_analysis
     return delete_analysis(db, request, user, job_id, payload.revision)
+
+
+class AnalysisBatchDeleteInput(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    job_ids: list[int] = Field(min_length=1, max_length=100)
+    revision: str = Field(default='', max_length=64)
+
+
+@router.post('/examinations/{examination_id}/analysis/deletions/preview')
+def preview_batch_deletion(examination_id: int, payload: AnalysisBatchDeleteInput,
+    user=Depends(clinical), db: Session = Depends(db_session)):
+    from .deletion import deletion_plan_many
+    return deletion_plan_many(db, examination_id, payload.job_ids)[3]
+
+
+@router.post('/examinations/{examination_id}/analysis/deletions/batch')
+def delete_batch(examination_id: int, payload: AnalysisBatchDeleteInput, request: Request,
+    user=Depends(clinical), db: Session = Depends(db_session)):
+    from .deletion import delete_analyses
+    return delete_analyses(db, request, user, examination_id, payload.job_ids, payload.revision)
 
 
 @router.get('/examinations/{examination_id}/analysis/deletions')
@@ -129,7 +160,7 @@ def cancel_job(job_id: int, request: Request, user=Depends(clinical), db: Sessio
 
 
 @router.get('/analysis-jobs/{job_id}/artifacts/{artifact_id}')
-def download_artifact(job_id: int, artifact_id: str, user=Depends(clinical), db: Session = Depends(db_session)):
+def download_artifact(job_id: int, artifact_id: str, request: Request, user=Depends(clinical), db: Session = Depends(db_session)):
     job = get_record(db, job_id)
     artifact = next((item for item in (job.result or {}).get('artifacts', []) if item['id'] == artifact_id), None)
     if not artifact or not job.output_path:
@@ -138,4 +169,5 @@ def download_artifact(job_id: int, artifact_id: str, user=Depends(clinical), db:
     path = (root / artifact['path']).resolve()
     if not path.is_relative_to(root.resolve()) or not path.is_file():
         raise HTTPException(404, '分析产物文件不存在')
-    return FileResponse(path, filename=artifact['filename'], media_type='application/octet-stream')
+    from app.modules.reading.streaming import slice_response
+    return slice_response(path, request) or FileResponse(path, filename=artifact['filename'], media_type='application/octet-stream')

@@ -1,23 +1,9 @@
-fastapi==0.136.3
-uvicorn>=0.34,<1
-sqlalchemy>=2.0.44,<2.1
-alembic>=1.17,<2
-pymysql>=1.1,<2
-cryptography>=42,<46
-celery>=5.5,<6
-# kombu 5.5+ 的 Redis 传输层强制要求 redis-py >= 6.1.0，低于此版本 Worker 启动即崩溃
-redis>=6.1,<7
-# 医学影像解析
-pydicom>=2.4,<3
-SimpleITK>=2.3,<3
-nibabel>=5.2,<6
-Pillow>=10,<12
-python-multipart>=0.0.9,<1
+# Full local / AI worker environment: website dependencies plus model execution.
+# For website-only usage, install requirements-web.txt instead.
+-r requirements-web.txt
 
-# AI analysis runtime: one shared dependency set for local and deployed workers.
-# Keep nnU-Net, its checkpoints, MedProIO preprocessing and predictor packages
-# installed in the same Python environment used by the API and Celery workers.
-numpy==1.26.2
+# Keep these packages and model checkpoints in the same Python 3.11 environment
+# used by the API, Celery workers and nnU-Net subprocesses.
 opencv-python-headless==4.11.0.86
 torch==2.12.0
 nnunetv2==2.2.1

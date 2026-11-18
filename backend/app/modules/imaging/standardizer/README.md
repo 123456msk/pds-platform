@@ -1,6 +1,6 @@
-# 影像方向与层序标准化工具
+# 影像方向与层序标准化
 
-这是独立的 Python 工具，也作为 PDS 后端使用的同一核心库。无需启动网站、数据库或模型；不会修改输入文件。输出每个序列一份标准 NIfTI 和 JSON 记录。
+本模块属于后端影像业务：网站导入、分析适配器与离线批处理共用 `app.modules.imaging.standardizer`，源码随项目维护，依赖由后端清单统一管理，无需单独安装或打包。批处理无需启动网站、数据库或模型，不登记平台病例，也不会修改输入文件；每个序列输出一份标准 NIfTI 和 JSON 记录。
 
 ## 规则
 
@@ -13,19 +13,24 @@
 - Mask 可使用同一规则独立转换；同网格的原图和 mask 会得到同网格输出。对多模态图像，统一方向不替代跨模态配准。
 - `head_to_foot` 记录头脚轴、层数、是否反向以及首末层中心 Z 和每层 Z 步长，信息量固定，不加载全部体素。RAS 与 LPS 的 Z 均为正值朝头端。斜位的 Z 指层中心，完整 affine 仍保留；每一层并非严格等 Z 平面。原始冠状/矢状序列先按完整方向与位置重建、换轴，不能直接按原始 DICOM 的 Z 或文件名排序。
 
-## 安装
+## 运行环境与工作目录
 
-需要 Python 3.10 或以上。在解压目录运行：
+使用项目的 64 位 Python 3.11 环境，先按 [项目安装说明](../../../../../README.md#安装) 安装后端依赖。`numpy`、`nibabel`、`pydicom`、`SimpleITK` 已由后端依赖清单管理；不需要再安装独立的标准化包，也不需要模型推理依赖才能转换影像。
 
-```powershell
-python -m pip install .
-```
-
-在当前 PDS 项目中可直接使用原有根目录 `.venv`，不需要另建环境：
+下面的 `python` 指已安装后端依赖的项目环境；所有批处理命令都在 `backend` 工作目录运行。从项目根目录进入：
 
 ```powershell
-C:\1Item\pds-app\pds-platform\.venv\python.exe -m pip install --no-deps -e C:\1Item\pds-app\pds-platform\tools\image_standardizer
+cd backend
+python -m app.modules.imaging.standardizer --help
 ```
+
+Windows 未激活根目录 `.venv` 时，可以直接选择项目解释器：
+
+```powershell
+..\.venv\python.exe -m app.modules.imaging.standardizer --help
+```
+
+Linux 已激活后端环境时使用相同的 `python -m` 命令，将下面示例的输入、输出路径替换为本机路径。
 
 压缩增强 DICOM 如果本机缺少对应解码器，会明确报错；经典单帧压缩 DICOM可回退到 SimpleITK/GDCM 解码。普通多帧 DICOM 必须包含逐帧空间信息。
 
@@ -45,35 +50,34 @@ D:\影像标准化\
 先检查头部与分组：
 
 ```powershell
-python -m pds_image_standardizer "D:\影像原件" "D:\影像标准化" --dry-run
+python -m app.modules.imaging.standardizer "D:\影像原件" "D:\影像标准化" --dry-run
 ```
 
 正式执行：
 
 ```powershell
-python -m pds_image_standardizer "D:\影像原件" "D:\影像标准化"
+python -m app.modules.imaging.standardizer "D:\影像原件" "D:\影像标准化"
 ```
 
-也可使用随附脚本：
-
-```powershell
-.\run.ps1 -InputPath "D:\影像原件" -OutputPath "D:\影像标准化" -Python "C:\1Item\pds-app\pds-platform\.venv\python.exe"
-```
-
-再次执行会根据输入、输出哈希和空间契约跳过已完成文件。3.1.0 与原 3.0.0 保持相同 LPI 网格与契约，已完成标准文件只补齐 `head_to_foot` JSON。旧 DICOM 输出缺少层号等来源字段时，会按 SOP Instance UID 与实际帧号匹配源头信息，只补齐 JSON，不重写 NIfTI；报告用 `metadata_updated` 标记。个别序列失败不会停止整批。Ctrl+C 可取消；原文件与已完成结果保留，下次继续执行同一命令。中断发生在影像写完但记录尚未完成时，使用 `--overwrite-derived` 重建该派生文件；该选项仍禁止覆盖输入。
+再次执行会根据输入、输出哈希和空间契约跳过已完成文件。已通过校验的 `canonical-lpi-mm-v3` 标准文件只补齐缺失的 `head_to_foot` JSON，不重复转换像素。旧 DICOM 输出缺少层号等来源字段时，会按 SOP Instance UID 与实际帧号匹配源头信息，只补齐 JSON，不重写 NIfTI；报告用 `metadata_updated` 标记。个别序列失败不会停止整批。Ctrl+C 可取消；原文件与已完成结果保留，下次继续执行同一命令。中断发生在影像写完但记录尚未完成时，使用 `--overwrite-derived` 重建该派生文件；该选项仍禁止覆盖输入。
 
 单个 mask 与原图先核验再转换：
 
 ```powershell
-python -m pds_image_standardizer "D:\原件\mask.nii.gz" "D:\标准mask" --mask-for "D:\原件\t2w.nii.gz"
+python -m app.modules.imaging.standardizer "D:\原件\mask.nii.gz" "D:\标准mask" --mask-for "D:\原件\t2w.nii.gz"
 ```
 
-返回码：0 全部完成/跳过；1 有部分失败；2 参数或全局错误；130 用户取消。`--dry-run` 只检查头部与 DICOM 分组，不解码全部像素，不保证压缩像素可解码。
+返回码：0 全部完成/跳过；1 有部分失败；2 参数或全局错误；130 用户取消。`--dry-run` 会创建输出目录和 `batch-report.json`，只检查头部与 DICOM 分组，不解码全部 DICOM 像素，不保证压缩像素可解码；使用 `--mask-for` 时还会读取 mask 标签以验证非负整数约束。
 
-## 后端 API
+批处理不写入平台数据库，也不更新已有病例的文件引用。整理已有平台病例请使用 [影像空间契约](../../../../../docs/image-space-contract.md) 中的迁移流程。
+
+## Python API
 
 ```python
-from pds_image_standardizer import standardize_nifti, canonicalize_image, describe_transform, head_to_foot_order, transform_range
+from app.modules.imaging.standardizer import (
+    standardize_nifti, canonicalize_image, describe_transform,
+    head_to_foot_order, transform_range, verify_same_grid,
+)
 
 metadata = standardize_nifti(source_path, output_path)
 ```
@@ -83,7 +87,7 @@ metadata = standardize_nifti(source_path, output_path)
 - `head_to_foot_order(shape, affine_mm, axis=None)` 只根据尺寸和完整毫米矩阵生成头脚层序描述；返回 `axis`、`reverse`、`count`、`index_base=1`、`coordinate=patient_z_mm`、`order=descending`、`reference=slice_center`、`first_center_z_mm`、`last_center_z_mm`、`step_z_mm`。首末和负步长均按头→脚顺序表示。`axis=None` 时从矩阵推导头脚轴。
 - `transform_range({"axis": 2, "start": 0, "end": 9}, metadata)` 将包含两端的原生范围映射到标准网格。范围始终从 0 开始；分析范围层序显示时再加 1，不能把它当作原始 DICOM 层号。
 - `standardize_nifti(source, destination, overwrite=False, provenance=None, checkpoint=...)` 原子写入独立输出，返回源/输出 SHA256 等记录；不会暗中创建 JSON，由后端事务决定记录方式。
-- `pds_image_standardizer.dicom.standardize_dicom(paths, destination, intensity_mode='rescaled')` 接收一个完整 DICOM 序列，默认按每帧 Rescale 生成实际强度。仅模型兼容适配器可显式使用 `intensity_mode='stored'` 恢复原始存储像素；两种模式使用相同几何和分组，不允许把已换算像素冒充原始像素。`stored` 模式缺少 pydicom 解码器时明确失败，不回退到会应用 Rescale 的解码路径。批处理命令始终使用默认 `rescaled`。
+- `app.modules.imaging.standardizer.dicom.standardize_dicom(paths, destination, intensity_mode='rescaled')` 接收一个完整 DICOM 序列，默认按每帧 Rescale 生成实际强度。仅模型兼容适配器可显式使用 `intensity_mode='stored'` 恢复原始存储像素；两种模式使用相同几何和分组，不允许把已换算像素冒充原始像素。`stored` 模式缺少 pydicom 解码器时明确失败，不回退到会应用 Rescale 的解码路径。批处理命令始终使用默认 `rescaled`。
 - `verify_same_grid(image, mask)` 检查物理空间和尺寸，单位统一到毫米再比较。
 
 分割始终输入完整标准 T2WI。范围只供对齐使用。模型内部如需重采样或裁剪，适配器负责把输出 mask 恢复到对应标准影像的完整网格。

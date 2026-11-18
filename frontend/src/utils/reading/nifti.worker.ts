@@ -1,19 +1,30 @@
 import * as nifti from 'nifti-reader-js'
+import { openRemoteNifti, type NiftiReader } from './remoteNifti'
 import type { ReadingFile, ReadingLoadOptions, ReadingPixels, ReadingVolume, Vec3, VolumeRequest } from './types'
 import { voxelAffine } from './niftiGeometry'
 import { prepareNiftiFile, readNiftiOrthogonalPlane } from './niftiCache'
 import { DEFAULT_PIXEL_BUDGET, DEFAULT_TEXTURE_DIMENSION, intensityRange, planSampling } from './volumeBudget'
 
 type Header = nifti.NIFTI1 | nifti.NIFTI2
-type PixelConstructor = typeof Uint8Array | typeof Int16Array | typeof Uint16Array | typeof Float32Array
+type PixelConstructor = typeof Uint8Array | typeof Int16Array | typeof Uint16Array | typeof Float32Array | typeof Float64Array
 const READ_CHUNK_BYTES = 8 * 1024 * 1024
-const FRAME_CACHE_BYTES = 64 * 1024 * 1024
-const MAX_FRAME_BYTES = 48 * 1024 * 1024
-const frames = new Map<string, ArrayBuffer>()
 const inspections = new Map<string, Promise<Awaited<ReturnType<typeof readFile>>>>()
 const cancelledRequests = new Set<number>()
 let currentRequest = -1
-const ensureCurrent = () => { if (cancelledRequests.has(currentRequest)) throw new DOMException('Cancelled', 'AbortError') }
+let networkController: AbortController | undefined
+const ensureCurrent = () => { if (cancelledRequests.has(currentRequest) || networkController?.signal.aborted) throw new DOMException('Cancelled', 'AbortError') }
+
+// A failed sibling must settle before drain advances to another request. Readers
+// share this worker's current request and must never inherit the next job's signal.
+async function completeBatch<T>(pending: Promise<T>[]): Promise<T[]> {
+  const controller = networkController
+  try { return await Promise.all(pending) }
+  catch (error) {
+    controller?.abort()
+    await Promise.allSettled(pending)
+    throw error
+  }
+}
 
 /** Preparing a shared disk index continues when a slider request is superseded. */
 function inspectFile(descriptor: ReadingFile) {
@@ -26,8 +37,10 @@ function inspectFile(descriptor: ReadingFile) {
   return pending
 }
 async function readFile(descriptor: ReadingFile) {
-  const file = await prepareNiftiFile(descriptor, descriptor.cacheKey!, progress => self.postMessage({ progress, cacheKey: descriptor.cacheKey }))
-  self.postMessage({ prepared: { cacheKey: descriptor.cacheKey, size: file === descriptor.file ? 0 : file.size } })
+  const file: NiftiReader = descriptor.streamable && descriptor.url && !descriptor.file
+    ? await openRemoteNifti(descriptor.url, () => networkController?.signal)
+    : await prepareNiftiFile(descriptor, descriptor.cacheKey!, progress => self.postMessage({ progress, cacheKey: descriptor.cacheKey }))
+  self.postMessage({ prepared: { cacheKey: descriptor.cacheKey, size: file.plane || file === descriptor.file ? 0 : file.size } })
   const prefix = new Uint8Array(await file.slice(0, 544).arrayBuffer())
   if (prefix.byteLength < 352 || !nifti.isNIFTI(prefix.buffer)) throw new Error('文件不是有效的 NIfTI 影像')
   const view = new DataView(prefix.buffer)
@@ -70,7 +83,7 @@ function pixelType(header: Header): PixelConstructor {
     if (header.datatypeCode === 4) return Int16Array
     if (header.datatypeCode === 512) return Uint16Array
   }
-  return Float32Array
+  return unscaled && header.datatypeCode === 16 ? Float32Array : Float64Array
 }
 function readValue(view: DataView, offset: number, header: Header) {
   const little = header.littleEndian
@@ -87,22 +100,6 @@ function readValue(view: DataView, offset: number, header: Header) {
   }
 }
 
-async function frameBytes(info: Awaited<ReturnType<typeof inspectFile>>, frameIndex: number) {
-  const key = `${info.key}:${frameIndex}`, size = info.voxelCount * info.bytesPerVoxel
-  if (size > MAX_FRAME_BYTES) return undefined
-  let result = frames.get(key)
-  if (!result) {
-    const start = info.header.vox_offset + frameIndex * size
-    result = await info.file.slice(start, start + size).arrayBuffer(); ensureCurrent()
-  }
-  frames.delete(key); frames.set(key, result)
-  let bytes = [...frames.values()].reduce((sum, buffer) => sum + buffer.byteLength, 0)
-  for (const [oldKey, buffer] of frames) {
-    if (bytes <= FRAME_CACHE_BYTES) break
-    bytes -= buffer.byteLength; frames.delete(oldKey)
-  }
-  return result
-}
 async function decodeSelection(info: Awaited<ReturnType<typeof inspectFile>>, options: ReadingLoadOptions, forcedStrides?: Vec3, maskBytes = 0): Promise<ReadingVolume> {
   ensureCurrent()
   const { file, header, dimensions: originalDimensions, spacing, origin, direction, volumeCount, voxelCount, bytesPerVoxel } = info
@@ -115,47 +112,73 @@ async function decodeSelection(info: Awaited<ReturnType<typeof inspectFile>>, op
   const planeSpacing = axes.map(axis => spacing[axis]) as Vec3
   const planeDirection = axes.flatMap(axis => direction.slice(axis * 3, axis * 3 + 3)) as ReadingVolume['direction']
   const Constructor = pixelType(header)
-  // Include independent binary layers, the optional patient labelmap, and one temporary decoded mask.
-  const strides = forcedStrides ?? planSampling(targetShape, planeSpacing, Math.max(4, Constructor.BYTES_PER_ELEMENT) + maskBytes + (maskBytes ? 4 : 0), options.maxPixelBytes ?? DEFAULT_PIXEL_BUDGET, mode === 'slice' ? 16384 : options.maxTextureDimension ?? DEFAULT_TEXTURE_DIMENSION)
+  // Include binary layers, the patient labelmap, and two temporary Float64 masks.
+  const strides = forcedStrides ?? (mode === 'slice' ? (options.previewSlice && file.plane
+    ? targetShape.map(size => Math.max(1, Math.ceil(size / 256))) as Vec3 : [1, 1, 1] as Vec3)
+    : planSampling(targetShape, planeSpacing, Math.max(4, Constructor.BYTES_PER_ELEMENT) + maskBytes + (maskBytes ? 16 : 0), options.maxPixelBytes ?? DEFAULT_PIXEL_BUDGET, options.maxTextureDimension ?? DEFAULT_TEXTURE_DIMENSION))
   if (mode === 'volume' && options.nativeSliceIfPreview && strides.some(value => value > 1)) return decodeSelection(info, { ...options, mode: 'slice', nativeSliceIfPreview: false }, undefined, maskBytes)
   const dimensions = targetShape.map((size, axis) => Math.ceil(size / strides[axis])) as Vec3
   const count = dimensions.reduce((a, b) => a * b, 1)
   const frameStart = header.vox_offset + frameIndex * voxelCount * bytesPerVoxel
   const selectionStart = frameStart + (mode === 'slice' ? sliceIndex * [1, originalDimensions[0], originalDimensions[0] * originalDimensions[1]][sliceAxis] * bytesPerVoxel : 0)
+  const selectionEnd = mode === 'slice' && sliceAxis === 2 ? selectionStart + originalDimensions[0] * originalDimensions[1] * bytesPerVoxel : frameStart + voxelCount * bytesPerVoxel
   const slope = Number.isFinite(header.scl_slope) && header.scl_slope !== 0 ? header.scl_slope : 1
   const intercept = header.scl_slope && Number.isFinite(header.scl_inter) ? header.scl_inter : 0
   const native = header.littleEndian && slope === 1 && intercept === 0 &&
     ((header.datatypeCode === 2 && Constructor === Uint8Array) || (header.datatypeCode === 4 && Constructor === Int16Array) ||
       (header.datatypeCode === 512 && Constructor === Uint16Array) || (header.datatypeCode === 16 && Constructor === Float32Array))
   let pixels: ReadingPixels
-  const frame = await frameBytes(info, frameIndex)
-  const indexed = mode === 'slice' && sliceAxis !== 2 && !frame && strides.every(value => value === 1) && count * bytesPerVoxel <= Math.min(options.maxPixelBytes ?? DEFAULT_PIXEL_BUDGET, 16 * 1024 * 1024)
-    ? await readNiftiOrthogonalPlane(info.key, { file, offset: header.vox_offset, dimensions: originalDimensions, bytesPerVoxel, frameIndex }, sliceAxis, sliceIndex,
+  if (mode === 'volume' && file.sampled) {
+    const bytes = await file.sampled(strides, frameIndex)
+    ensureCurrent()
+    if (bytes.byteLength !== count * bytesPerVoxel) throw new Error('三维预览像素长度不匹配')
+    pixels = new Constructor(count)
+    const view = new DataView(bytes)
+    for (let i = 0; i < count; i++) {
+      const value = readValue(view, i * bytesPerVoxel, header) * slope + intercept
+      pixels[i] = Number.isFinite(value) ? value : 0
+    }
+  } else {
+  // Axial scrolling reads one plane, including small files. Keeping a complete frame
+  // per viewport used to read tens of MiB before the first sub-MiB slice and retain
+  // three copies in MPR; orthogonal planes use the bounded disk-backed brick cache.
+  const nativeSteps = [1, 1, 1]
+  axes.forEach((axis, i) => { nativeSteps[axis] = strides[i] })
+  const remotePlane = mode === 'slice' && !!file.plane
+  const indexed = mode === 'slice' && file.plane
+    ? { bytes: await file.plane(sliceAxis, sliceIndex, frameIndex, nativeSteps), size: 0 }
+    : mode === 'slice' && sliceAxis !== 2 && strides.every(value => value === 1) && count * bytesPerVoxel <= Math.min(options.maxPixelBytes ?? DEFAULT_PIXEL_BUDGET, 16 * 1024 * 1024)
+    ? await readNiftiOrthogonalPlane(info.key, { file: file as File, offset: header.vox_offset, dimensions: originalDimensions, bytesPerVoxel, frameIndex }, sliceAxis, sliceIndex,
       size => self.postMessage({ indexed: { cacheKey: info.key, size } })) : undefined
   if (indexed) self.postMessage({ indexed: { cacheKey: info.key, size: indexed.size } })
   ensureCurrent()
   if (indexed) {
-    if (native && strides.every(value => value === 1)) pixels = new Constructor(indexed.bytes)
+    if (indexed.bytes.byteLength !== (remotePlane ? count : targetShape[0] * targetShape[1]) * bytesPerVoxel) throw new Error('切片像素长度不匹配')
+    if (native && (remotePlane || strides.every(value => value === 1))) pixels = new Constructor(indexed.bytes)
     else {
       pixels = new Constructor(count)
-      const view = new DataView(indexed.bytes), width = targetShape[0]
+      const view = new DataView(indexed.bytes), width = remotePlane ? dimensions[0] : targetShape[0]
       for (let y = 0; y < dimensions[1]; y++) for (let x = 0; x < dimensions[0]; x++) {
-        const value = readValue(view, (x * strides[0] + width * y * strides[1]) * bytesPerVoxel, header) * slope + intercept
+        const value = readValue(view, (remotePlane ? x + width * y : x * strides[0] + width * y * strides[1]) * bytesPerVoxel, header) * slope + intercept
         pixels[x + dimensions[0] * y] = Number.isFinite(value) ? value : 0
       }
     }
   } else if (native && strides.every(value => value === 1) && (mode === 'volume' || sliceAxis === 2)) {
-    // This one allocation becomes Cornerstone's pixel buffer, without Float32 expansion.
-    pixels = new Constructor(frame ? frame.slice(selectionStart - frameStart, selectionStart - frameStart + count * bytesPerVoxel)
-      : await file.slice(selectionStart, selectionStart + count * bytesPerVoxel).arrayBuffer())
+    pixels = new Constructor(count)
+    const blockPixels = Math.floor(READ_CHUNK_BYTES / bytesPerVoxel)
+    for (let base = 0; base < count; base += blockPixels) {
+      ensureCurrent()
+      const length = Math.min(blockPixels, count - base)
+      pixels.set(new Constructor(await file.slice(selectionStart + base * bytesPerVoxel, selectionStart + (base + length) * bytesPerVoxel).arrayBuffer()), base)
+    }
     ensureCurrent()
-  } else if (mode === 'slice' && sliceAxis === 1 && !frame) {
+  } else if (mode === 'slice' && sliceAxis === 1) {
     pixels = new Constructor(count)
     // Coronal planes need one contiguous source row per z, rather than reading all skipped rows.
     const rowBytes = originalDimensions[0] * bytesPerVoxel
     for (let base = 0; base < dimensions[1]; base += 32) {
       ensureCurrent()
-      const rows = await Promise.all(Array.from({ length: Math.min(32, dimensions[1] - base) }, (_, row) => {
+      const rows = await completeBatch(Array.from({ length: Math.min(32, dimensions[1] - base) }, (_, row) => {
         const z = (base + row) * strides[1], start = frameStart + (sliceIndex + originalDimensions[1] * z) * rowBytes
         return file.slice(start, start + rowBytes).arrayBuffer()
       }))
@@ -168,14 +191,14 @@ async function decodeSelection(info: Awaited<ReturnType<typeof inspectFile>>, op
         }
       }
     }
-  } else if (mode === 'slice' && sliceAxis === 0 && !frame && originalDimensions[0] * originalDimensions[1] * bytesPerVoxel <= READ_CHUNK_BYTES) {
+  } else if (mode === 'slice' && sliceAxis === 0 && originalDimensions[0] * originalDimensions[1] * bytesPerVoxel <= READ_CHUNK_BYTES) {
     pixels = new Constructor(count)
     const slabBytes = originalDimensions[0] * originalDimensions[1] * bytesPerVoxel
     const batch = Math.max(1, Math.floor(READ_CHUNK_BYTES / slabBytes))
     // Parallel, bounded 8 MiB slabs amortize file I/O without allocating an entire large frame.
     for (let base = 0; base < dimensions[1]; base += batch) {
       ensureCurrent()
-      const slabs = await Promise.all(Array.from({ length: Math.min(batch, dimensions[1] - base) }, (_, slab) => {
+      const slabs = await completeBatch(Array.from({ length: Math.min(batch, dimensions[1] - base) }, (_, slab) => {
         const start = frameStart + (base + slab) * strides[1] * slabBytes
         return file.slice(start, start + slabBytes).arrayBuffer()
       }))
@@ -197,25 +220,25 @@ async function decodeSelection(info: Awaited<ReturnType<typeof inspectFile>>, op
       point[axes[2]] = mode === 'slice' ? sliceIndex : oz * strides[2]
       return frameStart + (point[0] + originalDimensions[0] * (point[1] + originalDimensions[1] * point[2])) * bytesPerVoxel
     }
-    const frameView = frame ? new DataView(frame) : undefined
     while (outputIndex < count) {
       ensureCurrent()
       const start = rawOffset()
-      const end = frame ? frameStart + frame.byteLength : Math.min(frameStart + voxelCount * bytesPerVoxel, start + READ_CHUNK_BYTES)
-      const block = frameView ?? new DataView(await file.slice(start, end).arrayBuffer())
+      const end = Math.min(selectionEnd, start + READ_CHUNK_BYTES)
+      const block = new DataView(await file.slice(start, end).arrayBuffer())
       ensureCurrent()
       while (outputIndex < count && rawOffset() + bytesPerVoxel <= end) {
-        const value = readValue(block, rawOffset() - (frame ? frameStart : start), header) * slope + intercept
+        const value = readValue(block, rawOffset() - start, header) * slope + intercept
         pixels[outputIndex++] = Number.isFinite(value) ? value : 0
         if (++ox === dimensions[0]) { ox = 0; if (++oy === dimensions[1]) { oy = 0; oz++ } }
       }
     }
   }
+  }
   const displayOrigin = [...origin] as Vec3
   if (mode === 'slice') for (let axis = 0; axis < 3; axis++) displayOrigin[axis] += direction[sliceAxis * 3 + axis] * spacing[sliceAxis] * sliceIndex
   const preview = strides.some(value => value > 1) ? {
     originalDimensions: [...originalDimensions] as Vec3, displayDimensions: [...dimensions] as Vec3, strides: [...strides] as Vec3,
-    reason: mode === 'slice' ? '此切片超过显示预算，当前为只读预览' : '为保证流畅，三平面使用降采样预览；切回单窗可查看原始像素',
+    reason: mode === 'slice' ? '低带宽只读预览，原始清晰度正在加载' : '三维表面采样预览；切片显示保留原始像素',
   } : undefined
   return { dimensions, originalDimensions, spacing: planeSpacing.map((value, axis) => value * strides[axis]) as Vec3, origin: displayOrigin, direction: planeDirection,
     pixels, mode, frameIndex, sliceIndex: mode === 'slice' ? sliceIndex : undefined, sliceAxis: mode === 'slice' ? sliceAxis : undefined, preview, volumeCount, spatialVerified: (info.header.qform_code > 0 || info.header.sform_code > 0) && [1,2,3].includes(info.header.xyzt_units & 7), ...intensityRange(pixels) }
@@ -231,7 +254,8 @@ async function decode(request: VolumeRequest, options: ReadingLoadOptions) {
     if (request.masks.length) {
       if (hasPatientLabels) labels = new Uint8Array(result.pixels.length)
       const ordered = [...request.masks].sort((a, b) => ['wg', 'pz', 'tz'].indexOf(a.zone) - ['wg', 'pz', 'tz'].indexOf(b.zone))
-      for (const descriptor of ordered) {
+      const decodedMasks: { descriptor: typeof ordered[number]; pixels: Uint8Array }[] = []
+      const decodeMask = async (descriptor: typeof ordered[number]) => {
         ensureCurrent()
         const zone = descriptor.zone
         const maskInfo = await inspectFile(descriptor)
@@ -240,13 +264,22 @@ async function decode(request: VolumeRequest, options: ReadingLoadOptions) {
         if (maskInfo.volumeCount !== 1 || maskInfo.dimensions.some((v, i) => v !== info.dimensions[i]) ||
           maskInfo.spacing.some((v, i) => Math.abs(v - info.spacing[i]) > 0.001) || maskInfo.origin.some((v, i) => Math.abs(v - info.origin[i]) > 0.01) ||
           maskInfo.direction.some((v, i) => Math.abs(v - info.direction[i]) > 0.001)) throw new Error(`${zone.toUpperCase()} 掩膜与影像空间坐标不一致，已停止叠加`)
-        const mask = await decodeSelection(maskInfo, { ...options, mode: result.mode, sliceIndex: result.sliceIndex, frameIndex: 0, nativeSliceIfPreview: false }, result.preview?.strides ?? [1, 1, 1])
-        const label = zone === 'wg' ? 1 : zone === 'pz' ? 2 : 3
-        const patientZone = !descriptor.id && ['wg', 'pz', 'tz'].includes(zone)
+        const mask = maskInfo === info && result.frameIndex === 0 ? result : await decodeSelection(maskInfo, { ...options, mode: result.mode, sliceIndex: result.sliceIndex, frameIndex: 0, nativeSliceIfPreview: false }, result.preview?.strides ?? [1, 1, 1])
         const pixels = new Uint8Array(result.pixels.length)
+        const patientZone = !descriptor.id && ['wg', 'pz', 'tz'].includes(zone)
         for (let index = 0; index < pixels.length; index++) if (patientZone ? mask.pixels[index] > 0 : mask.pixels[index] !== 0) {
           pixels[index] = 1
-          if (labels && patientZone) labels[index] = label
+        }
+        return { descriptor, pixels }
+      }
+      // Bound temporary float64 decode buffers; retain only compact binary masks.
+      for (let offset = 0; offset < ordered.length; offset += 2) {
+        decodedMasks.push(...await completeBatch(ordered.slice(offset, offset + 2).map(decodeMask)))
+      }
+      for (const { descriptor, pixels } of decodedMasks) {
+        const zone = descriptor.zone, label = zone === 'wg' ? 1 : zone === 'pz' ? 2 : 3
+        if (labels && !descriptor.id && ['wg', 'pz', 'tz'].includes(zone)) {
+          for (let index = 0; index < pixels.length; index++) if (pixels[index]) labels[index] = label
         }
         maskLayers.push({ id: descriptor.id || zone, pixels })
       }
@@ -262,6 +295,7 @@ async function drain() {
   while (queue.length) {
     const job = queue.shift()!
     currentRequest = job.id
+    networkController = new AbortController()
     try {
       ensureCurrent()
       const volume = await decode(job.request, job.options)
@@ -279,7 +313,7 @@ async function drain() {
   self.postMessage({ idle: true })
 }
 self.onmessage = ({ data }: MessageEvent<Partial<Job> & { cancel?: number }>) => {
-  if (data.cancel !== undefined) { cancelledRequests.add(data.cancel); return }
+  if (data.cancel !== undefined) { cancelledRequests.add(data.cancel); if (data.cancel === currentRequest) networkController?.abort(); return }
   if (!data.request || !data.options) return
   queue.push({ id: data.id ?? 0, request: data.request, options: data.options })
   void drain()

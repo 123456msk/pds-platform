@@ -33,15 +33,15 @@ async function viewGroup(group: ModalityGroup) {
   } catch (e) { ElMessage.error((e as Error).message) }
   finally { previewLoading.value = '' }
 }
-async function refreshReview() { reviewIssues.value = {}; await load(true); await workflowHeader.value?.refresh() }
+async function refreshReview() { reviewIssues.value = {}; await Promise.all([load(true), workflowHeader.value?.refresh()]) }
 async function confirmAll() {
-  if (recordReadonly.value || confirming.value) return
+  if (mutationsDisabled.value || confirming.value || workflowState.value?.images_reviewed) return
   confirming.value = true
   try {
     const result = await workflowApi.action<{ confirmed: number; already_confirmed: number; skipped: number; items: { series_id: number; status: string; reason: string }[] }>(examinationId.value, 'workflow/confirm-series')
     reviewIssues.value = Object.fromEntries(result.items.filter(item => item.reason).map(item => [item.series_id, item.reason]))
     showReview.value = true
-    await load(true); await workflowHeader.value?.refresh()
+    await Promise.all([load(true), workflowHeader.value?.refresh()])
     if (result.skipped) ElMessage.warning('已确认 ' + (result.confirmed + result.already_confirmed) + ' 个序列；' + result.skipped + ' 个待处理，原因已列在序列下方')
     else ElMessage.success(result.confirmed ? '已完成核查：' + result.confirmed + ' 个序列' : '全部序列已核查')
   } catch (e) { ElMessage.error((e as Error).message) }
@@ -267,7 +267,7 @@ async function toggleReview() { showReview.value = !showReview.value; if (showRe
       <div class="review-heading">
         <div><h3>序列核查</h3><p>核对序列分类、转换结果与切片内容</p></div>
         <div class="review-actions"><ElButton @click="toggleReview">{{ showReview ? '收起序列' : '查看序列明细' }}</ElButton>
-        <ElButton type="primary" :loading="confirming" :disabled="mutationsDisabled || (!hasMri && !hasPetct)" @click="confirmAll">一键核查</ElButton>
+        <ElButton v-if="!workflowState?.images_reviewed" type="primary" :loading="confirming" :disabled="mutationsDisabled || (!hasMri && !hasPetct)" @click="confirmAll">一键核查</ElButton>
         </div>
       </div>
       <ImagingImportTasks :examination-id="examinationId" />

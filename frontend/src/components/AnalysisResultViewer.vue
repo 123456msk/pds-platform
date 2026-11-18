@@ -6,7 +6,6 @@ import type { ReadingProbe } from '../utils/reading/types'
 import { originalDicomSlice } from '../utils/reading/probeMetadata'
 
 const props = defineProps<{ examinationId: number; jobId: number }>()
-const emit = defineEmits<{ viewed: [] }>()
 const Viewport = defineAsyncComponent(() => import('./reading/ReadingViewport.vue'))
 const viewport = ref<InstanceType<typeof Viewport>>()
 const sources = ref<ReadingSource[]>([]), kind = ref(''), index = ref(1), total = ref(1)
@@ -38,7 +37,7 @@ function position(native: number) {
   index.value = axis?.reverse ? axis.count - native : native + 1
 }
 function loaded(value: { index: number; slices: number }) {
-  total.value = value.slices; position(value.index); error.value = ''; ready.value = true; emit('viewed')
+  total.value = value.slices; position(value.index); error.value = ''; ready.value = true
 }
 function jump(value: number | undefined) {
   if (!ready.value || value === undefined || !Number.isInteger(value) || value < 1 || value > total.value) return
@@ -67,5 +66,5 @@ onBeforeUnmount(() => { version++ })
 
 <style scoped>
 .slice-number{flex-wrap:wrap}.slice-number>label,.slice-number>span{white-space:nowrap}
-.result-viewer{margin-top:20px}.controls{display:flex;flex-wrap:wrap;justify-content:space-between;gap:16px}.canvas{margin:16px 0;background:#101722;min-height:300px;height:520px;display:flex;align-items:stretch;justify-content:center;border-radius:8px;overflow:hidden}.canvas> :deep(.cpu-reading-canvas){flex:1}.sliders{display:grid;grid-template-columns:2fr 1fr;gap:32px}.slice-number{display:flex;align-items:center;gap:12px}.slice-number .el-input-number{width:90px}label,p,.slice-number span{font-size:13px;color:#718096}@media(max-width:700px){.sliders{grid-template-columns:1fr;gap:16px}.canvas{height:360px}}
+.result-viewer{margin-top:20px}.controls{display:flex;flex-wrap:wrap;justify-content:space-between;gap:16px}.canvas{margin:16px 0;background:#101722;min-height:300px;height:clamp(200px, 45dvh, 520px);display:flex;align-items:stretch;justify-content:center;border-radius:8px;overflow:hidden}.canvas> :deep(.cpu-reading-canvas){flex:1}.sliders{display:grid;grid-template-columns:2fr 1fr;gap:32px}.slice-number{display:flex;align-items:center;gap:12px}.slice-number .el-input-number{width:90px}label,p,.slice-number span{font-size:13px;color:#718096}@media(max-width:700px){.sliders{grid-template-columns:1fr;gap:16px}.canvas{height:clamp(200px, 38dvh, 360px);min-height:200px}.controls :deep(.el-radio-group){display:flex;flex-wrap:wrap}.controls :deep(.el-checkbox-group){display:flex;flex-wrap:wrap;gap:8px}}
 </style>

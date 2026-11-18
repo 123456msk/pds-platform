@@ -1,5 +1,5 @@
 export type WorkspaceResource = {
-  key: 'cases' | 'reading' | 'account' | 'administration'
+  key: 'home' | 'cases' | 'reading' | 'account' | 'administration'
   path: string
 }
 
@@ -8,7 +8,7 @@ export function workspaceResource(path: string): WorkspaceResource | null {
   const url = new URL(path, window.location.origin)
   if (url.origin !== window.location.origin) return null
   const pathname = url.pathname.replace(/\/$/, '')
-  const key = pathname === '/patients' ? 'cases'
+  const key = pathname === '' || pathname === '/statistics' ? 'home' : pathname === '/patients' ? 'cases'
     : pathname === '/reading' && !url.searchParams.has('examinationId') ? 'reading'
       : pathname === '/account' ? 'account'
         : pathname === '/admin' || pathname === '/admin/storage' ? 'administration' : null
@@ -28,6 +28,10 @@ export function openWorkspacePage(path: string): boolean {
     if (target.location.href === 'about:blank') target.location.replace(resource.path)
     else {
       if (target.location.origin !== window.location.origin || workspaceResource(target.location.href)?.key !== resource.key) return false
+      if (resource.key === 'reading') {
+        const returnTo = new URL(resource.path, window.location.origin).searchParams.get('returnTo')
+        if (returnTo) target.dispatchEvent(new CustomEvent('pds:reading-entry', { detail: { returnTo } }))
+      }
       // Reopening cases or external reading preserves its filters, files, frame and mask draft.
       // Administration's child pages share one tab and navigate through its SPA leave guards.
       if (resource.key === 'administration' && target.location.pathname + target.location.search + target.location.hash !== resource.path) {

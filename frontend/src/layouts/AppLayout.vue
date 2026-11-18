@@ -2,10 +2,11 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, type MenuInstance } from 'element-plus'
-import { ArrowDown, ArrowLeft, ArrowRight, FolderOpened, Lock, Monitor, Setting, SwitchButton, User } from '@element-plus/icons-vue'
+import { ArrowDown, ArrowLeft, ArrowRight, DataAnalysis, FolderOpened, Lock, Monitor, Setting, SwitchButton, User } from '@element-plus/icons-vue'
 import { useAuthStore } from '../stores/auth'
 import BrandMark from '../components/BrandMark.vue'
 import { useRecordEditingGuard } from '../composables/useRecordEditingGuard'
+import { retainPsmaRegionForExamination } from '../utils/reading/psmaRegion'
 import { OPEN_WORKSPACE_EVENT, openWorkspacePage, registerWorkspaceTab, releaseWorkspaceTab, workspaceResource } from '../utils/workspaceTabs'
 
 const auth = useAuthStore()
@@ -16,6 +17,9 @@ const editingGuard = useRecordEditingGuard()
 const recordReadonly = editingGuard.readonly
 const editingStatus = editingGuard.status
 const recordResource = editingGuard.resource
+watch(recordResource, resource => {
+  if (resource?.kind === 'examination') retainPsmaRegionForExamination(resource.id)
+}, { immediate: true, flush: 'sync' })
 const navigationMenu = ref<MenuInstance>()
 const activeMenu = computed(() => route.path.endsWith('/reading') ? '/reading' : route.path.startsWith('/patients') ? '/patients' : route.path)
 watch(() => route.fullPath, registerWorkspaceTab, { immediate: true, flush: 'post' })
@@ -125,6 +129,7 @@ async function command(value: string) {
         <button v-if="readingWorkspace" class="sidebar-brand" title="PDS 影像诊断平台 · 病例中心" aria-label="PDS 影像诊断平台，打开病例中心" @click="openWorkspace('/patients')"><BrandMark compact /></button>
         <span v-if="!menuCollapsed" class="nav-section-label">工作空间</span>
         <ElMenu ref="navigationMenu" :default-active="activeMenu" :collapse="menuCollapsed" :collapse-transition="false" @select="openWorkspace">
+          <ElMenuItem index="/" aria-label="首页" :disabled="auth.user?.must_change_password"><ElIcon><DataAnalysis /></ElIcon><template #title>首页</template></ElMenuItem>
           <ElMenuItem index="/patients" aria-label="病例中心" :disabled="auth.user?.must_change_password"><ElIcon><FolderOpened /></ElIcon><template #title>病例中心</template></ElMenuItem>
           <ElMenuItem index="/reading" aria-label="阅片工作台" :disabled="auth.user?.must_change_password"><ElIcon><Monitor /></ElIcon><template #title>阅片工作台</template></ElMenuItem>
           <ElMenuItem index="/account" aria-label="账号安全"><ElIcon><Lock /></ElIcon><template #title>账号安全</template></ElMenuItem>

@@ -1,4 +1,0 @@
-numpy>=1.26,<3
-nibabel>=5.2,<6
-pydicom>=2.4,<4
-SimpleITK>=2.3,<3

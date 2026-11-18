@@ -4,7 +4,7 @@ from .core.config import Settings
 
 settings = Settings.from_env()
 
-celery = Celery("pds", broker=settings.redis_url, include=["app.modules.analysis.tasks", "app.modules.imaging.tasks"])
+celery = Celery("pds", broker=settings.redis_url, include=["app.modules.analysis.tasks", "app.modules.imaging.tasks", "app.modules.analysis.hotspots"])
 celery.conf.update(
     task_serializer="json",
     result_serializer="json",

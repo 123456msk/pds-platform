@@ -52,11 +52,13 @@ class LandmarkAndMrAlignment:
         diagnostics['mri'].update(crop_grid=_grid(images['t2w']), detector_grid=_grid(mri_detector))
         diagnostics['ct'].update(crop_grid=_grid(images['ct']), detector_grid=_grid(ct_detector))
         diagnostics['stage'] = 'mri_landmarks'
+        context.progress('CPU：MRI 解剖标志定位')
         try:
             centers_mri = legacy._detect_mri_centers(mri_detector, context.checkpoint, diagnostics['mri'])
         except AnalysisError as error:
             raise AnalysisError(f'MRI 所选范围：{error}') from error
         diagnostics['stage'] = 'ct_landmarks'
+        context.progress('CPU：CT 解剖标志定位')
         try:
             centers_ct = legacy._detect_ct_centers(ct_detector, context.checkpoint, diagnostics['ct'])
         except AnalysisError as error:
@@ -78,6 +80,7 @@ class LandmarkAndMrAlignment:
 
         # PET is decoded only after anatomical landmark checks succeed.
         diagnostics['stage'] = 'pet_input'
+        context.progress('CPU：CT / PET 空间配准')
         inputs['pet'] = load_input(context, 'pet')
         diagnostics['inputs']['pet'] = {'grid': _grid(inputs['pet'].image),
             'intensity_space': inputs['pet'].intensity_space, 'source_format': inputs['pet'].source_format}
@@ -113,6 +116,7 @@ class LandmarkAndMrAlignment:
         methods = {'t2w': 'bilateral_landmarks_and_reviewed_slab_boundaries', 'ct': 'reference_grid',
             'pet': pet_diagnostics['method']}
         for kind, image in images.items():
+            context.progress(f'保存 {kind.upper()} 对齐掩膜与空间变换')
             source_settings = context.volumes[kind].metadata.get('model_input_metadata', {})
             stored_space = (inputs[kind].intensity_space if inputs[kind].source_format == 'dicom'
                             else source_settings.get('intensity', {}).get('space', 'unknown'))
@@ -141,6 +145,7 @@ class LandmarkAndMrAlignment:
             'coordinate_system': 'LPS_mm'}, context.root)
         for kind in ['dwi', 'adc']:
             if kind in context.volumes:
+                context.progress(f'CPU：{kind.upper()} 三维配准')
                 context.checkpoint()
                 result.append(align_mr(context, source, kind, reference_id, mri_to_ct, ranges))
         return result
