@@ -1,2 +1,8 @@
 * text=auto eol=lf
 *.zip binary
+/backend/artifacts/models/segmentation/Dataset016_WgSegmentationPNetAndPicai/nnUNetTrainer__nnUNetPlans__3d_fullres/fold_0/checkpoint_final.pth filter=lfs diff=lfs merge=lfs -text !eol
+/backend/artifacts/models/segmentation/Dataset019_ProstateZonesSegmentationWgFilteredLessDilated/nnUNetTrainer__nnUNetPlans__3d_fullres/fold_0/checkpoint_final.pth filter=lfs diff=lfs merge=lfs -text !eol
+/backend/artifacts/models/prediction/prostate_cancer_pipeline.pkl filter=lfs diff=lfs merge=lfs -text !eol
+/backend/artifacts/models/segmentation/**/dataset.json -text !eol
+/backend/artifacts/models/segmentation/**/plans.json -text !eol
+/backend/artifacts/models/prediction/radiomics_params.yaml -text !eol

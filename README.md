@@ -144,7 +144,7 @@ Set-Location backend
 
 ### 4. 准备模型并启动
 
-AI 权重不随源码分发。将兼容模型放入 `backend/artifacts/models/`，或通过 `PDS_MODEL_ROOT` 指定位置，目录和文件名需满足 `backend/app/modules/analysis/providers.py` 的登记规则。缺少依赖或权重时，分析工作流会报告缺失项。
+默认分割与预测模型位于 `backend/artifacts/models/`。首次克隆后，在仓库根目录执行 `git lfs install` 和 `git lfs pull`，下载模型权重。也可通过 `PDS_MODEL_ROOT` 指向兼容模型目录，目录和文件名需满足 `backend/app/modules/analysis/providers.py` 的登记规则。缺少依赖或权重时，分析工作流会报告缺失项。
 
 完成初始化后，按“本地启动”分别启动后端、前端。
 
