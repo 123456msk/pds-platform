@@ -19,12 +19,14 @@ export function planSampling(dimensions: Vec3, spacing: Vec3, bytesPerVoxel: num
 
 export function intensityRange(pixels: ReadingPixels) {
   let min = Infinity, max = -Infinity
+  const finite = Number.isFinite
   const samples: number[] = []
   const step = Math.max(1, Math.floor(pixels.length / 16000))
   for (let i = 0; i < pixels.length; i++) {
     const value = pixels[i]
-    if (!Number.isFinite(value)) { pixels[i] = 0; continue }
-    min = Math.min(min, value); max = Math.max(max, value)
+    if (!finite(value)) { pixels[i] = 0; continue }
+    if (value < min) min = value
+    if (value > max) max = value
     if (i % step === 0 && value !== 0) samples.push(value)
   }
   samples.sort((a, b) => a - b)

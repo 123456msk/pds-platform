@@ -1,6 +1,10 @@
 import { ApiError } from './client'
 
+export type GlandBounds = [[number, number], [number, number], [number, number]]
 export interface PsmaNativePetMetadata {
+  bounds?: GlandBounds
+  mask_shape?: number[]
+  mask_offset?: number[]
   slices: number[]
   default_slice: number
   width: number
@@ -33,6 +37,9 @@ export interface PsmaRegionMetadata {
   intensity_label: string
   pet_full_fov: boolean
   native_pet?: PsmaNativePetMetadata | null
+  local_volumes?: Record<string, string>
+  overlay_shape?: number[]
+  mri_bounds?: GlandBounds
   legacy_region?: boolean
 }
 
@@ -47,6 +54,8 @@ export interface PsmaRegionFrame {
 export interface PsmaPetFrame {
   slice: number
   pixels: Float64Array
+  window?: [number, number]
+  mask?: Uint8Array
 }
 
 export function toNativePetIndex(meta: PsmaNativePetMetadata, point: number[]) {
@@ -123,10 +132,12 @@ export function loadPsmaRegionFrame(examinationId: number, metadata: PsmaRegionM
 }
 
 export function loadPsmaPetFrame(examinationId: number, revision: string, metadata: PsmaNativePetMetadata, slice: number, signal: AbortSignal) {
-  return readRegion(regionalPath(examinationId, revision, `pet/${slice}`), signal, async response => {
+  const path = regionalPath(examinationId, revision, `pet/${slice}`) + (metadata.mask_offset ? '&contour=true' : '')
+  return readRegion(path, signal, async response => {
     const data = await response.arrayBuffer()
     const count = metadata.width * metadata.height
-    if (data.byteLength !== count * Float64Array.BYTES_PER_ELEMENT) throw new ApiError(422, 'PET 切片数据不完整，请重试')
-    return { slice, pixels: floats(data, 0, count) }
+    const floatBytes = count * Float64Array.BYTES_PER_ELEMENT
+    if (data.byteLength !== floatBytes + (metadata.mask_offset ? count : 0)) throw new ApiError(422, 'PET 切片数据不完整，请重试')
+    return { slice, pixels: floats(data, 0, count), mask: metadata.mask_offset ? new Uint8Array(data, floatBytes, count) : undefined }
   })
 }

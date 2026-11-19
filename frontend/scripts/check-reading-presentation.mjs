@@ -8,8 +8,8 @@ import ts from 'typescript'
 const component = await fs.readFile(new URL('../src/components/reading/CpuSliceViewport.vue', import.meta.url), 'utf8')
 const script = component.match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1]
 const ast = ts.createSourceFile('viewport.ts', script, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
-const functions = new Set(['loadDisplay', 'scheduleSelection', 'rememberSlice', 'localIndex', 'applyDrafts', 'emitReady'])
-const variables = new Set(['selectedLabels', 'editableAvailable', 'editing'])
+const functions = new Set(['loadDisplay', 'scheduleSelection', 'rememberSlice', 'localIndex', 'applyDrafts', 'emitReady', 'setSlice', 'setDisplaySlice', 'scrollSlice'])
+const variables = new Set(['selectedLabels', 'editableAvailable', 'editing', 'requestedDisplaySlice'])
 const selected = ast.statements.flatMap(node => {
   if (ts.isFunctionDeclaration(node) && functions.has(node.name.text)) return [node.getText(ast)]
   if (ts.isVariableStatement(node)) return node.declarationList.declarations
@@ -40,10 +40,12 @@ function harness(remote = true) {
     message: ref(''), currentFrame: ref(0), sliceIndex: ref(0), windowCenter: ref(0), windowWidth: ref(1),
     fileState: ref({ revision: ref(0), busy: ref(false) }), generic: ref(false), maskId: ref('legacy'),
     geometry: ref({ title: 'axial' }), controller: null, session: null, generation: 0, sliceTimer: 0,
-    loadingSelection: null, requestedSlice: 0, requestedFrame: 0, usedDicomDecoder: false,
+    loadingSelection: null, requestedSlice: ref(0), reversed: ref(false), requestedFrame: 0, usedDicomDecoder: false,
     sliceCache: new Map(), MAX_SLICE_CACHE_BYTES: 32 * 1024 * 1024,
     lastSourceId: source.id, zoom: 1, pan: [0, 0], loadedFileRevision: 0, rasterDirty: false,
     LEGACY_MASK_ID: 'legacy', draftValues: [],
+    nativeToDisplay: (index, count, reversed) => reversed ? count - 1 - index : index,
+    displayToNative: (index, count, reversed) => reversed ? count - 1 - index : index,
     pointerCancel() {}, applyExternalEdits() {}, draw() {}, updateCrosshairAxis() {}, requestProbe() {},
     getSliceViewState() {}, ensureReadingCrosshair() { return [4, 3, 2] }, sourceMaskDirty() { return false },
     nextTick: () => Promise.resolve(), emit: (...event) => events.push(event),
@@ -64,9 +66,9 @@ for (const remote of [false, true]) {
   assert.equal(h.calls[0].options.previewSlice, undefined)
   assert.equal(h.context.volume.value, null)
   assert.equal(h.context.busy.value, true)
-  assert.match(h.context.message.value, /0 MB$/)
+  assert.doesNotMatch(h.context.message.value, /0 MB/)
   h.calls[0].progress({ loaded: 32 * 1024 * 1024 })
-  assert.match(h.context.message.value, /32 MB$/)
+  assert.match(h.context.message.value, /32\.0 MB/)
   assert.deepEqual(h.events.at(-1), ['progress', 32 * 1024 * 1024])
   assert.equal(h.events.some(event => event[0] === 'ready'), false)
   assert.equal(h.context.sliceCache.size, 0)
@@ -97,7 +99,7 @@ for (const remote of [false, true]) {
   const h = harness()
   h.context.volume.value = slice(2); h.context.sliceIndex.value = 2
   const previous = h.run('loadDisplay(0, 1)')
-  h.context.requestedSlice = 4; h.context.requestedFrame = 1
+  h.context.requestedSlice.value = 4; h.context.requestedFrame = 1
   h.run('scheduleSelection()')
   assert.equal(h.calls[0].signal.aborted, true)
   h.flushTimer(); await tick()
@@ -114,13 +116,38 @@ for (const remote of [false, true]) {
   assert.equal(h.context.busy.value, false)
 }
 
+// A native range control advances from its requested thumb position while a previous
+// frame is decoding. Incoming pixels must never move that thumb backwards.
+for (const reversed of [false, true]) {
+  const h = harness(), frame = index => ({ ...slice(index), originalDimensions: [8,6,639] })
+  h.context.volume.value = frame(319)
+  h.context.sliceIndex.value = 319
+  h.context.requestedSlice.value = 319
+  h.context.reversed.value = reversed
+  const start = h.run('requestedDisplaySlice.value')
+  for (let step = 1; step <= 20; step++) {
+    const thumb = h.run('requestedDisplaySlice.value')
+    h.run(`setDisplaySlice(${thumb + 1})`)
+    if (h.timers.size) h.flushTimer()
+    const current = h.calls.at(-1)
+    // Some frames arrive between key events and others remain pending.
+    if (step % 3 === 0 || step === 20) {
+      current.resolve(frame(current.options.sliceIndex))
+      await tick()
+    }
+    assert.equal(h.run('requestedDisplaySlice.value'), start + step)
+  }
+  assert.equal(h.context.requestedSlice.value, reversed ? 299 : 339)
+  assert.equal(h.context.sliceIndex.value, reversed ? 299 : 339)
+}
+
 // Returning to an already displayed native slice cancels a pending request
 // without leaving the parent's loading indicator permanently active.
 {
   const h = harness()
   h.context.volume.value = slice(1); h.context.sliceIndex.value = 1
   const task = h.run('loadDisplay(0, 3)')
-  h.context.requestedSlice = 1; h.run('scheduleSelection()')
+  h.context.requestedSlice.value = 1; h.run('scheduleSelection()')
   assert.equal(h.calls[0].signal.aborted, true)
   assert.equal(h.context.busy.value, false)
   assert.deepEqual(h.events.filter(event => event[0] === 'loading').at(-1), ['loading', false])
@@ -151,22 +178,17 @@ const mprFunctions = new Set(['onReady', 'presentWhenReady', 'onLoading', 'onSur
 const mprCode = ts.transpileModule(mprAst.statements.filter(node => ts.isFunctionDeclaration(node) && mprFunctions.has(node.name.text))
   .map(node => node.getText(mprAst)).join('\n'), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
 const events = []
-const mprContext = vm.createContext({ readyPlanes: [false, false, false], loading: [false, false, false],
-  props: { source: {} }, presented: ref(false), initialError: ref(''), loadedBytes: ref(0), surfaceSettled: false, primary: undefined,
-  setWindow() {}, emit: (...event) => events.push(event), data: { windowCenter: 50, windowWidth: 100 } })
+const windows = []
+const mprContext = vm.createContext({ presented: ref(false), primary: undefined, syncing: false,
+  planes: [null, { setWindow: (...value) => windows.push(value) }, null],
+  emit: (...event) => events.push(event), data: { windowCenter: 50, windowWidth: 100 } })
 vm.runInContext(mprCode, mprContext)
 const mprAction = action => vm.runInContext(action, mprContext)
-mprAction('onLoading(true,0);onLoading(true,1);onLoading(true,2)')
-mprAction('onProgress(5000000);onProgress(3200000)')
-assert.equal(mprContext.loadedBytes.value, 5000000, 'progress from overlapping workers must not count shared bytes twice or regress')
-mprAction('onReady(data,0);onLoading(false,0);onReady(data,1);onLoading(false,1);onReady(data,2);onLoading(false,2)')
-assert.equal(mprContext.presented.value, false, 'MPR presentation waits for the 3D Mask')
-assert.equal(events.some(event => event[0] === 'ready'), false)
-mprAction('onSurfaceSettled()')
+mprAction('onLoading(true,0);onLoading(true,1);onReady(data,0);onLoading(false,0)')
 assert.equal(mprContext.presented.value, true)
-assert.equal(events.filter(event => event[0] === 'ready').length, 1)
-assert.deepEqual(events.at(-1), ['loading', false])
-mprAction('onProgress(7000000)')
-assert.equal(mprContext.loadedBytes.value, 5000000, 'progress stops once the loaded views are presented')
-
-console.log('PASS: complete slice and MPR presentation, native cache, stale response rejection, and 3-axis sampled draft geometry.')
+assert.deepEqual(events.map(event => event[0]), ['loading', 'ready', 'loading'])
+mprAction('onReady(data,1);onLoading(false,1)')
+assert.deepEqual(windows, [[50, 100]])
+assert.equal(events.length, 3, 'other planes and the surface do not gate primary interaction')
+assert.doesNotMatch(mpr, /is-preparing|presentWhenReady/)
+console.log('PASS: independent MPR presentation, native cache, stale response rejection, and sampled geometry.')

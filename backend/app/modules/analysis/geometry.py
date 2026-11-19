@@ -1,5 +1,6 @@
 """Shared image/mask validation at every algorithm boundary."""
 from pathlib import Path
+import nibabel as nib
 import numpy as np
 import SimpleITK as sitk
 from .contracts import AnalysisError, MaskSet, ZONES
@@ -21,25 +22,41 @@ def same_grid(left: sitk.Image, right: sitk.Image) -> bool:
 def validate_masks(mask_set: MaskSet) -> dict:
     if set(mask_set.masks) != set(ZONES):
         raise AnalysisError(f"{mask_set.kind} 必须包含 WG、PZ、TZ 三个独立 mask")
-    reference = spatial_image(mask_set.image)
+    from app.modules.imaging.spatial import describe_image
+
+    def read_grid(path):
+        image = nib.load(str(path))
+        if image.ndim not in (3, 4) or not all(image.shape):
+            raise AnalysisError('分析需要非空的三维影像')
+        geometry = describe_image(image)
+        if not geometry['spatial_verified']:
+            raise AnalysisError('；'.join(geometry['issues']))
+        return image, geometry
+
+    # The reference's voxels are not used in the mask checks. Read only its
+    # header and leave the decoded mask arrays in their original voxel order.
+    _, reference = read_grid(mask_set.image)
     counts, arrays = {}, {}
     for zone in ZONES:
-        image = spatial_image(mask_set.masks[zone])
-        if not same_grid(image, reference):
+        image, geometry = read_grid(mask_set.masks[zone])
+        if (geometry['shape'] != reference['shape'] or
+                not all(np.allclose(geometry[key], reference[key], atol=1e-4, rtol=0)
+                        for key in ('spacing_mm', 'origin_lps', 'direction_lps'))):
             raise AnalysisError(f"{mask_set.kind}/{zone} 的尺寸、方向或空间坐标与影像不一致")
-        array = sitk.GetArrayFromImage(image)
-        if not np.isin(array, [0, 1]).all():
+        array = np.asanyarray(image.dataobj[..., 0] if image.ndim == 4 else image.dataobj)
+        binary = array.max() <= 1 if array.dtype == np.uint8 else np.logical_or(array == 0, array == 1).all()
+        if not binary:
             raise AnalysisError(f"{mask_set.kind}/{zone} 不是二值 mask")
         counts[zone] = int(np.count_nonzero(array))
         if not counts[zone]:
             raise AnalysisError(f"{mask_set.kind}/{zone} 为空，不能继续预测")
-        arrays[zone] = array > 0
+        arrays[zone] = array.astype(np.uint8, copy=False)
     if np.any(arrays['pz'] & arrays['tz']):
         raise AnalysisError(f"{mask_set.kind} 的 PZ 与 TZ 重叠")
-    if np.any((arrays['pz'] | arrays['tz']) & ~arrays['wg']):
+    if np.any((arrays['pz'] | arrays['tz']) > arrays['wg']):
         raise AnalysisError(f"{mask_set.kind} 的分区 mask 超出完整前列腺 mask")
-    return {"voxel_counts": counts, "grid": {"size": list(reference.GetSize()), "spacing": list(reference.GetSpacing()),
-        "origin_lps": list(reference.GetOrigin()), "direction_lps": list(reference.GetDirection())}}
+    return {"voxel_counts": counts, "grid": {"size": reference['shape'], "spacing": reference['spacing_mm'],
+        "origin_lps": reference['origin_lps'], "direction_lps": reference['direction_lps']}}
 
 
 def write_image(image: sitk.Image, path: Path) -> Path:

@@ -2,6 +2,7 @@
 import secrets
 from copy import deepcopy
 from typing import Literal
+from types import SimpleNamespace
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
@@ -31,9 +32,30 @@ def choices(db, exam):
     return readiness['series'], readiness['selected_series'], readiness['problems']
 
 
-def current_jobs(db, exam):
+def _workflow_jobs(db, examination_id):
+    # DICOM snapshots contain every source instance. The workflow uses only
+    # stage ancestry and range geometry, not the multi-megabyte input archive.
+    snapshot_keys = ('phase', 'workflow_revision', 'parent_job_id', 'spatial_contract', 'mri_range', 'ct_range')
+    names = ('id', 'job_no', 'patient_id', 'examination_id', 'modality', 'status', 'progress',
+             'stage', 'attempts', 'error', 'created_at', 'started_at', 'finished_at', 'provider_snapshot', 'result')
+    statement = select(*(getattr(AnalysisJob, name) for name in names),
+        *(AnalysisJob.input_snapshot[key].label('snapshot_' + key) for key in snapshot_keys),
+        *(AnalysisJob.input_snapshot['series'][kind]['model_input_metadata']['geometry'].label(kind + '_geometry')
+          for kind in ('t2w', 'ct'))).where(AnalysisJob.examination_id == examination_id).order_by(AnalysisJob.id.desc())
+    jobs = []
+    for record in db.execute(statement).mappings():
+        data = dict(record)
+        snapshot = {key: value for key in snapshot_keys if (value := data.pop('snapshot_' + key)) is not None}
+        snapshot['series'] = {kind: {'model_input_metadata': {'geometry': data.pop(kind + '_geometry')}}
+                              for kind in ('t2w', 'ct')}
+        jobs.append(SimpleNamespace(**data, input_snapshot=snapshot))
+    return jobs
+
+
+def current_jobs(db, exam, *, summaries=False):
     revision = (exam.workflow or {}).get('revision', 0)
-    jobs = db.scalars(select(AnalysisJob).where(AnalysisJob.examination_id == exam.id).order_by(AnalysisJob.id.desc())).all()
+    jobs = (_workflow_jobs(db, exam.id) if summaries else db.scalars(select(AnalysisJob)
+        .where(AnalysisJob.examination_id == exam.id).order_by(AnalysisJob.id.desc())).all())
     chain, parent = {}, None
     for phase in PHASES:
         job = next((j for j in jobs if j.input_snapshot.get('phase') == phase
@@ -96,7 +118,7 @@ def stage_states(chain, jobs):
 def state(db, exam):
     readiness = service.input_readiness(db, exam.id)
     rows, selected, problems = readiness['series'], readiness['selected_series'], readiness['problems']
-    chain, jobs = current_jobs(db, exam)
+    chain, jobs = current_jobs(db, exam, summaries=True)
     stages_info = stage_states(chain, jobs)
     history = analysis_history(jobs)
     current_ids = {job.id for job in chain.values()}
@@ -112,7 +134,7 @@ def state(db, exam):
                         and (report.job_id is None or bool((report.document or {}).get('finalized')) or (prediction_complete and not problems)))
     if report_ready:
         from app.modules.reports.ai_draft import report_evidence_current
-        report_ready = report_evidence_current(db, exam, report)
+        report_ready = report_evidence_current(db, exam, report, chain=chain)
     workflow = exam.workflow or {}
     archived = bool(report and report.status == 'confirmed' and workflow.get('archived_report_id') == report.id and report_ready)
     label = '待导入' if not rows else '待核查' if problems else '待分析'

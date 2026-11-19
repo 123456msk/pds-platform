@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import numpy as np
+import SimpleITK as sitk
 from radiomics import featureextractor
 
 
@@ -20,8 +21,8 @@ def _scalar_value(value):
     return float(value)
 
 
-def _extract_zone(extractor, image_path: Path, mask_path: Path, prefix: str) -> dict:
-    result = extractor.execute(str(image_path), str(mask_path))
+def _extract_zone(extractor, image: sitk.Image, mask_path: Path, prefix: str) -> dict:
+    result = extractor.execute(image, str(mask_path))
     features = {}
     for key, value in result.items():
         if key.startswith("diagnostics"):
@@ -44,10 +45,11 @@ def extract_pz_tz_features(results_directory: Path, params_path: Path, progress=
             raise FileNotFoundError(f"预测输入文件不存在：{required}")
 
     extractor = featureextractor.RadiomicsFeatureExtractor(str(params_path))
+    image = sitk.ReadImage(str(image_path))
     progress('CPU：提取 PET 外周带影像组学特征')
-    pz_features = _extract_zone(extractor, image_path, pz_mask, "PZ")
+    pz_features = _extract_zone(extractor, image, pz_mask, "PZ")
     progress('CPU：提取 PET 移行带影像组学特征')
-    tz_features = _extract_zone(extractor, image_path, tz_mask, "TZ")
+    tz_features = _extract_zone(extractor, image, tz_mask, "TZ")
     merged = {**pz_features, **tz_features}
     return merged, {
         "image": str(image_path),

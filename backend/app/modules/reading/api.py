@@ -226,7 +226,9 @@ def reading_catalogue(examination_id: int, job_id: int | None = Query(None, gt=0
                 for zone in ZONES:
                     relative = item.get('masks', {}).get(zone)
                     if relative:
-                        masks.append({'zone': zone, 'label': ZONE_LABELS[zone], **volume_info(
+                        masks.append({'zone': zone, 'label': ZONE_LABELS[zone],
+                                      'content_id': next((a.get('sha256', '') for a in job.result.get('artifacts', []) if a.get('path') == relative), ''),
+                                      **volume_info(
                             artifact_path(job, relative), job_volume_url(examination_id, job, kind, zone, relative))})
                 sources.append({'id': f'job-{job.id}-{kind}',
                     'examination_id': examination_id,

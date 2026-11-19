@@ -24,6 +24,7 @@ class AnalysisEvidence(BaseModel):
 
 class Document(BaseModel):
     model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
+    format: Literal['simple-v1', 'legacy'] = 'legacy'
     ai_demo: bool = False
     case_type: Literal['unselected', 'malignant_without_biopsy', 'benign_without_biopsy', 'biopsy_recommended'] = 'unselected'
     decision_basis: str = Field(default='', max_length=4000)
@@ -52,11 +53,14 @@ class Edit(BaseModel):
     reason: str = Field(default='', max_length=2000)
 
 
-def current_report(db, exam, prediction=None):
+_UNSELECTED_PREDICTION = object()
+
+
+def current_report(db, exam, prediction=_UNSELECTED_PREDICTION):
     manual = db.scalar(select(Report).where(Report.examination_id == exam.id, Report.job_id.is_(None)).order_by(Report.id.desc()))
     if manual:
         return manual
-    if prediction is None:
+    if prediction is _UNSELECTED_PREDICTION:
         from app.modules.analysis.workflow import current_jobs
         prediction = current_jobs(db, exam)[0].get('prediction')
     return db.scalar(select(Report).where(Report.job_id == prediction.id)) if prediction else None
@@ -64,7 +68,8 @@ def current_report(db, exam, prediction=None):
 
 def context(db, exam):
     patient = db.get(Patient, exam.patient_id)
-    return {'name': patient.name, 'sex': patient.sex, 'age': patient.age,
+    clinical_data = (exam.workflow or {}).get('clinical') or {}
+    return {'psa': clinical_data.get('psa'), 'ft_psa': clinical_data.get('ft_psa'), 'name': patient.name, 'sex': patient.sex, 'age': patient.age,
             'patient_number': patient.patient_number, 'exam_number': exam.exam_number,
             'exam_date': str(exam.exam_date), 'modalities': exam.modalities}
 
@@ -73,6 +78,8 @@ def view(db, exam, report, user=None):
     document = deepcopy((report.document or {}) if report else {})
     defaults = Document(record_number=context(db, exam)['patient_number'], examination_item=' / '.join(exam.modalities or []),
                         impression=report.summary if report else '').model_dump()
+    if not report or (report.status == 'draft' and not document):
+        defaults['format'] = 'simple-v1'
     if not report or report.status in {'draft', 'returned', 'pending_review'}:
         for key, value in {'department': getattr(user, 'department', ''), 'facility': getattr(user, 'facility', '') or os.getenv('PDS_REPORT_FACILITY', ''), 'clinical_info': exam.notes or ''}.items():
             if not document.get(key): defaults[key] = value
@@ -117,6 +124,11 @@ def ai_draft(eid: int, user=Depends(clinical), db=Depends(db_session)):
 def validate_completion(doc):
     if doc.get('ai_demo'):
         raise HTTPException(422, '样例报告不能作为正式病例报告，请移除样例内容并重新填写')
+    if doc.get('format') == 'simple-v1':
+        result = doc.get('ai_result') or {}
+        if result.get('probability_percent') is None or result.get('targets_status') != 'ready':
+            raise HTTPException(422, '患病概率和靶点分析就绪后可完成报告，也可先保存草稿')
+        return
     if doc.get('case_type', 'unselected') == 'unselected' or not doc.get('decision_basis', '').strip():
         raise HTTPException(422, '请选择报告情况并填写医生决策依据')
     for key, label in [('examination_item', '检查项目'), ('findings', '影像所见'), ('impression', '诊断意见')]:
@@ -151,7 +163,14 @@ def change_report(db, exam, report, payload: Edit, user):
         if (doc.get('ai_result') or {}).get('mode') == 'demo' and not doc.get('ai_demo'):
             doc.pop('ai_result', None)
         supplied_evidence = payload.document.analysis_evidence
-        if supplied_evidence is not None:
+        if doc.get('format') == 'simple-v1':
+            if payload.document.analysis_snapshot_token != generated.get('snapshot_token'):
+                raise HTTPException(409, '本次检查的结果已变化，请刷新报告后再保存')
+            doc['analysis_evidence'] = generated['evidence']
+            doc['analysis_snapshot_token'] = generated['snapshot_token']
+            doc['hotspot_revision'] = generated['evidence']['hotspot_revision'] or ''
+            doc['ai_result'] = generated
+        elif supplied_evidence is not None:
             recorded = supplied_evidence.model_dump()
             if not any(recorded.values()) or recorded != generated['evidence']:
                 raise HTTPException(409, '引用的分析结果已更新，请重新引用当前分析结果')
@@ -236,7 +255,7 @@ def export_pdf(eid: int, request: Request, revision: int = Query(..., ge=0), aud
     from .pdf import render_report
     images = []
     linked = (report.document or {}).get('analysis_evidence')
-    if linked and linked.get('hotspot_revision'):
+    if (report.document or {}).get('format') != 'simple-v1' and linked and linked.get('hotspot_revision'):
         from app.modules.analysis.hotspots import preview, result_current
         from .ai_draft import report_hotspot_revision
         hotspots = result_current(db, exam)

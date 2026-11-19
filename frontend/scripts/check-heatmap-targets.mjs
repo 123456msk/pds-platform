@@ -22,7 +22,7 @@ function harness(value = initial(), targetRequest) {
   const readonly = ref(false)
   const region = { metadata: ref(), frame: ref(), requestedSlice: ref(), busy: ref(false), error: ref(''), errorStatus: ref() }
   const context = vm.createContext({ ref, computed, watch,
-    useRoute: () => ({ path: '/patients/1/examinations/1/analysis', fullPath: '/patients/1/examinations/1/analysis' }),
+    useRoute: () => ({ query: {}, path: '/patients/1/examinations/1/analysis', fullPath: '/patients/1/examinations/1/analysis' }),
     defineProps: () => props, onBeforeUnmount: callback => { dispose = callback },
     recordEditingState: { readonly }, notifyStatisticsUpdated() {},
     setTimeout: (callback, delay) => { const id = ++nextTimer; timers.set(id, { callback, delay }); return id },

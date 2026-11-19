@@ -1,4 +1,4 @@
-import { request } from './client'
+import { ApiError, apiSessionGeneration, request } from './client'
 import type { ReadingGeometry } from './reading'
 import type { NativeAnalysisRange } from '../utils/analysisRanges'
 export interface ModelOption {id:string;name:string;description:string;version:string;ready:boolean;problems:string[]}
@@ -10,9 +10,45 @@ export interface AnalysisDeletionPlan {resets_report:boolean;already_deleted:boo
 export function canEnterAnalysis(workflow: Workflow | undefined, importing = false) {
  return !importing && workflow?.images_reviewed === true && workflow.analysis_enabled === true
 }
+type WorkflowEntry = { value?: Workflow; updated: number; pending?: Promise<Workflow> }
+const workflows = new Map<number, WorkflowEntry>()
+let workflowSession = -1
+function sessionWorkflows() {
+  const current = apiSessionGeneration()
+  if (current !== workflowSession) { workflows.clear(); workflowSession = current }
+  return workflows
+}
+function cachedWorkflow(id: number) {
+  const entry = sessionWorkflows().get(id)
+  return entry?.value && Date.now() - entry.updated < 30000 ? structuredClone(entry.value) : undefined
+}
+async function loadWorkflow(id: number, force = false): Promise<Workflow> {
+  const entries = sessionWorkflows()
+  const requestedSession = workflowSession
+  let entry = entries.get(id)
+  if (!entry) { entry = { updated: 0 }; entries.set(id, entry) }
+  if (force || !entry.pending) {
+    const session = workflowSession
+    const requestEntry = entry
+    const pending = request<Workflow>(`/examinations/${id}/workflow`).then(value => {
+      if (apiSessionGeneration() === session && requestEntry.pending === pending) {
+        requestEntry.value = structuredClone(value)
+        requestEntry.updated = Date.now()
+      }
+      return value
+    }).finally(() => { if (requestEntry.pending === pending) requestEntry.pending = undefined })
+    entry.pending = pending
+    while (entries.size > 24) entries.delete(entries.keys().next().value!)
+  }
+  const value = await entry.pending!
+  if (requestedSession !== apiSessionGeneration()) throw new ApiError(401, '登录状态已变化，请重新加载页面')
+  return structuredClone(value)
+}
+
 export const workflowApi={
  status:(id:number)=>request<{jobs:Pick<AnalysisJob,'id'|'status'|'stage'|'progress'|'error'|'execution'>[]}>(`/examinations/${id}/analysis/status`),
- get:(id:number)=>request<Workflow>(`/examinations/${id}/workflow`),
+ get:loadWorkflow,
+ peek:cachedWorkflow,
  action:<T=Workflow>(id:number,path:string,data?:unknown,method='POST')=>request<T>(`/examinations/${id}/${path}`,{method,body:data===undefined?undefined:JSON.stringify(data)},120000),
  confirm:(id:number)=>request(`/analysis-jobs/${id}/confirm`,{method:'POST'}),
  cancel:(id:number)=>request(`/analysis-jobs/${id}/cancel`,{method:'POST'}),

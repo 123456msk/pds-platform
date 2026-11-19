@@ -5,6 +5,9 @@ from functools import lru_cache
 from pathlib import Path
 from uuid import uuid4
 
+FileVersion = tuple[int, int, int, int]
+VerifiedArtifacts = dict[Path, tuple[FileVersion, str]]
+
 
 def sha256(path: Path) -> str:
     digest = hashlib.sha256()
@@ -14,7 +17,7 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def file_version(path: Path):
+def file_version(path: Path) -> FileVersion:
     info = path.stat()
     return (info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino)
 
@@ -28,9 +31,37 @@ def _cached_sha256(path: str, version):
 
 
 def cached_sha256(path: Path):
-    """Fast submission identity; workers still verify the actual bytes afresh."""
+    """Hash once per observed file version in this process."""
     path = path.resolve()
     return _cached_sha256(str(path), file_version(path))
+
+
+def copy_with_digest(source: Path, target: Path, expected: str, checkpoint) -> tuple[FileVersion, str]:
+    """Hash the bytes sent to the private task workspace in the same pass as copying."""
+    version = file_version(source)
+    digest = hashlib.sha256()
+    with source.open('rb') as incoming, target.open('xb') as outgoing:
+        try:
+            for block in iter(lambda: incoming.read(4 * 1024 * 1024), b''):
+                digest.update(block)
+                outgoing.write(block)
+                checkpoint()
+        except BaseException:
+            outgoing.close()
+            target.unlink(missing_ok=True)
+            raise
+    checksum = digest.hexdigest()
+    if checksum != expected or file_version(source) != version:
+        target.unlink(missing_ok=True)
+        raise ValueError('文件内容与已记录的摘要不一致')
+    return file_version(target), checksum
+
+
+def current_cached_digest(path: Path, verified: VerifiedArtifacts) -> str | None:
+    record = verified.get(path.resolve())
+    if record and file_version(path) == record[0]:
+        return record[1]
+    return None
 
 
 def relative_values(value, root: Path):
@@ -57,7 +88,7 @@ def write_json(path: Path, value, root: Path | None = None):
         temporary.unlink(missing_ok=True)
 
 
-def artifact_index(root: Path) -> list[dict]:
+def artifact_index(root: Path, verified: VerifiedArtifacts | None = None) -> list[dict]:
     result = []
     for path in sorted(root.rglob('*')):
         if not path.is_file() or any(part.startswith('.') for part in path.relative_to(root).parts):
@@ -65,6 +96,7 @@ def artifact_index(root: Path) -> list[dict]:
         relative = path.relative_to(root).as_posix()
         if relative == 'manifest.json':
             continue
+        digest = current_cached_digest(path, verified) if verified else None
         result.append({'id': hashlib.sha256(relative.encode()).hexdigest()[:20], 'path': relative,
-            'filename': path.name, 'size_bytes': path.stat().st_size, 'sha256': sha256(path)})
+            'filename': path.name, 'size_bytes': path.stat().st_size, 'sha256': digest or sha256(path)})
     return result

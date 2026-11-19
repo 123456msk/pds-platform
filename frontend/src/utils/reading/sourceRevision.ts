@@ -40,14 +40,16 @@ export function reconcileReadingSources(sources: ReadingSource[]): void {
   const obsolete = changed.map(source => versions.get(source.id)!.source)
   for (const source of changed) {
     clearSourceMaskDrafts(source.id)
-    clearSourceViewStates(source.id)
-    clearSourceDisplayPreferences(source.id)
+    if (!canReuseReadingImage(versions.get(source.id)!.source.image, source.image)) {
+      clearSourceViewStates(source.id)
+      clearSourceDisplayPreferences(source.id)
+    }
   }
   for (const source of sources) {
     versions.set(source.id, { signature: sourceRevision(source), source })
     stale.delete(source.id)
   }
-  if (obsolete.length) void nextTick().then(() => releaseReadingSources(obsolete))
+  if (obsolete.length) void nextTick().then(() => releaseReadingSources(obsolete, sources))
 }
 
 export function clearReadingSourceVersions(): void { versions.clear(); stale.clear() }

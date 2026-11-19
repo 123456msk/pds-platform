@@ -57,6 +57,8 @@ class RegionalVolume:
     native_pet: NativeVolume | None
     overlay_offset: tuple[int, int, int] | None
 
+    files: dict | None = None
+
     def mri_plane(self, index):
         width, height, depth = self.native_mri.shape if self.native_mri else self.mri.shape
         if not 0 <= index < depth:
@@ -79,10 +81,21 @@ class RegionalVolume:
             mask, pet, support = (np.pad(plane, padding) for plane in (mask, pet, support))
         return b''.join((pixels, pet.tobytes(), mask.tobytes(), support.tobytes()))
 
-    def pet_plane(self, index):
+    def pet_plane(self, index, contour=False):
         if self.native_pet is None or not 0 <= index < self.native_pet.shape[2]:
             return None
-        return self.native_pet.plane(index)
+        pixels = self.native_pet.plane(index)
+        info = self.metadata['native_pet']
+        if not contour or 'mask_offset' not in info:
+            return pixels
+        width, height, _ = self.native_pet.shape
+        mask = np.zeros((height, width), dtype=np.uint8)
+        x, y, z = info['mask_offset']
+        sx, sy, sz = info['mask_shape']
+        if 0 <= index - z < sz:
+            saved = nib.load(str(self.files['pet-mask']), mmap=True)
+            mask[y:y+sy, x:x+sx] = np.asarray(saved.dataobj[:, :, index-z]).T > 0
+        return pixels + mask.tobytes()
 
 
 _cache: OrderedDict[tuple, RegionalVolume] = OrderedDict()
@@ -171,7 +184,14 @@ def _exact_overlay_offset(source, saved_affine, saved_shape):
     return tuple(map(int, offset))
 
 
-def _prepare(paths, value, pet_path, pet_digest, mri_path, mri_digest, pet_full_fov):
+def _bounds(mask, offset):
+    occupied = [np.flatnonzero(mask.any(axis=tuple(i for i in range(3) if i != axis))) for axis in range(3)]
+    if not all(axis.size for axis in occupied):
+        return None
+    return [[int(axis[0]) + shift, int(axis[-1]) + shift] for axis, shift in zip(occupied, offset)]
+
+
+def _prepare(paths, value, pet_path, pet_digest, mri_path, mri_digest, pet_full_fov, pet_mask_path=None, pet_mask_digest=None):
     mri, mask, mapped, mapped_support = (nib.load(str(path), mmap=True) for path in paths)
     if len(mri.shape) != 3 or any(
             image.shape != mri.shape or not np.allclose(image.affine, mri.affine, rtol=0, atol=1e-4)
@@ -238,22 +258,44 @@ def _prepare(paths, value, pet_path, pet_digest, mri_path, mri_digest, pet_full_
         'pet_context': native_pet is not None, 'native_pet': native_pet_info,
         'pet_full_fov': pet_full_fov and native_pet is not None,
     }
+    files = {'mri': native_mri.path if native_mri else paths[0]}
+    digests = {'mri': mri_digest} if native_mri else {}
+    if overlay_offset is not None:
+        files.update(mask=paths[1], mapped=paths[2], support=paths[3])
+        metadata['mri_bounds'] = _bounds(mask_voxels, overlay_offset)
+        metadata['overlay_shape'] = list(mask.shape)
+    if native_pet and native_pet_info:
+        files['pet'] = native_pet.path
+        digests['pet'] = pet_digest
+        if pet_mask_path and pet_mask_digest and cached_sha256(pet_mask_path) == pet_mask_digest:
+            pet_mask = nib.load(str(pet_mask_path), mmap=True)
+            grid = describe_image(pet_mask)
+            offset = (_exact_overlay_offset(native_pet, grid['affine_lps'], pet_mask.shape)
+                      if pet_mask.ndim == 3 and grid['spatial_verified'] else None)
+            if offset is not None:
+                native_pet_info['bounds'] = _bounds(np.asarray(pet_mask.dataobj) > 0, offset)
+                native_pet_info['mask_offset'] = list(offset)
+                native_pet_info['mask_shape'] = list(pet_mask.shape)
+                files['pet-mask'] = pet_mask_path
+                digests['pet-mask'] = pet_mask_digest
+    metadata['local_volumes'] = {role: digests.get(role) or str(file_version(path)) for role, path in files.items()}
     return RegionalVolume(metadata, mri, mask, mapped, mapped_support, frozenset(mask_slices.tolist()),
-                          native_mri, native_pet, overlay_offset)
+                          native_mri, native_pet, overlay_offset, files)
 
 
 def load_regional_volume(paths: tuple[Path, ...], value: dict, pet_path: Path | None, pet_digest: str | None,
-                         *, mri_path: Path | None = None, mri_digest: str | None = None, pet_full_fov: bool = False):
+                         *, mri_path: Path | None = None, mri_digest: str | None = None, pet_full_fov: bool = False,
+                         pet_mask_path: Path | None = None, pet_mask_digest: str | None = None):
     """Cache geometry and proxy headers. Read and serialize only the requested plane."""
-    key = (value['revision'], tuple((path, file_version(path)) if path else None for path in (*paths, pet_path, mri_path)),
-           pet_digest, mri_digest, pet_full_fov)
+    key = (value['revision'], tuple((path, file_version(path)) if path else None for path in (*paths, pet_path, mri_path, pet_mask_path)),
+           pet_digest, mri_digest, pet_full_fov, pet_mask_digest)
     with _load_locks[hash(key) % len(_load_locks)]:
         with _cache_lock:
             cached = _cache.get(key)
             if cached is not None:
                 _cache.move_to_end(key)
                 return cached
-        volume = _prepare(paths, value, pet_path, pet_digest, mri_path, mri_digest, pet_full_fov)
+        volume = _prepare(paths, value, pet_path, pet_digest, mri_path, mri_digest, pet_full_fov, pet_mask_path, pet_mask_digest)
         with _cache_lock:
             _cache[key] = volume
             while len(_cache) > MAX_CACHE_ENTRIES:

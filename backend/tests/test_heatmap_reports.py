@@ -43,6 +43,44 @@ def sample_png():
 
 
 class HeatmapReportTests(unittest.TestCase):
+    def test_simple_report_freezes_results_and_exports_without_decision_registration(self):
+        record = sample_record()
+        exam = SimpleNamespace(id=1, workflow={})
+        report = SimpleNamespace(revision=1, status='draft', document={}, history=[], summary='', risk_level='unknown')
+        user = SimpleNamespace(id=1, display_name='测试医生')
+        generated = {'probability_percent': 0., 'prediction_at': '2026-11-18T09:05:00',
+                     'targets_status': 'pending', 'display_mode': 'heatmap', 'targets': [],
+                     'snapshot_token': 'current', 'evidence': {'hotspot_revision': 'generated'}}
+        doc = Document(format='simple-v1', analysis_snapshot_token='old')
+        db = Mock()
+        db.scalar.return_value = None
+        with patch('app.modules.reports.ai_draft.build_draft', return_value=generated), patch(
+                'app.modules.reports.editor.context', return_value=record['patient']):
+            def apply(action):
+                change_report(db, exam, report, Edit(revision=report.revision, action=action, document=doc), user)
+            with self.assertRaises(HTTPException) as stale:
+                apply('save')
+            self.assertEqual(stale.exception.status_code, 409)
+            doc.analysis_snapshot_token = 'current'
+            apply('save')
+            with self.assertRaises(HTTPException) as pending:
+                apply('finalize')
+            self.assertEqual(pending.exception.status_code, 422)
+            generated['targets_status'] = 'ready'
+            apply('finalize')
+        self.assertEqual(report.status, 'confirmed')
+        record['document'] = report.document
+        text = ''.join(''.join(page.extract_text().split()) for page in PdfReader(BytesIO(render_report(record))).pages)
+        self.assertIn('0.00%', text)
+        self.assertIn('AI分析报告', text)
+        self.assertIn('靶点推荐列表', text)
+        self.assertIn('本次分析未生成靶点', text)
+        self.assertNotIn('医生决策依据', text)
+        record['document']['ai_result']['targets'] = [target()]
+        text = ''.join(''.join(page.extract_text().split()) for page in PdfReader(BytesIO(render_report(record))).pages)
+        self.assertIn('T01', text)
+        self.assertIn('42.50', text)
+
     def test_generated_heatmap_can_be_referenced_before_any_review(self):
         result = {**heatmap_result(), 'status': 'succeeded', 'review_revision': None}
         with patch('app.modules.analysis.workflow.current_jobs', return_value=({}, {})), \

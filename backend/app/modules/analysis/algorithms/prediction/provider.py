@@ -35,32 +35,34 @@ def native_pet_crop(image, reference):
     return sitk.RegionOfInterest(image, size.tolist(), start.tolist()), start.tolist()
 
 
-def feature_range_for_masks(item: MaskSet) -> dict:
+def feature_range_for_masks(item: MaskSet, whole_gland=None) -> dict:
     """Retain reviewed ROI context while including every confirmed mask voxel.
 
     The viewer edits masks on the full standard grid. A later translation may
     extend beyond the original alignment slab, so feature extraction must not
     silently cut away the physician's confirmed changes.
     """
-    import nibabel as nib
     import numpy as np
+    import SimpleITK as sitk
+    if whole_gland is None:
+        from app.modules.analysis.geometry import spatial_image, validate_masks
+        validate_masks(item)
+        whole_gland = spatial_image(item.masks['wg'])
     selected = item.metadata.get('analysis_range')
     if not isinstance(selected, dict):
         raise AnalysisError('预测缺少已确认的对齐范围，请重新对齐')
     axis, first, last = (selected.get(key) for key in ('axis', 'start', 'end'))
-    shape = nib.load(item.image).shape[:3]
+    shape = whole_gland.GetSize()
     if any(not isinstance(value, int) or isinstance(value, bool) for value in (axis, first, last)) or axis not in (0, 1, 2) or not 0 <= first <= last < shape[axis]:
         raise AnalysisError('已确认的对齐范围无效，请重新对齐')
     actual_first, actual_last = first, last
-    for zone in ZONES:
-        data = np.asanyarray(nib.load(item.masks[zone]).dataobj)
-        if data.ndim != 3 or data.shape != shape:
-            raise AnalysisError(f'{item.kind}/{zone} 标注网格与标准影像不一致')
-        occupied = np.flatnonzero(np.any(data, axis=tuple(value for value in range(3) if value != axis)))
-        if occupied.size:
-            actual_first = min(actual_first, int(occupied[0]))
-            actual_last = max(actual_last, int(occupied[-1]))
-        del data
+    # Validated masks have PZ and TZ inside WG, so the WG extent covers all three.
+    # SimpleITK arrays index in z, y, x order while the saved range is native x, y, z.
+    other_axes = tuple(value for value in range(3) if value != 2 - axis)
+    occupied = np.flatnonzero(np.any(sitk.GetArrayViewFromImage(whole_gland), axis=other_axes))
+    if occupied.size:
+        actual_first = min(actual_first, int(occupied[0]))
+        actual_last = max(actual_last, int(occupied[-1]))
     requested = {'axis': axis, 'start': first, 'end': last}
     actual = {'axis': axis, 'start': actual_first, 'end': actual_last}
     return {'requested_alignment_range': requested, 'actual_feature_range': actual,
@@ -80,49 +82,50 @@ class PetRadiomicsGbdtPredictor:
         views = directory / '.feature-input'
         views.mkdir(parents=True)
         by_kind = {item.kind: item for item in aligned}
-        pet = by_kind.get('pet')
-        if pet is None:
-            raise AnalysisError('预测缺少 PET 影像与分区 mask')
         from app.modules.analysis.image_inputs import load_input
         from app.modules.analysis.geometry import spatial_image, write_image, same_grid, validate_masks
+        from app.modules.imaging.spatial import native_crop
+        import SimpleITK as sitk
+
+        feature_modalities = [('t2w', 'mri'), ('pet', 'pet')]
+        for kind, _ in feature_modalities:
+            item = by_kind.get(kind)
+            if item is None:
+                raise AnalysisError(f'预测缺少 {kind.upper()} 影像与分区 mask')
+            if not any(item is checked for checked in context.validated_masks):
+                validate_masks(item)
+
+        feature_ranges = {}
+        for kind, prefix in feature_modalities:
+            item = by_kind[kind]
+            whole_gland = spatial_image(item.masks['wg'])
+            feature_ranges[kind] = feature_range_for_masks(item, whole_gland)
+            selection = feature_ranges[kind]['actual_feature_range']
+            interval = selection['start'], selection['end']
+            for zone in ZONES:
+                context.checkpoint()
+                mask = whole_gland if zone == 'wg' else spatial_image(item.masks[zone])
+                cropped = native_crop(mask, interval, selection['axis'])
+                write_image(sitk.DICOMOrient(cropped, 'LPS'), views / f'{prefix}{zone}_mask.nii.gz')
+            del whole_gland, mask
+
         # Display/registration retains quantitative rescaled PET. Only this
         # provider's adapter chooses the declared training-input convention.
         adapted = load_input(context, 'pet', target_space=self.pet_intensity_space)
         if adapted.intensity_space != self.pet_intensity_space:
             raise AnalysisError('PET 强度适配结果与模型契约不一致')
-        for kind in ['t2w', 'ct', 'pet']:
-            if kind not in by_kind:
-                raise AnalysisError(f'预测缺少 {kind.upper()} 影像与分区 mask')
-            validate_masks(by_kind[kind])
-        from app.modules.imaging.spatial import native_crop
-        import SimpleITK as sitk
-        feature_ranges = {kind: feature_range_for_masks(by_kind[kind]) for kind in ('t2w', 'ct', 'pet')}
-        def selection(item):
-            value = feature_ranges[item.kind]['actual_feature_range']
-            return (value['start'], value['end']), value['axis']
-        def crop(image, item):
-            interval, axis = selection(item)
-            return native_crop(image, interval, axis)
-        reference = crop(spatial_image(pet.image), pet)
+        selection = feature_ranges['pet']['actual_feature_range']
+        reference = native_crop(spatial_image(by_kind['pet'].image),
+                                (selection['start'], selection['end']), selection['axis'])
         model_pet, native_start = native_pet_crop(adapted.image, reference)
         if not same_grid(model_pet, reference):
             raise AnalysisError('PET 模型输入与已确认 mask 网格不一致')
         pet_provenance = {**adapted.provenance, 'model_input_grid': 'native_crop_no_interpolation',
             'model_input_native_start': native_start, 'model_input_size': list(model_pet.GetSize()),
             'feature_range': feature_ranges['pet']}
-        model_pet_path = write_image(model_pet, directory / 'pet_model_input.nii.gz')
-        for kind, prefix in [('t2w', 'mri'), ('ct', 'ct'), ('pet', 'pet')]:
-            if kind not in by_kind:
-                raise AnalysisError(f'预测缺少 {kind.upper()} 影像与分区 mask')
-            item = by_kind[kind]
-            # Preserve this installed predictor's training preprocessing order.
-            # Shared inputs and exported masks stay on the complete LPI grid;
-            # only the feature adapter uses the selected ROI and legacy LPS axes.
-            feature_image = model_pet if kind == 'pet' else crop(spatial_image(item.image), item)
-            write_image(sitk.DICOMOrient(feature_image, 'LPS'), views / f'{prefix}.nii.gz')
-            for zone in ZONES:
-                mask = crop(spatial_image(item.masks[zone]), item)
-                write_image(sitk.DICOMOrient(mask, 'LPS'), views / f'{prefix}{zone}_mask.nii.gz')
+        write_image(model_pet, directory / 'pet_model_input.nii.gz')
+        # Keep the legacy training axes and the same on-disk NIfTI round trip.
+        write_image(sitk.DICOMOrient(model_pet, 'LPS'), views / 'pet.nii.gz')
         context.checkpoint()
         clinical, clinical_details = build_clinical_features(context.request['clinical'], views)
         radiomics, radiomics_details = extract_pz_tz_features(views, context.model_root / self.model_subdir / 'radiomics_params.yaml', context.progress)

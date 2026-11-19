@@ -13,6 +13,8 @@ const MAX_DECODED_ITEM_BYTES = 48 * 1024 * 1024
 type Decoded = { dependencies: string[]; volume: ReadingVolume; bytes: number }
 const decoded = new Map<string, Decoded>()
 const runningSessions = new Set<{ stop(): void; background: boolean; used: number; dependencies: string[] }>()
+let cacheScope = ''
+export function setReadingCacheScope(scope: string) { cacheScope = scope }
 let sequence = 0
 let clearDicomFrames: (() => void) | undefined
 const abortError = () => new DOMException('Cancelled', 'AbortError')
@@ -28,14 +30,22 @@ function fileIdentity(file: File) {
 function identity(descriptor: ReadingFile) {
   if (descriptor.dicomFiles?.length) return `dicom:${descriptor.dicomFiles.map(fileIdentity).join(',')}`
   if (descriptor.file) return fileIdentity(descriptor.file)
-  if (descriptor.url) return JSON.stringify([localUrl(descriptor.url), descriptor.content_id])
+  if (descriptor.url) {
+    const url = new URL(localUrl(descriptor.url))
+    const exam = url.pathname.match(/^\/api\/examinations\/(\d+)\//)?.[1]
+    const immutable = descriptor.content_id && /^[a-f0-9]{64}$/i.test(descriptor.content_id)
+    return JSON.stringify([cacheScope, immutable && exam ? exam : url.href, descriptor.content_id])
+  }
   throw new Error('缺少影像文件')
+}
+export function remoteViewKey(descriptor: ReadingFile) {
+  return cacheScope && descriptor.url && descriptor.content_id ? identity(descriptor) : ''
 }
 function acquire(descriptor: ReadingFile): ReadingFile {
   const id = identity(descriptor)
   let entry = entries.get(id)
   if (!entry || entry.removing) {
-    entry = { identity: id, key: `reading-${crypto.randomUUID()}`, count: 0, bytes: 0, stagedBytes: 0, indexBytes: 0, used: Date.now(), removing: false }
+    entry = { identity: id, key: descriptor.url && cacheScope && (descriptor.content_id || /[?&](?:v|revision)=/.test(descriptor.url)) ? `reading:${id}` : `reading-${crypto.randomUUID()}`, count: 0, bytes: 0, stagedBytes: 0, indexBytes: 0, used: Date.now(), removing: false }
     entries.set(id, entry); entriesByKey.set(entry.key, entry)
   }
   entry.count++; entry.used = Date.now()
@@ -102,7 +112,7 @@ function normalizeOptions(options: ReadingLoadOptions) {
 
 export interface ReadingSession {
   load(options: ReadingLoadOptions, signal: AbortSignal, progress?: (value: { loaded: number; total?: number }) => void): Promise<ReadingVolume>
-  dispose(): void
+  dispose(options?: { finishStaging?: boolean }): void
 }
 type Pending = {
   resolve(value: ReadingVolume): void; reject(error: Error): void; progress?: (value: { loaded: number; total?: number }) => void
@@ -112,7 +122,7 @@ type WorkerReply = { id?: number; idle?: boolean; cancelled?: boolean; volume?: 
   cacheKey?: string; progress?: { loaded: number; total?: number }; prepared?: { cacheKey: string; size: number }; indexed?: { cacheKey: string; size: number } }
 
 /** One worker lives across slice changes; superseding a request never kills shared gzip staging. */
-export function createReadingSession(source: VolumeRequest): ReadingSession {
+export function createReadingSession(source: VolumeRequest, settings: { cacheDecoded?: boolean } = {}): ReadingSession {
   const acquired: ReadingFile[] = []
   let request: VolumeRequest
   try {
@@ -218,7 +228,7 @@ export function createReadingSession(source: VolumeRequest): ReadingSession {
     const exactKey = normalized.previewSlice && normalized.mode === 'slice'
       ? decodedKey(request, { ...normalized, previewSlice: false }) : key
     runner.used = Date.now()
-    for (const candidate of exactKey === key ? [key] : [exactKey, key]) {
+    for (const candidate of settings.cacheDecoded === false ? [] : exactKey === key ? [key] : [exactKey, key]) {
       const cached = decoded.get(candidate)
       if (!cached) continue
       storeDecoded(decoded, candidate, cached, MAX_DECODED_BYTES)
@@ -227,7 +237,7 @@ export function createReadingSession(source: VolumeRequest): ReadingSession {
     const data = await decode(normalized, signal, progress)
     if (disposed || signal.aborted) throw abortError()
     const bytes = decodedBytes(data)
-    if (bytes <= MAX_DECODED_ITEM_BYTES && dependencies.every(dependency => entriesByKey.get(dependency)?.removing === false)) {
+    if (settings.cacheDecoded !== false && bytes <= MAX_DECODED_ITEM_BYTES && dependencies.every(dependency => entriesByKey.get(dependency)?.removing === false)) {
       const cacheKey = !data.preview ? exactKey : key
       storeDecoded(decoded, cacheKey, { dependencies, volume: cloneVolume(data), bytes }, MAX_DECODED_BYTES)
     }
@@ -235,8 +245,9 @@ export function createReadingSession(source: VolumeRequest): ReadingSession {
   }
   return {
     load,
-    dispose: () => {
+    dispose: (options) => {
       if (disposed) return
+      if (options?.finishStaging === false) { stop(); return }
       disposed = true; runner.background = true; runner.used = Date.now()
       for (const [id, item] of pending) if (!item.aborted) {
         item.aborted = true; item.cleanup(); worker?.postMessage({ cancel: id }); item.reject(abortError())
@@ -254,18 +265,19 @@ export function createReadingSession(source: VolumeRequest): ReadingSession {
 }
 
 /** Restore the workstation's download-once path and keep subsequent slice I/O local. */
-export function createStagedReadingSession(source: VolumeRequest): ReadingSession {
-  if (!navigator.storage?.getDirectory || typeof DecompressionStream !== 'function') return createReadingSession(source)
+export function createStagedReadingSession(source: VolumeRequest, settings: { cacheDecoded?: boolean } = {}): ReadingSession {
+  if (!navigator.storage?.getDirectory || typeof DecompressionStream !== 'function') return createReadingSession(source, settings)
   return createReadingSession({ image: { ...source.image, streamable: false },
-    masks: source.masks.map(mask => ({ ...mask, streamable: false })) })
+    masks: source.masks.map(mask => ({ ...mask, streamable: false })) }, settings)
 }
 
 /** Closing a source invalidates only its image/mask caches; selection changes keep them warm. */
-export async function releaseReadingSources(sources: VolumeRequest[]) {
+export async function releaseReadingSources(sources: VolumeRequest[], retained: VolumeRequest[] = []) {
+  const keep = new Set(retained.flatMap(source => [source.image, ...source.masks]).map(identity))
   if (sources.some(source => source.image.dicomFiles?.length)) clearDicomFrames?.()
   const targets = new Set<Entry>()
   for (const source of sources) for (const descriptor of [source.image, ...source.masks]) {
-    try { const entry = entries.get(identity(descriptor)); if (entry) targets.add(entry) } catch { /* Missing descriptors have no cached data. */ }
+    try { const id = identity(descriptor); const entry = entries.get(id); if (entry && !keep.has(id)) targets.add(entry) } catch { /* Missing descriptors have no cached data. */ }
   }
   const keys = new Set([...targets].map(entry => entry.key))
   // Stop writers before deleting their directory, including workers queued for the budget lock.

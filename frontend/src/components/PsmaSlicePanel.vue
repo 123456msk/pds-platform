@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
+import type { GlandBounds } from '../api/psmaRegion'
 import { ZoomIn, ZoomOut } from '@element-plus/icons-vue'
 import { psmaSliceLabel, type psmaPlaneOrientation } from '../utils/reading/psmaPresentation'
 
@@ -9,6 +10,10 @@ const props = defineProps<{
   slices: number[]
   slice?: number | null
   displayedSlice?: number | null
+  bounds?: GlandBounds
+  local?: boolean
+  width?: number
+  height?: number
   aspect: number
   loading?: boolean
   error?: string
@@ -25,6 +30,31 @@ const zoomIndex = ref(0)
 const zoom = computed(() => zoomLevels[zoomIndex.value])
 const scroller = ref<HTMLDivElement>()
 const position = computed(() => Math.max(0, props.slices.indexOf(props.slice ?? -1)))
+const crop = computed(() => {
+  const {width, height, bounds} = props
+  if (!props.local || !bounds || !width || !height) return
+  const extent = ([first,last]: number[], limit: number) => {
+    const padding = Math.max(2, Math.ceil((last - first + 1) * .18))
+    const start = Math.max(0, first - padding)
+    return {start, size: Math.min(limit, last + padding + 1) - start}
+  }
+  return {x: extent(bounds[0], width), y: extent(bounds[1], height)}
+})
+const cropAspect = computed(() => crop.value && props.width && props.height
+  ? props.aspect * crop.value.x.size / props.width * props.height / crop.value.y.size : props.aspect)
+const contentStyle = computed(() => {
+  const box = crop.value
+  if (!box) return {}
+  return {left: `${-100 * box.x.start / box.x.size}%`, top: `${-100 * box.y.start / box.y.size}%`,
+    width: `${100 * props.width! / box.x.size}%`, height: `${100 * props.height! / box.y.size}%`}
+})
+const interval = computed(() => {
+  if (!props.bounds) return
+  const [first, last] = props.bounds[2].map(slice => props.slices.indexOf(slice))
+  if (first < 0 || last < first) return
+  const range = Math.max(1, props.slices.length - 1)
+  return {first, last, style: { left: `${100 * first / range}%`, width: `${100 * (last-first) / range}%` }}
+})
 const layer = computed(() => psmaSliceLabel(props.slices, props.displayedSlice) ?? '—')
 const requestedLayer = computed(() => psmaSliceLabel(props.slices, props.slice))
 
@@ -75,7 +105,7 @@ async function setZoom(index: number) {
 
 watch(() => props.markers.find(marker => marker.id === props.selectedId), marker => {
   const viewport = scroller.value
-  const image = viewport?.querySelector<HTMLElement>('.plane-frame')
+  const image = viewport?.querySelector<HTMLElement>('.plane-content')
   if (!marker || zoom.value === 1 || !viewport || !image) return
   const imageRect = image.getBoundingClientRect(), viewportRect = viewport.getBoundingClientRect()
   viewport.scrollLeft += imageRect.left - viewportRect.left + imageRect.width * marker.left / 100 - viewport.clientWidth / 2
@@ -99,16 +129,15 @@ watch(() => props.markers.find(marker => marker.id === props.selectedId), marker
       tabindex="0"
       :aria-label="`${title} 影像，可使用方向键切换层面`"
       :aria-busy="loading"
-      :style="{ '--aspect': aspect, '--zoom': zoom }"
+      :style="{ '--aspect': cropAspect, '--zoom': zoom }"
       @keydown="onKeydown"
       @wheel="onWheel"
     >
       <div v-if="displayedSlice != null" class="plane-stage">
-        <div class="plane-frame" role="img" :aria-label="`${title} ${layer}`" @click="onImageClick">
+        <div class="plane-frame" role="img" :aria-label="`${title} ${layer}`">
+          <div class="plane-content" :style="contentStyle" @click="onImageClick">
           <slot />
-          <template v-if="orientation">
-            <span v-for="edge in (['left', 'right', 'top', 'bottom'] as const)" :key="edge" class="orientation-marker" :class="`orientation-${edge}`">{{ orientation[edge] }}</span>
-          </template>
+
           <span v-if="crosshair" class="mapped-crosshair" :style="{ left: `${crosshair.left}%`, top: `${crosshair.top}%` }" aria-hidden="true" />
           <span
             v-for="marker in markers"
@@ -118,12 +147,17 @@ watch(() => props.markers.find(marker => marker.id === props.selectedId), marker
             :style="{ left: `${marker.left}%`, top: `${marker.top}%` }"
             :title="`靶点 ${marker.id}`"
           >{{ marker.id }}</span>
+          </div>
+          <template v-if="orientation">
+            <span v-for="edge in (['left', 'right', 'top', 'bottom'] as const)" :key="edge" class="orientation-marker" :class="`orientation-${edge}`">{{ orientation[edge] }}</span>
+          </template>
         </div>
       </div>
       <div v-else class="plane-placeholder" role="status">{{ loading ? '正在读取影像' : unavailable || '暂无影像' }}</div>
     </div>
     <div v-if="slices.length" class="slice-controls">
       <ElButton size="small" :disabled="position === 0" :aria-label="`${title} 上一层`" @click="selectPosition(position - 1)">‹</ElButton>
+      <div class="range-track"><i v-if="interval" :style="interval.style" />
       <input
         type="range"
         :aria-label="`${title} 层面`"
@@ -132,16 +166,14 @@ watch(() => props.markers.find(marker => marker.id === props.selectedId), marker
         :value="position"
         :disabled="slices.length === 1"
         @input="selectPosition(Number(($event.target as HTMLInputElement).value))"
-      >
+      ></div>
       <ElButton size="small" :disabled="position >= slices.length - 1" :aria-label="`${title} 下一层`" @click="selectPosition(position + 1)">›</ElButton>
       <span>{{ layer }}</span>
     </div>
-    <div v-if="error || (loading && displayedSlice != null)" class="load-state" role="status">
-      <template v-if="error">
-        <span>{{ error }}</span>
-        <ElButton link type="primary" @click="emit('retry')">重新加载</ElButton>
-      </template>
-      <span v-else>{{ requestedLayer ? `正在读取 ${requestedLayer}` : '正在读取影像' }}</span>
+    <button v-if="interval" class="gland-range" @click="selectPosition(Math.round((interval.first+interval.last)/2))">前列腺范围 · 第 {{ interval.first+1 }}–{{ interval.last+1 }} 层</button>
+    <div v-if="error" class="load-state" role="alert">
+      <span>{{ error }}</span>
+      <ElButton link type="primary" @click="emit('retry')">重新加载</ElButton>
     </div>
   </section>
 </template>
@@ -158,7 +190,7 @@ watch(() => props.markers.find(marker => marker.id === props.selectedId), marker
 .plane-viewport { container-type: size; overflow: auto; height: clamp(245px, 56dvh, 680px); background: #090f18; color: #b0c1d5; }
 .plane-viewport:focus-visible { outline: 2px solid #3486cf; outline-offset: -2px; }
 .plane-stage { display: grid; min-width: 100%; min-height: 100%; width: max-content; place-items: center; }
-.plane-frame { position: relative; width: calc(var(--zoom) * min(100cqw, 100cqh * var(--aspect))); aspect-ratio: var(--aspect); }
+.range-track{position:relative;display:flex;align-items:center;flex:1}.range-track i{position:absolute;bottom:0;height:3px;min-width:3px;background:#23ada1;pointer-events:none}.range-track input{width:100%}.gland-range{margin:0 10px 8px;background:none;border:0;color:#21746d;cursor:pointer}.plane-content{position:absolute;inset:0}.plane-frame { overflow:hidden;position: relative; width: calc(var(--zoom) * min(100cqw, 100cqh * var(--aspect))); aspect-ratio: var(--aspect); }
 .plane-frame :slotted(canvas) { position: absolute; inset: 0; display: block; width: 100%; height: 100%; image-rendering: pixelated; }
 .plane-placeholder { display: grid; height: 100%; place-items: center; }
 .orientation-marker { position: absolute; z-index: 2; padding: 1px 4px; border-radius: 3px; background: #090f18c9; color: #fff; font-size: 11px; font-weight: 700; pointer-events: none; }

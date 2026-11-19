@@ -28,9 +28,6 @@ const regionNotice = computed(() => {
   if (!value) return ''
   const messages: string[] = []
   if (value.manual_mask_revision) messages.push('当前使用医生修订后的前列腺轮廓。')
-  if (value.coverage_fraction !== undefined && value.coverage_fraction < .999) {
-    messages.push(`PET 有效映射覆盖前列腺轮廓的 ${(value.coverage_fraction * 100).toFixed(1)}%。`)
-  }
   return messages.join(' ')
 })
 const targetsRunning = computed(() => result.value?.targets_status === 'running'
@@ -46,12 +43,13 @@ const originalReading = computed(() => {
     ...(mri && pet ? { seriesIds: `${mri},${pet}`, source: `series-${mri}`, layout: 'compare' } : {}),
   } }
 })
-const { metadata, frame, requestedSlice, busy: imageBusy, error: imageError, errorStatus, setSlice, retry,
+const { metadata, preparing, preparationStage, preparedBytes, frame, requestedSlice, busy: imageBusy, error: imageError, errorStatus, setSlice, retry,
   petFrame, requestedPetSlice, petBusy, petError, setPetSlice, retryPet } = usePsmaRegion(
   () => source.value, () => readerOpen.value,
 )
 
 function clearPoll() { if (pollTimer) clearTimeout(pollTimer); pollTimer = undefined }
+let openedTarget = ''
 function accept(value: HotspotResult) {
   const changed = value.revision !== result.value?.revision
   const previous = result.value
@@ -62,6 +60,12 @@ function accept(value: HotspotResult) {
   }
   if (previous && ready.value && (changed || previous.status !== 'succeeded')) notifyStatisticsUpdated()
   if (!ready.value) readerOpen.value = false
+  const target = typeof route.query.target === 'string' ? route.query.target : ''
+  if (target && ready.value && openedTarget !== target && targets.value.some(item => item.id === target)
+      && (!route.query.heatmap || route.query.heatmap === (value.review_revision || value.revision))) {
+    openedTarget = target
+    readerOpen.value = true
+  }
 }
 function poll() {
   clearPoll()
@@ -174,6 +178,10 @@ onBeforeUnmount(() => {
     <PsmaRegionViewer
       v-if="readerOpen && source.revision"
       :key="source.revision"
+      :preparing="preparing"
+      :preparation-stage="preparationStage"
+      :prepared-bytes="preparedBytes"
+      :initial-target="String(route.query.target || '')"
       :metadata="metadata"
       :frame="frame"
       :slice="requestedSlice"

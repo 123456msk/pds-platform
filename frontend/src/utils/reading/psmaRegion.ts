@@ -30,8 +30,8 @@ interface RegionCache {
 }
 
 const sessionEpoch = ref(0)
-const mriCacheLimit = 96 * 1024 * 1024
-const petCacheLimit = 48 * 1024 * 1024
+const mriCacheLimit = 32 * 1024 * 1024
+const petCacheLimit = 24 * 1024 * 1024
 let cache: RegionCache | undefined
 
 function planeCache<Frame>(): PlaneCache<Frame> {
@@ -77,12 +77,12 @@ function applyMetadata(entry: RegionCache, metadata: PsmaRegionMetadata) {
   if (previous) {
     const mriLayout = (value: PsmaRegionMetadata) => JSON.stringify([
       value.mri_content_revision, value.mri_full_fov, value.mri_overlay_available,
-      value.width, value.height, value.slices, value.crop_origin, value.mri_overlay_offset,
+      value.width, value.height, value.slices, value.crop_origin, value.mri_overlay_offset, value.local_volumes?.mask, value.local_volumes?.mapped, value.local_volumes?.support,
     ])
     if (mriLayout(previous) !== mriLayout(metadata)) entry.mri = planeCache()
     const petLayout = (value: PsmaRegionMetadata) => {
       const pet = value.native_pet
-      return JSON.stringify([value.pet_full_fov, pet?.content_revision, pet?.width, pet?.height, pet?.slices])
+      return JSON.stringify([value.pet_full_fov, pet?.content_revision, pet?.width, pet?.height, pet?.slices, value.local_volumes?.['pet-mask']])
     }
     if (petLayout(previous) !== petLayout(metadata)) entry.pet = planeCache()
   }
@@ -173,7 +173,7 @@ function usePlaneStack<Frame extends { slice: number }>(sizeOf: (frame: Frame) =
       })
     }
     if (immediate || entry.pending.has(slice)) load()
-    else foregroundTimer = setTimeout(load, 35)
+    else foregroundTimer = setTimeout(load, 0)
   }
 
   function initialize(entry: PlaneCache<Frame>, slices: number[], defaultSlice: number,
@@ -197,7 +197,8 @@ function usePlaneStack<Frame extends { slice: number }>(sizeOf: (frame: Frame) =
 
 export function usePsmaRegion(source: () => RegionContext | undefined, active: () => boolean) {
   const metadata = shallowRef<PsmaRegionMetadata>()
-  const opening = ref(false)
+  const opening = ref(false), preparedBytes = ref(0)
+  const preparationStage = ref<'metadata' | 'images' | 'slices'>('metadata')
   const openError = ref('')
   const errorStatus = ref(0)
   let generation = 0
@@ -205,7 +206,7 @@ export function usePsmaRegion(source: () => RegionContext | undefined, active: (
   let legacyReader: LegacyPsmaReader | undefined
   const mri = usePlaneStack<PsmaRegionFrame>(frame =>
     frame.mri.byteLength + frame.pet.byteLength + frame.mask.byteLength + frame.support.byteLength, mriCacheLimit, invalidate)
-  const pet = usePlaneStack<PsmaPetFrame>(frame => frame.pixels.byteLength, petCacheLimit, invalidate)
+  const pet = usePlaneStack<PsmaPetFrame>(frame => frame.pixels.byteLength + (frame.mask?.byteLength ?? 0), petCacheLimit, invalidate)
 
   function clearView() {
     generation++
@@ -239,11 +240,14 @@ export function usePsmaRegion(source: () => RegionContext | undefined, active: (
     const controller = new AbortController()
     metadataRequest = controller
     opening.value = true
+    preparedBytes.value = 0
+    preparationStage.value = 'metadata'
     openError.value = ''
     errorStatus.value = 0
     try {
       let info = await loadPsmaRegionMetadata(examinationId, revision, controller.signal)
       if (started !== generation) return
+      preparationStage.value = 'images'
       const legacy = source()?.legacy?.()
       if (info.legacy_region && legacy?.source_job_id) {
         const { prepareLegacyPsmaReader } = await import('./psmaLegacy')
@@ -253,6 +257,18 @@ export function usePsmaRegion(source: () => RegionContext | undefined, active: (
         legacyReader = recovered
         info = recovered.metadata
       }
+      if (info.local_volumes && typeof navigator.storage?.getDirectory === 'function' && typeof DecompressionStream === 'function') {
+        const { stagePsmaVolumes } = await import('./psmaLocal')
+        if (started !== generation) return
+        const local = await stagePsmaVolumes(examinationId, info, controller.signal, bytes => {
+          if (started === generation) preparedBytes.value = bytes
+        })
+        if (started !== generation) { local.dispose(); return }
+        legacyReader = local
+      } else if (info.local_volumes) {
+        info = { ...info, local_volumes: undefined }
+      }
+      preparationStage.value = 'slices'
       applyMetadata(region, info)
       metadata.value = info
       mri.initialize(region.mri, info.slices, info.default_slice, legacyReader?.mri
@@ -297,11 +313,21 @@ export function usePsmaRegion(source: () => RegionContext | undefined, active: (
     if (opened && exam !== undefined && revision) void open(exam, revision)
   }, { immediate: true, flush: 'sync' })
   watch(sessionEpoch, clearView, { flush: 'sync' })
-  onScopeDispose(clearView)
+  onScopeDispose(() => {
+    clearView()
+    // Keep the last navigation position, releasing patient pixels on route exit.
+    if (cache) for (const stack of [cache.mri, cache.pet]) {
+      stack.frames.clear()
+      stack.bytes = 0
+    }
+  })
 
+  const preparing = computed(() => opening.value || (active() && !!metadata.value
+    && !openError.value && !mri.error.value && !pet.error.value
+    && (!mri.frame.value || (metadata.value.pet_full_fov && !!metadata.value.native_pet && !pet.frame.value))))
   const busy = computed(() => opening.value || mri.busy.value)
   const error = computed(() => openError.value || mri.error.value)
-  return { metadata, frame: mri.frame, requestedSlice: mri.requestedSlice, busy, error, errorStatus, setSlice: mri.setSlice, retry,
+  return { metadata, opening, preparing, preparationStage, preparedBytes, frame: mri.frame, requestedSlice: mri.requestedSlice, busy, error, errorStatus, setSlice: mri.setSlice, retry,
     petFrame: pet.frame, requestedPetSlice: pet.requestedSlice, petBusy: pet.busy, petError: pet.error,
     setPetSlice: pet.setSlice, retryPet }
 }

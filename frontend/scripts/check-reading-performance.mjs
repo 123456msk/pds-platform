@@ -62,10 +62,12 @@ const cachedVolume = {
   pixels: new Int16Array([1, 2, 3, 4]), labels: new Uint8Array([1, 0, 0, 0]), maskLayers: [{ id: 'mask', pixels: new Uint8Array([1, 0, 0, 0]) }],
 }
 const loaderCalls = []
+let terminatedWorkers = 0
 class CacheWorker {
   postMessage(message) {
     if (!message.id) return
     loaderCalls.push(message)
+    if (message.request.image.url?.endsWith('/pending')) return
     const volume = { ...cachedVolume, sliceIndex: message.options.sliceIndex ?? 0, frameIndex: message.options.frameIndex }
     if (message.options.previewSlice && message.options.sliceIndex === 3) volume.preview = { strides: [2, 2, 1] }
     queueMicrotask(() => {
@@ -78,7 +80,7 @@ class CacheWorker {
       this.onmessage({ data: { idle: true } })
     })
   }
-  terminate() {}
+  terminate() { terminatedWorkers++ }
 }
 const loaderContext = vm.createContext({
   window: { location: { origin: 'https://localhost' }, setTimeout, clearTimeout }, navigator: {}, crypto, Worker: CacheWorker, DOMException, DecompressionStream,
@@ -97,6 +99,24 @@ const third = await session.load({ mode: 'slice' }, new AbortController().signal
 assert.deepEqual(Array.from(third.pixels), [1, 2, 3, 4]); assert.equal(third.labels[0], 1); assert.equal(third.maskLayers[0].pixels[0], 1)
 session.dispose()
 console.log('PASS: session cache reuses read-only intensities; edits and transferred mask buffers leave cached masks intact.')
+
+{
+  const { createReadingSession } = loaderContext.loaderModule
+  const source = { image: { url: '/api/isolated' }, masks: [] }
+  const reader = createReadingSession(source, { cacheDecoded: false })
+  const before = loaderCalls.length
+  await reader.load({ mode: 'slice' }, new AbortController().signal)
+  await reader.load({ mode: 'slice' }, new AbortController().signal)
+  assert.equal(loaderCalls.length, before + 2, 'PSMA owns its frame cache without keeping a duplicate global copy')
+  reader.dispose({ finishStaging: false })
+  const pending = createReadingSession({ image: { url: '/api/pending' }, masks: [] })
+  const result = pending.load({ mode: 'slice' }, new AbortController().signal)
+  const rejected = assert.rejects(result, { name: 'AbortError' })
+  const previous = terminatedWorkers
+  pending.dispose({ finishStaging: false })
+  await rejected
+  assert.equal(terminatedWorkers, previous + 1, 'leaving PSMA stops an in-flight worker immediately')
+}
 
 {
   const signal = new AbortController().signal, { createReadingSession } = loaderContext.loaderModule
@@ -215,7 +235,37 @@ async function decode(image, axis, slice, frame, masks = []) {
     context.self.onmessage({ data: { id, request: { image: { file: image.file, cacheKey: image.key ??= `test-${id}` }, masks }, options: { mode: 'slice', sliceAxis: axis, sliceIndex: slice, frameIndex: frame, maxPixelBytes: 16 * 1024 * 1024 } } })
   })
 }
-let verified = 0
+  // A whole-body PET header with 639 planes must still read only requested planes.
+  // Generate pixels on demand so the fixture itself never allocates a whole study.
+  {
+    const shape = [512, 512, 639], planeBytes = shape[0] * shape[1] * 4
+    const header = await makeNifti(specifications[2], true, [1, 1, 1], 1, 1.5, -7).file.slice(0, 352).arrayBuffer()
+    const headerView = new DataView(header)
+    shape.forEach((value, axis) => headerView.setInt16(42 + axis * 2, value, true))
+    let pixelReads = 0
+    const file = { size: 352 + planeBytes * shape[2], slice(start, end) {
+      return { async arrayBuffer() {
+        const buffer = new ArrayBuffer(end - start)
+        if (start < 352) {
+          new Uint8Array(buffer).set(new Uint8Array(header, start, Math.min(end, 352) - start))
+        } else {
+          pixelReads += end - start
+          new Int32Array(buffer).fill(19)
+        }
+        return buffer
+      } }
+    } }
+    const started = performance.now()
+    for (let slice = 500; slice < 520; slice++) {
+      const result = await decode({ file }, 2, slice, 0)
+      assert.equal(result.pixels.length, 512 * 512)
+      assert.equal(result.pixels[0], 21.5)
+      assert.equal(result.pixels.at(-1), 21.5)
+    }
+    assert.equal(pixelReads, 20 * planeBytes)
+    console.log(`PASS: scaled 512x512x639 PET, 20 native planes decode in ${(performance.now()-started).toFixed(1)} ms; reads exactly 20 MiB with no whole-study allocation.`)
+  }
+  let verified = 0
 for (const indexed of [false, true]) {
   const root = new MemoryDirectory()
   storage.getDirectory = indexed ? async () => root : undefined

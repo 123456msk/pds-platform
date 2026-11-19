@@ -4,6 +4,10 @@ PDS 提供患者与检查管理、MRI / CT / PSMA PET 影像导入、阅片和 M
 
 前端使用 Vue 3、TypeScript、Vite 和 Element Plus；后端使用 FastAPI、SQLAlchemy 和 Alembic；数据存储使用 MySQL，影像导入与 AI 分析通过 Celery + Redis 执行。
 
+## 模型权重
+
+默认分割与预测模型位于 `backend/artifacts/models/`。首次克隆后，在仓库根目录执行 `git lfs install` 和 `git lfs pull`，下载模型权重。也可通过 `PDS_MODEL_ROOT` 指向兼容模型目录，目录和文件名需满足 `backend/app/modules/analysis/providers.py` 的登记规则。缺少依赖或权重时，分析工作流会报告缺失项。
+
 ## 主要功能
 
 - **账号与病例**：管理员和医生账号、患者与检查管理、病例包导入导出、CSV 批量导入。
@@ -144,7 +148,7 @@ Set-Location backend
 
 ### 4. 准备模型并启动
 
-默认分割与预测模型位于 `backend/artifacts/models/`。首次克隆后，在仓库根目录执行 `git lfs install` 和 `git lfs pull`，下载模型权重。也可通过 `PDS_MODEL_ROOT` 指向兼容模型目录，目录和文件名需满足 `backend/app/modules/analysis/providers.py` 的登记规则。缺少依赖或权重时，分析工作流会报告缺失项。
+AI 权重不随源码分发。将兼容模型放入 `backend/artifacts/models/`，或通过 `PDS_MODEL_ROOT` 指定位置，目录和文件名需满足 `backend/app/modules/analysis/providers.py` 的登记规则。缺少依赖或权重时，分析工作流会报告缺失项。
 
 完成初始化后，按“本地启动”分别启动后端、前端。
 

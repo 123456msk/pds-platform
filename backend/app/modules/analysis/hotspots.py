@@ -14,7 +14,7 @@ import numpy as np
 import SimpleITK as sitk
 from PIL import Image
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from nibabel.filebasedimages import ImageFileError
 from pydantic import BaseModel, Field
 from sqlalchemy import select
@@ -34,9 +34,9 @@ clinical = require_roles('doctor', 'admin')
 NOTICE = '颜色表示 PET 摄取强弱。热力图叠加在 T2WI 前列腺轮廓内，供医生阅片参考。'
 
 
-def source_job(db, exam):
+def source_job(db, exam, chain=None):
     from .workflow import current_jobs
-    job = current_jobs(db, exam)[0].get('alignment')
+    job = (chain if chain is not None else current_jobs(db, exam)[0]).get('alignment')
     return job if job and job.status == 'succeeded' and job.result.get('review_status') == 'confirmed' else None
 
 
@@ -61,9 +61,9 @@ def _root(job):
     return storage.absolute_path(job.volume_id, job.output_path)
 
 
-def result_current(db, exam, require_confirmed=False):
+def result_current(db, exam, require_confirmed=False, chain=None):
     value = deepcopy((exam.workflow or {}).get('hotspots') or {})
-    job = source_job(db, exam)
+    job = source_job(db, exam, chain) if chain is not None else source_job(db, exam)
     if not value or not job or value.get('source_job_id') != job.id:
         return None
     if value.get('status') != 'succeeded' or (require_confirmed and not value.get('confirmed_at')):
@@ -455,8 +455,18 @@ def _regional_volume(eid, revision, db):
         artifacts = {item['path']: item.get('sha256') for item in job.result.get('artifacts', [])}
         mri_path, mri_digest = _original_regional_source(job, root, 't2w', artifacts)
         pet_path, pet_digest = _original_regional_source(job, root, 'pet', artifacts)
+        pet_item = next((item for item in job.result.get('alignment', []) if item.get('kind') == 'pet'), {})
+        relative = (pet_item.get('masks') or {}).get('wg')
+        mask_digest = (value.get('source_hashes') or {}).get(relative)
+        mask_path = None
+        if relative and mask_digest and artifacts.get(relative) == mask_digest:
+            try:
+                mask_path = _inside(root, relative)
+            except ValueError:
+                pass  # The original images remain readable when the optional PET contour is missing.
         return load_regional_volume(paths, value, pet_path, pet_digest,
-                                    mri_path=mri_path, mri_digest=mri_digest, pet_full_fov=pet_path is not None)
+                                    mri_path=mri_path, mri_digest=mri_digest, pet_full_fov=pet_path is not None,
+                                    pet_mask_path=mask_path, pet_mask_digest=mask_digest)
     except (ImageFileError, OSError, RuntimeError, ValueError):
         raise HTTPException(409, '当前热力图的区域影像不可读取，请刷新后重试') from None
 
@@ -465,6 +475,15 @@ def _regional_volume(eid, revision, db):
 def regional_metadata(eid: int, revision: str = Query(..., max_length=64), user=Depends(clinical), db=Depends(db_session)):
     volume = _regional_volume(eid, revision, db)
     return JSONResponse(volume.metadata, headers={'Cache-Control': 'private, no-store'})
+
+
+@router.get('/examinations/{eid}/hotspots/regional/volumes/{role}')
+def regional_file(eid: int, role: str, revision: str = Query(..., max_length=64), user=Depends(clinical), db=Depends(db_session)):
+    volume = _regional_volume(eid, revision, db)
+    path = (volume.files or {}).get(role)
+    if path is None:
+        raise HTTPException(404, '缺少本次分析对应的影像')
+    return FileResponse(path, media_type='application/octet-stream', headers={'Cache-Control': 'private, no-store'})
 
 
 @router.get('/examinations/{eid}/hotspots/regional/{index}')
@@ -481,13 +500,13 @@ def regional_plane(eid: int, index: int, revision: str = Query(..., max_length=6
 
 
 @router.get('/examinations/{eid}/hotspots/regional/pet/{index}')
-def regional_pet_plane(eid: int, index: int, revision: str = Query(..., max_length=64), user=Depends(clinical), db=Depends(db_session)):
+def regional_pet_plane(eid: int, index: int, revision: str = Query(..., max_length=64), user=Depends(clinical), db=Depends(db_session), contour: bool = False):
     """The original, uncropped native grid PET plane as row-major float64 LE."""
     volume = _regional_volume(eid, revision, db)
     if volume.metadata['native_pet'] is None:
         raise HTTPException(422, '未找到本次分析对应的完整原始 PET')
     try:
-        payload = volume.pet_plane(index)
+        payload = volume.pet_plane(index, contour)
     except (ImageFileError, OSError, RuntimeError, ValueError):
         raise HTTPException(422, '当前 PET 切片不可读取，请刷新后重试') from None
     if payload is None:

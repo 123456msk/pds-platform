@@ -1,6 +1,5 @@
 """Analysis submission, input snapshots and immutable source verification."""
 from pathlib import Path
-import shutil
 import nibabel as nib
 from fastapi import HTTPException
 from sqlalchemy import func, select
@@ -8,7 +7,7 @@ from sqlalchemy.orm import Session
 from app.core import storage
 from app.models import AnalysisJob, Examination, ImagingSeries, ImagingStudy, ImportJob, Patient
 from app.modules.imaging.storage import model_input_metadata, public_metadata
-from .artifacts import sha256, cached_sha256, write_json
+from .artifacts import VerifiedArtifacts, cached_sha256, copy_with_digest, current_cached_digest, write_json
 from .contracts import AnalysisError, PipelineContext, VolumeInput
 from .schemas import AnalysisInput
 
@@ -74,7 +73,9 @@ def snapshot_inputs(db: Session, exam: Examination, payload: AnalysisInput) -> d
     return result
 
 
-def materialize(snapshot: dict, root: Path, model_root: Path, checkpoint, timeout: int) -> PipelineContext:
+def materialize(snapshot: dict, root: Path, model_root: Path, checkpoint, timeout: int,
+                *, verified_artifacts: VerifiedArtifacts | None = None) -> PipelineContext:
+    verified = {} if verified_artifacts is None else verified_artifacts
     volumes = {}
     for kind, value in snapshot['series'].items():
         checkpoint()
@@ -83,12 +84,17 @@ def materialize(snapshot: dict, root: Path, model_root: Path, checkpoint, timeou
             raise AnalysisError(f'{kind.upper()} 输入已不存在')
         image = root / 'inputs' / f'{kind}.nii.gz'
         image.parent.mkdir(parents=True, exist_ok=True)
-        # A verified parent already contains the exact immutable input. Avoid
-        # copying it a second time; still hash the task-owned bytes below.
-        if not image.is_file():
-            shutil.copy2(source, image)
-        if sha256(image) != value['sha256']:
-            raise AnalysisError(f'{kind.upper()} 影像已发生变化，请重新核查后提交')
+        # A parent copy has already been checked against the parent's manifest.
+        # Compare that same digest with this task's input snapshot.
+        try:
+            if not image.is_file():
+                verified[image.resolve()] = copy_with_digest(source, image, value['sha256'], checkpoint)
+            else:
+                checksum = current_cached_digest(image, verified) or cached_sha256(image)
+                if checksum != value['sha256']:
+                    raise ValueError('影像摘要与任务快照不一致')
+        except (OSError, ValueError) as error:
+            raise AnalysisError(f'{kind.upper()} 影像已发生变化，请重新核查后提交') from error
         # Immutable byte-for-byte copy of the exact standard volume the viewer
         # sees. Model-specific tensor preparation belongs to its provider.
         header_image = nib.load(str(image))
@@ -100,11 +106,11 @@ def materialize(snapshot: dict, root: Path, model_root: Path, checkpoint, timeou
         if descriptor.get('canonical_orientation') != 'LPI' or not (int(qcode) and int(scode)) or not np.allclose(qform, sform, atol=1e-4, rtol=0):
             raise AnalysisError('模型输入不是统一方向的标准影像，请重新准备影像')
         archive = storage.absolute_path(value['volume_id'], value['archive_path']) if value['archive_path'] else None
-        if archive and (not archive.is_file() or sha256(archive) != value['archive_sha256']):
+        if archive and (not archive.is_file() or cached_sha256(archive) != value['archive_sha256']):
             raise AnalysisError(f'{kind.upper()} 原始归档已发生变化')
         volumes[kind] = VolumeInput(value['series_id'], kind, image, archive, value)
     write_json(root / 'input.json', snapshot)
-    return PipelineContext(root, volumes, snapshot, model_root, checkpoint, timeout)
+    return PipelineContext(root, volumes, snapshot, model_root, checkpoint, timeout, verified_artifacts=verified)
 
 
 def available_inputs(db: Session, examination_id: int) -> list[dict]:

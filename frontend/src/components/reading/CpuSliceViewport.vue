@@ -4,7 +4,7 @@
       @contextmenu.prevent @pointerdown="pointerDown" @pointermove="pointerMove" @pointerup="pointerUp"
       @pointercancel="pointerCancel" @lostpointercapture="pointerCancel" @pointerleave="pointerLeave" @wheel.prevent="wheel" />
     <template v-if="volume && geometry">
-      <div class="plane-title"><span class="plane-name">{{ geometry.title }}</span><input class="plane-position" type="range" min="0" :max="volume.originalDimensions[sliceAxis] - 1" :value="displaySlice" :aria-label="`${geometry.title}位置`" :aria-valuetext="positionText" @input="setDisplaySlice(Number(($event.target as HTMLInputElement).value))" /><span class="position-value">{{ positionText }}</span><button v-if="canMaximize" type="button" class="maximize-window" :aria-label="maximized ? '还原四窗口' : '放大当前窗口'" :title="maximized ? '还原四窗口' : '放大当前窗口'" @click="emit('toggleMaximize')">{{ maximized ? '⊡' : '⛶' }}</button></div>
+      <div class="plane-title"><span class="plane-name">{{ geometry.title }}</span><input class="plane-position" type="range" min="0" :max="volume.originalDimensions[sliceAxis] - 1" :value="requestedDisplaySlice" :aria-label="`${geometry.title}位置`" :aria-valuetext="`目标切片 ${requestedDisplaySlice + 1}`" @input="setDisplaySlice(Number(($event.target as HTMLInputElement).value))" /><span class="position-value">{{ positionText }}</span><button v-if="canMaximize" type="button" class="maximize-window" :aria-label="maximized ? '还原四窗口' : '放大当前窗口'" :title="maximized ? '还原四窗口' : '放大当前窗口'" @click="emit('toggleMaximize')">{{ maximized ? '⊡' : '⛶' }}</button></div>
       <span class="direction direction-top">{{ geometry.top }}</span><span class="direction direction-bottom">{{ geometry.bottom }}</span>
       <span class="direction direction-left">{{ geometry.left }}</span><span class="direction direction-right">{{ geometry.right }}</span>
     </template>
@@ -17,11 +17,11 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import type { ReadingSource } from '../../api/reading'
-import { createStagedReadingSession, type ReadingSession } from '../../utils/reading/loadVolume'
+import { remoteViewKey, createStagedReadingSession, type ReadingSession } from '../../utils/reading/loadVolume'
 import { rasterizeSlice, sliceGeometry } from '../../utils/reading/cpuSliceRenderer'
 import { getMaskDraft, LEGACY_MASK_ID, markSourceMasksSaved, sourceMaskChanges, sourceMaskDirty } from '../../utils/reading/maskDrafts'
 import { applyExternalEdits } from '../../utils/reading/externalMasks'
-import { ensureReadingCrosshair, getReadingCrosshair, getSliceViewState, setReadingCrosshair, setSliceViewState, sourceViewVersion, type ReadingCrosshair } from '../../utils/reading/readingViewState'
+import { ensureReadingCrosshair, getReadingCrosshair, getSliceViewState, setReadingCrosshair, setSliceViewState, sourceViewVersion, persistRemoteView, recoverRemoteView, type ReadingCrosshair } from '../../utils/reading/readingViewState'
 import type { ReadingPreview, ReadingProbe, ReadingVolume, VoxelChange } from '../../utils/reading/types'
 import { maskFileState, maskWorkingSource, branchMaskFileHistory, undoMaskFileOperation, redoMaskFileOperation } from '../../utils/reading/maskFiles'
 import { movingMaskIds, translateMask } from '../../utils/reading/maskTranslation'
@@ -80,7 +80,7 @@ const busy = ref(false), message = ref('请选择影像序列')
 const sliceIndex = ref(0), currentFrame = ref(0)
 const physicalPosition = computed(() => volume.value && props.orientationVerified ? slicePhysicalPosition(volume.value) : null)
 const reversed = computed(() => physicalPosition.value?.reversed ?? false)
-const displaySlice = computed(() => nativeToDisplay(sliceIndex.value, volume.value?.originalDimensions[props.sliceAxis] ?? 1, reversed.value))
+const requestedDisplaySlice = computed(() => nativeToDisplay(requestedSlice.value, volume.value?.originalDimensions[props.sliceAxis] ?? 1, reversed.value))
 const positionText = computed(() => physicalPosition.value ? `${physicalPosition.value.positionLabel}: ${physicalPosition.value.positionMm.toFixed(3)} mm` : `IJK: ${sliceIndex.value}`)
 const headToFootOrder = computed(() => props.orientationVerified && volume.value
   ? props.source?.image.geometry ? headToFootAxis(props.source.image.geometry) : sliceHeadToFootAxis(volume.value, props.sliceAxis) : undefined)
@@ -89,9 +89,10 @@ let session: ReadingSession | null = null, controller: AbortController | null = 
 let mounted = false, generation = 0, renderRequest = 0, sliceTimer = 0
 let probeRequest = 0, hoverPoint: [number, number] | null = null
 let usedDicomDecoder = false, currentSourceIsDicom = false
-let lastSourceId = ''
+let lastSourceId = '', persistedKey = ''
 let viewVersion = 0
-let requestedSlice = 0, requestedFrame = 0
+const requestedSlice = ref(0)
+let requestedFrame = 0
 let loadingSelection: { frame: number; slice?: number } | null = null
 let observer: ResizeObserver | null = null
 let raster: HTMLCanvasElement | null = null, rgba: ImageData | null = null, rasterDirty = false
@@ -224,7 +225,7 @@ async function updateMovePreview(){
 }
 function reloadMaskFiles(){
   if(!props.source||!volume.value)return
-  generation++;controller?.abort();session?.dispose();previewSession?.dispose();previewSession=null;previewData=null;previewVersion++;sliceCache.clear();session=createStagedReadingSession(maskWorkingSource(props.source));void loadDisplay(currentFrame.value,requestedSlice)
+  generation++;controller?.abort();session?.dispose();previewSession?.dispose();previewSession=null;previewData=null;previewVersion++;sliceCache.clear();session=createStagedReadingSession(maskWorkingSource(props.source));void loadDisplay(currentFrame.value,requestedSlice.value)
 }
 function rememberSlice(data: ReadingVolume) {
   const key = `${data.frameIndex}:${data.sliceIndex}`
@@ -251,7 +252,7 @@ async function loadDisplay(frame = 0, slice?: number, initial = false) {
   const currentController = controller, currentSession = session, source = props.source
   loadingSelection = { frame, slice }
   busy.value = true; emit('loading', true)
-  message.value = initial ? '正在建立本地切片索引 · 0 MB' : '正在加载所选切片…'
+  message.value = initial ? '正在准备本地切片索引…' : '正在加载所选切片…'
   pointerCancel()
   try {
     usedDicomDecoder ||= Boolean(source.image.dicomFiles?.length)
@@ -260,7 +261,7 @@ async function loadDisplay(frame = 0, slice?: number, initial = false) {
       sliceIndex: slice, maxPixelBytes: 16 * 1024 * 1024, maxTextureDimension: 4096 }, currentController.signal,
       progress => {
         if (serial !== generation || currentController.signal.aborted) return
-        message.value = `正在建立本地切片索引 · ${Math.round(progress.loaded / (1024 * 1024))} MB`
+        message.value = `已准备 ${(progress.loaded / (1024 * 1024)).toFixed(1)} MB · 正在读取切面`
         emit('progress', progress.loaded)
       })
     if (serial !== generation || currentController.signal.aborted) return
@@ -273,7 +274,7 @@ async function loadDisplay(frame = 0, slice?: number, initial = false) {
     }
     volume.value = data; currentFrame.value = data.frameIndex; sliceIndex.value = data.sliceIndex ?? 0; loadedFileRevision = fileState.value?.revision.value ?? 0
     if (initial) {
-      requestedSlice = ensureReadingCrosshair(source.id, data.originalDimensions)[props.sliceAxis]
+      requestedSlice.value = ensureReadingCrosshair(source.id, data.originalDimensions)[props.sliceAxis]
       requestedFrame = currentFrame.value
     }
     rememberSlice(data)
@@ -283,18 +284,22 @@ async function loadDisplay(frame = 0, slice?: number, initial = false) {
   } catch (error) {
     if (serial !== generation || (error instanceof DOMException && error.name === 'AbortError')) return
     message.value = error instanceof Error ? error.message : '影像加载失败'
-    if (volume.value) { requestedSlice = sliceIndex.value; requestedFrame = currentFrame.value; updateCrosshairAxis(sliceIndex.value); emitReady() }
+    if (volume.value) { requestedSlice.value = sliceIndex.value; requestedFrame = currentFrame.value; updateCrosshairAxis(sliceIndex.value); emitReady() }
     emit('error', message.value)
   } finally {
     if (serial === generation) {
       loadingSelection = null
       busy.value = false; emit('loading', false)
-      if (volume.value && (requestedSlice !== sliceIndex.value || requestedFrame !== currentFrame.value)) scheduleSelection()
+      if (volume.value && (requestedSlice.value !== sliceIndex.value || requestedFrame !== currentFrame.value)) scheduleSelection()
     }
   }
 }
-async function loadSource() {
+function saveNavigation() {
   rememberViewState()
+  if (volume.value && lastSourceId && viewVersion === sourceViewVersion(lastSourceId)) persistRemoteView(lastSourceId, persistedKey)
+}
+async function loadSource() {
+  saveNavigation()
   if(lastSourceId)maskFileState(lastSourceId).preview.value=null
   generation++; controller?.abort(); window.clearTimeout(sliceTimer); sliceTimer = 0; pointerUp()
   const nextSourceIsDicom = Boolean(props.source?.image.dicomFiles?.length)
@@ -303,9 +308,11 @@ async function loadSource() {
   session?.dispose(); session = null; previewSession?.dispose(); previewSession=null; previewData=null; previewVersion++; sliceCache.clear(); volume.value = null; rgba = null
   if (raster) { raster.width = 1; raster.height = 1 }
   if (canvas.value) { canvas.value.width = 1; canvas.value.height = 1 }
-  requestedSlice = 0; requestedFrame = 0; emit('changed', props.source ? sourceMaskDirty(props.source.id) : false)
+  requestedSlice.value = 0; requestedFrame = 0; emit('changed', props.source ? sourceMaskDirty(props.source.id) : false)
   hoverPoint = null
   lastSourceId = props.source?.id || ''
+  persistedKey = props.source ? remoteViewKey(props.source.image) : ''
+  recoverRemoteView(lastSourceId, persistedKey)
   viewVersion = sourceViewVersion(lastSourceId)
   if (!props.source) { busy.value = false; emit('loading', false); message.value = '请选择影像序列'; return }
   try {
@@ -317,8 +324,8 @@ async function loadSource() {
 }
 function setSlice(index: number) {
   if (!volume.value || !Number.isFinite(index)) return
-  requestedSlice = Math.max(0, Math.min(volume.value.originalDimensions[props.sliceAxis] - 1, Math.round(index)))
-  updateCrosshairAxis(requestedSlice)
+  requestedSlice.value = Math.max(0, Math.min(volume.value.originalDimensions[props.sliceAxis] - 1, Math.round(index)))
+  updateCrosshairAxis(requestedSlice.value)
   scheduleSelection()
 }
 function updateCrosshairAxis(index: number) {
@@ -329,16 +336,16 @@ function updateCrosshairAxis(index: number) {
 function getCrosshair(): ReadingCrosshair | null { return crosshair.value ? [...crosshair.value] : null }
 function setCrosshair(point: ReadingCrosshair) { if (props.source && volume.value) { ensureReadingCrosshair(props.source.id, volume.value.originalDimensions); setReadingCrosshair(props.source.id, point) } }
 function scheduleSelection() {
-  if (busy.value && loadingSelection && (requestedFrame !== loadingSelection.frame || requestedSlice !== loadingSelection.slice)) {
+  if (busy.value && loadingSelection && (requestedFrame !== loadingSelection.frame || requestedSlice.value !== loadingSelection.slice)) {
     // Abort the old network response immediately; stale layers never replace the
     // user's latest selection, even if a server finishes after cancellation.
     controller?.abort(); generation++; loadingSelection = null; busy.value = false; emit('loading', false)
   }
   if (busy.value || sliceTimer) return
-  if (requestedFrame === currentFrame.value && requestedSlice === sliceIndex.value) return
-  sliceTimer = window.setTimeout(() => { sliceTimer = 0; if (!busy.value && (requestedFrame !== currentFrame.value || requestedSlice !== sliceIndex.value)) void loadDisplay(requestedFrame, requestedSlice) }, 16)
+  if (requestedFrame === currentFrame.value && requestedSlice.value === sliceIndex.value) return
+  sliceTimer = window.setTimeout(() => { sliceTimer = 0; if (!busy.value && (requestedFrame !== currentFrame.value || requestedSlice.value !== sliceIndex.value)) void loadDisplay(requestedFrame, requestedSlice.value) }, 16)
 }
-function scrollSlice(delta: number) { setSlice(requestedSlice + delta * (reversed.value ? -1 : 1)) }
+function scrollSlice(delta: number) { setSlice(requestedSlice.value + delta * (reversed.value ? -1 : 1)) }
 function setFrame(frame: number) {
   if (!volume.value || !Number.isInteger(frame) || frame < 0 || frame >= volume.value.volumeCount || frame === requestedFrame) return
   requestedFrame = frame; scheduleSelection()
@@ -501,7 +508,7 @@ watch(() => props.source, () => { if (mounted) void loadSource() })
 watch(() => [props.opacity, props.colorMap, ...props.visibleZones, ...(props.visibleMaskIds ?? []), JSON.stringify(props.maskColors)], () => requestRender(true))
 watch(crosshair, point => {
   if (!point || !volume.value || props.source?.id !== lastSourceId) return
-  requestedSlice = point[props.sliceAxis]; scheduleSelection(); requestRender()
+  requestedSlice.value = point[props.sliceAxis]; scheduleSelection(); requestRender()
 })
 watch(() => draft.value?.revision.value, () => { if (volume.value) { if((fileState.value?.revision.value??0)===loadedFileRevision){applyDrafts(volume.value);requestRender(true)}emit('changed', props.source ? sourceMaskDirty(props.source.id) : false) } })
 watch(()=>fileState.value?.revision.value,()=>{if(mounted)reloadMaskFiles();emit('changed',props.source?sourceMaskDirty(props.source.id):false)})
@@ -512,6 +519,7 @@ watch(() => props.showGrid, () => requestRender())
 watch(() => props.active, active => { if (active) requestProbe() })
 watch(()=>[sliceIndex.value,currentFrame.value,windowCenter.value,windowWidth.value],rememberViewState)
 onMounted(() => {
+  window.addEventListener('pagehide', saveNavigation)
   window.addEventListener('keydown',cancelMove,true)
   mounted = true; observer = new ResizeObserver(() => requestRender())
   if (container.value) observer.observe(container.value)
@@ -519,7 +527,8 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   window.removeEventListener('keydown',cancelMove,true)
-  rememberViewState()
+  window.removeEventListener('pagehide', saveNavigation)
+  saveNavigation()
   if(fileState.value)fileState.value.preview.value=null
   mounted = false; generation++; controller?.abort(); window.clearTimeout(sliceTimer); observer?.disconnect(); pointerUp()
   if (renderRequest) cancelAnimationFrame(renderRequest)

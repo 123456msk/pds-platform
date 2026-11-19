@@ -3,7 +3,7 @@ import importlib
 import importlib.util
 from dataclasses import dataclass, field
 from app.core.config import Settings
-from .artifacts import sha256, cached_sha256
+from .artifacts import cached_sha256
 from .contracts import AnalysisError
 
 
@@ -87,7 +87,7 @@ def resolve_snapshot(settings: Settings, recorded: dict, stages=None):
             raise AnalysisError(f'任务登记的 {stage} 算法版本已不可用，请重新提交')
         for relative, checksum in identity.get('artifacts', {}).items():
             path = (settings.model_root / relative).resolve()
-            if not path.is_relative_to(settings.model_root.resolve()) or not path.is_file() or sha256(path) != checksum:
+            if not path.is_relative_to(settings.model_root.resolve()) or not path.is_file() or cached_sha256(path) != checksum:
                 raise AnalysisError(f'{stage} 模型文件发生变化，禁止使用新权重继续旧任务')
         result[stage] = spec.create()
     return result

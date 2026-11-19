@@ -6,6 +6,7 @@ export class ApiError extends Error {
 
 let csrfToken = ''
 let sessionGeneration = 0
+export const apiSessionGeneration = () => sessionGeneration
 export function setCsrfToken(token: string) { csrfToken = token; sessionGeneration++; if (!token) clearRecordEditingSession() }
 
 export async function request<T>(path: string, options: RequestInit = {}, timeoutMs = 15000): Promise<T> {

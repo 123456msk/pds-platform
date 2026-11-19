@@ -3,6 +3,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Protocol
 
+from .artifacts import VerifiedArtifacts
+
 ZONES = ("wg", "pz", "tz")
 ZONE_LABELS = {"wg": "完整前列腺", "pz": "外周带", "tz": "移行带（内周带）"}
 
@@ -52,6 +54,8 @@ class PipelineContext:
     timeout_seconds: int = 14400
     progress: Callable[[str], None] = lambda stage: None
     model_identity: dict = field(default_factory=dict)
+    verified_artifacts: VerifiedArtifacts = field(default_factory=dict)
+    validated_masks: list[MaskSet] = field(default_factory=list)
 
 
 class LocalizationProvider(Protocol):

@@ -129,6 +129,27 @@ class ReportEvidenceTests(unittest.TestCase):
         self.db.add(self.exam);self.db.flush()
         self.user=SimpleNamespace(id=1,display_name='测试医生',facility='测试医院',department='泌尿外科')
 
+    def test_workflow_projection_preserves_chain_and_leaves_execution_inputs_intact(self):
+        from app.modules.analysis.workflow import current_jobs
+        segmentation, alignment, _ = self.linked_report()
+        geometry = {'affine_lps': [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]}
+        alignment.input_snapshot = {**alignment.input_snapshot, 'spatial_contract': 'canonical-lpi-mm-v3',
+            'series': {'t2w': {'model_input_metadata': {'geometry': geometry},
+                                'source_instances': ['synthetic-instance' * 30] * 1000}}}
+        self.db.commit()
+        full, full_jobs = current_jobs(self.db, self.exam)
+        compact, compact_jobs = current_jobs(self.db, self.exam, summaries=True)
+        self.assertEqual({phase: job.id for phase, job in compact.items()},
+                         {phase: job.id for phase, job in full.items()})
+        self.assertEqual([job.id for job in compact_jobs], [job.id for job in full_jobs])
+        self.assertEqual(compact['alignment'].input_snapshot['series']['t2w']['model_input_metadata']['geometry'], geometry)
+        self.assertNotIn('source_instances', compact['alignment'].input_snapshot['series']['t2w'])
+        self.assertEqual(len(full['alignment'].input_snapshot['series']['t2w']['source_instances']), 1000)
+        self.assertEqual(compact['alignment'].result, full['alignment'].result)
+        alignment.status = 'deleted'
+        self.db.commit()
+        self.assertEqual(set(current_jobs(self.db, self.exam, summaries=True)[0]), {'segmentation'})
+
     def test_empty_report_has_no_example_findings_or_targets(self):
         result=view(self.db,self.exam,None,self.user)
         self.assertEqual(result['document']['findings'],'')

@@ -5,6 +5,7 @@ import type { Identity, PlatformConfig, User } from '../types'
 import { SHOW_DEMO_HINTS } from '../config/display'
 import { useImagingImportsStore } from './imagingImports'
 import { useReadingSessionStore } from './readingSession'
+import { setReadingCacheScope } from '../utils/reading/loadVolume'
 import { resetPsmaRegionCache } from '../utils/reading/psmaRegion'
 
 export const useAuthStore = defineStore('auth', () => {
@@ -23,6 +24,7 @@ export const useAuthStore = defineStore('auth', () => {
   function accept(identity: Identity) {
     lifecycle++
     resetPsmaRegionCache()
+    setReadingCacheScope(`${identity.user.id}:${identity.expires_at}`)
     user.value = identity.user
     idleMinutes.value = identity.idle_minutes
     sessionExpiresAt.value = identity.expires_at
@@ -34,6 +36,7 @@ export const useAuthStore = defineStore('auth', () => {
     useImagingImportsStore().reset()
     useReadingSessionStore().reset()
     resetPsmaRegionCache()
+    setReadingCacheScope('')
     user.value = null
     sessionExpiresAt.value = ''
     setCsrfToken('')

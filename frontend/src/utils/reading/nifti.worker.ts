@@ -8,6 +8,11 @@ import { DEFAULT_PIXEL_BUDGET, DEFAULT_TEXTURE_DIMENSION, intensityRange, planSa
 type Header = nifti.NIFTI1 | nifti.NIFTI2
 type PixelConstructor = typeof Uint8Array | typeof Int16Array | typeof Uint16Array | typeof Float32Array | typeof Float64Array
 const READ_CHUNK_BYTES = 8 * 1024 * 1024
+const rawPixelTypes: Record<number, typeof Uint8Array | typeof Int8Array | typeof Int16Array | typeof Uint16Array |
+  typeof Int32Array | typeof Uint32Array | typeof Float32Array | typeof Float64Array> = {
+  2: Uint8Array, 4: Int16Array, 8: Int32Array, 16: Float32Array, 64: Float64Array,
+  256: Int8Array, 512: Uint16Array, 768: Uint32Array,
+}
 const inspections = new Map<string, Promise<Awaited<ReturnType<typeof readFile>>>>()
 const cancelledRequests = new Set<number>()
 let currentRequest = -1
@@ -172,6 +177,29 @@ async function decodeSelection(info: Awaited<ReturnType<typeof inspectFile>>, op
       pixels.set(new Constructor(await file.slice(selectionStart + base * bytesPerVoxel, selectionStart + (base + length) * bytesPerVoxel).arrayBuffer()), base)
     }
     ensureCurrent()
+  } else if (mode === 'slice' && sliceAxis === 2) {
+    // Scaled PET and float64 planes are contiguous too. The general sampler used
+    // to allocate several IJK arrays per pixel even for a complete axial plane.
+    pixels = new Constructor(count)
+    const rowBytes = originalDimensions[0] * bytesPerVoxel
+    const rowsPerBlock = Math.max(1, Math.floor(READ_CHUNK_BYTES / (rowBytes * strides[1])))
+    for (let firstRow = 0; firstRow < dimensions[1]; firstRow += rowsPerBlock) {
+      ensureCurrent()
+      const rows = Math.min(rowsPerBlock, dimensions[1] - firstRow)
+      const start = selectionStart + firstRow * strides[1] * rowBytes
+      const end = Math.min(selectionEnd, start + ((rows - 1) * strides[1] + 1) * rowBytes)
+      const block = new DataView(await file.slice(start, end).arrayBuffer())
+      ensureCurrent()
+      const raw = header.littleEndian ? new rawPixelTypes[header.datatypeCode](block.buffer) : undefined
+      for (let row = 0; row < rows; row++) {
+        let offset = row * strides[1] * rowBytes
+        let output = (firstRow + row) * dimensions[0]
+        for (let x = 0; x < dimensions[0]; x++, offset += strides[0] * bytesPerVoxel) {
+          // intensityRange below sanitizes non-finite values in place once.
+          pixels[output++] = (raw ? raw[offset / bytesPerVoxel] : readValue(block, offset, header)) * slope + intercept
+        }
+      }
+    }
   } else if (mode === 'slice' && sliceAxis === 1) {
     pixels = new Constructor(count)
     // Coronal planes need one contiguous source row per z, rather than reading all skipped rows.

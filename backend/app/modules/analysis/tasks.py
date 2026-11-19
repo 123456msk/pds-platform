@@ -14,7 +14,7 @@ from app.celery_app import celery
 from app.core import storage, task_runtime
 from app.models import AnalysisJob, Examination, Report, now
 from . import providers
-from .artifacts import artifact_index, write_json
+from .artifacts import VerifiedArtifacts, artifact_index, copy_with_digest, write_json
 from .contracts import AnalysisCanceled, AnalysisError
 from .pipeline import run_phase
 from .service import input_readiness, materialize
@@ -80,6 +80,33 @@ def _publish(workspace: Path, destination: Path, checkpoint):
             shutil.rmtree(pending)
 
 
+def _restore_parent(parent_root: Path, workspace: Path, artifacts: list[dict], checkpoint) -> VerifiedArtifacts:
+    """Copy inherited outputs once, checking registered bytes as they are read."""
+    parent_root = parent_root.resolve()
+    remaining = {Path(artifact['path']).as_posix(): artifact['sha256'] for artifact in artifacts}
+    verified: VerifiedArtifacts = {}
+
+    def copy_file(src, dst):
+        source, target = Path(src), Path(dst)
+        if not source.resolve().is_relative_to(parent_root):
+            raise AnalysisError('上一步产物路径超出结果目录')
+        relative = source.relative_to(parent_root).as_posix()
+        if relative in remaining:
+            try:
+                verified[target.resolve()] = copy_with_digest(source, target, remaining.pop(relative), checkpoint)
+            except (OSError, ValueError) as error:
+                raise AnalysisError('上一步产物发生变化，请重新执行并确认') from error
+        else:
+            checkpoint()
+            shutil.copy2(source, target)
+        return dst
+
+    shutil.copytree(parent_root, workspace, dirs_exist_ok=True, copy_function=copy_file)
+    if remaining:
+        raise AnalysisError('上一步产物缺失，请重新执行并确认')
+    return verified
+
+
 def _run(job_id, celery_id):
     settings = task_runtime.settings()
     token = uuid4().hex
@@ -127,21 +154,19 @@ def _run(job_id, celery_id):
                 if snapshot.get('workflow_revision') != (exam.workflow or {}).get('revision', 0):
                     raise AnalysisError('影像核查状态已变化，请重新提交分析')
             previous = None
+            verified = {}
             progress('校验上一步结果与准备输入')
             if snapshot.get('parent_job_id'):
                 with task_runtime.session() as db:
                     parent = db.get(AnalysisJob, snapshot['parent_job_id'])
-                    if parent is None or parent.result.get('review_status') != 'confirmed':
+                    if (parent is None or parent.examination_id != job.examination_id or parent.status != 'succeeded'
+                            or parent.result.get('review_status') != 'confirmed'):
                         raise AnalysisError('上一步尚未确认')
                     previous = dict(parent.result)
                     parent_root = storage.absolute_path(parent.volume_id, parent.output_path)
-                    from .artifacts import sha256
-                    for artifact in previous.get('artifacts', []):
-                        path = (parent_root / artifact['path']).resolve()
-                        if not path.is_relative_to(parent_root.resolve()) or not path.is_file() or sha256(path) != artifact['sha256']:
-                            raise AnalysisError('上一步产物发生变化，请重新执行并确认')
-                    shutil.copytree(parent_root, root, dirs_exist_ok=True)
-            context = materialize(snapshot, root, settings.model_root, checkpoint, settings.analysis_soft_time_limit)
+                verified = _restore_parent(parent_root, root, previous.get('artifacts', []), checkpoint)
+            context = materialize(snapshot, root, settings.model_root, checkpoint, settings.analysis_soft_time_limit,
+                                  verified_artifacts=verified)
             context.progress = progress
             write_json(root / 'algorithms.json', identity)
             progress('校验模型版本')

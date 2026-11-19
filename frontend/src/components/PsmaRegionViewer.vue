@@ -4,7 +4,9 @@ import type { RouteLocationRaw } from 'vue-router'
 import type { HeatmapTarget } from '../api/hotspots'
 import { toNativePetIndex, type PsmaPetFrame, type PsmaRegionFrame, type PsmaRegionMetadata } from '../api/psmaRegion'
 import { psmaLpsPosition, psmaPlaneOrientation, psmaSliceLabel, resolvePsmaFrames } from '../utils/reading/psmaPresentation'
+import { PET_HEAT_COLORS } from '../utils/reading/colorMaps'
 import PsmaSlicePanel from './PsmaSlicePanel.vue'
+import PsmaLoadingPanel from './PsmaLoadingPanel.vue'
 
 const props = defineProps<{
   metadata?: PsmaRegionMetadata | null
@@ -15,6 +17,10 @@ const props = defineProps<{
   petLoading?: boolean
   petError?: string
   targets: HeatmapTarget[]
+  preparing?: boolean
+  preparationStage?: 'metadata' | 'images' | 'slices'
+  preparedBytes?: number
+  initialTarget?: string
   loading?: boolean
   error?: string
   targetLoading?: boolean
@@ -36,6 +42,8 @@ const mriCanvas = ref<HTMLCanvasElement>()
 const petCanvas = ref<HTMLCanvasElement>()
 const heatmapCanvas = ref<HTMLCanvasElement>()
 const contourCanvas = ref<HTMLCanvasElement>()
+const petContour = ref<HTMLCanvasElement>()
+const localView = ref(false), originalPet = ref(false)
 const selectedId = ref('')
 const mriPoint = ref<[number, number]>()
 const showHeatmap = ref(true)
@@ -46,7 +54,10 @@ const initialPairSettled = ref(false)
 const opacity = ref(50)
 const rangeMode = ref<'enhanced' | 'full'>('enhanced')
 const palette = [[32, 16, 60], [94, 46, 120], [165, 73, 122], [236, 130, 72], [255, 233, 148]]
-const ramp = `linear-gradient(90deg, ${palette.map(color => `rgb(${color.join(', ')})`).join(', ')})`
+const uptakeRamp = `linear-gradient(90deg, ${palette.map(color => `rgb(${color.join(', ')})`).join(', ')})`
+const originalRamp = `linear-gradient(90deg, ${Array.from({length:256}, (_, i) =>
+  `rgb(${PET_HEAT_COLORS[i*3]}, ${PET_HEAT_COLORS[i*3+1]}, ${PET_HEAT_COLORS[i*3+2]})`).join(', ')})`
+const ramp = computed(() => originalPet.value ? originalRamp : uptakeRamp)
 
 const nativePet = computed(() => props.metadata?.pet_full_fov ? props.metadata.native_pet : undefined)
 const mappedPetOnly = computed(() => !!props.metadata?.legacy_region && !nativePet.value)
@@ -61,8 +72,8 @@ const mriAspect = computed(() => frameAspect(props.metadata))
 const petAspect = computed(() => frameAspect(nativePet.value ?? (mappedPetOnly.value ? props.metadata : undefined)))
 const mriOrientation = computed(() => psmaPlaneOrientation(props.metadata?.mri_affine_lps))
 const petOrientation = computed(() => mappedPetOnly.value ? mriOrientation.value : psmaPlaneOrientation(nativePet.value?.affine_lps))
-const lowerClipped = computed(() => rangeMode.value === 'enhanced' && activeRange.value && fullRange.value && activeRange.value[0] > fullRange.value[0])
-const upperClipped = computed(() => rangeMode.value === 'enhanced' && activeRange.value && fullRange.value && activeRange.value[1] < fullRange.value[1])
+const lowerClipped = computed(() => !originalPet.value && rangeMode.value === 'enhanced' && activeRange.value && fullRange.value && activeRange.value[0] > fullRange.value[0])
+const upperClipped = computed(() => !originalPet.value && rangeMode.value === 'enhanced' && activeRange.value && fullRange.value && activeRange.value[1] < fullRange.value[1])
 const visibleTargets = computed(() => props.targets.filter(target => target.included !== false))
 const selectedTarget = computed(() => visibleTargets.value.find(target => target.id === selectedId.value))
 const currentMriPoint = computed(() => props.slice != null ? mriIndexAt(props.slice, selectedTarget.value) : undefined)
@@ -70,15 +81,23 @@ const mappedPetPoint = computed(() => currentMriPoint.value && nativePet.value
   ? toNativePetIndex(nativePet.value, currentMriPoint.value) : undefined)
 const outsideLinkedRange = computed(() => hasPetTransform.value && followMri.value && props.slice != null
   && linkedPetSlice(props.slice, selectedTarget.value) === undefined)
-const displayed = computed(() => resolvePsmaFrames(
+const latest = computed(() => resolvePsmaFrames(
   { frame: props.frame, slice: props.slice, failed: !!props.error },
   { frame: props.petFrame, slice: props.petSlice, failed: !!props.petError },
   !!nativePet.value && (!initialPairSettled.value || (hasPetTransform.value && followMri.value && !outsideLinkedRange.value)),
 ))
+const displayed = computed<ReturnType<typeof resolvePsmaFrames<PsmaRegionFrame, PsmaPetFrame>>>((previous) => {
+  if (!props.metadata || props.error || props.petError || !previous) return latest.value
+  return {mri: latest.value.mri ?? previous.mri, pet: latest.value.pet ?? previous.pet, waiting: latest.value.waiting}
+})
 const displayedPet = computed(() => mappedPetOnly.value ? displayed.value.mri : displayed.value.pet)
+// Both images use one transfer function. The MRI keeps the mapped PET values.
+const displayRange = computed(() => originalPet.value
+  ? displayed.value.pet?.window ?? nativePet.value?.range
+  : activeRange.value)
 const mriCrosshair = computed(() => {
   const meta = props.metadata, point = currentMriPoint.value
-  return hasPetTransform.value && meta && point && displayed.value.mri
+  return hasPetTransform.value && meta && point && displayed.value.mri && displayed.value.mri.slice === props.slice
     ? pointMarker(point[0], point[1], meta) : undefined
 })
 const petCrosshair = computed(() => {
@@ -202,6 +221,25 @@ function selectTarget(target: HeatmapTarget) {
   syncPet(slice, target)
 }
 
+let targetOpened = false
+watch([() => props.metadata, visibleTargets, () => props.initialTarget], () => {
+  const target = visibleTargets.value.find(item => item.id === props.initialTarget)
+  if (!targetOpened && props.metadata && target) { targetOpened = true; selectTarget(target) }
+}, {flush:'post', immediate:true})
+
+watch(localView, enabled => {
+  if (!enabled) return
+  const mriRange = props.metadata?.mri_bounds?.[2]
+  if (mriRange && (props.slice == null || props.slice < mriRange[0] || props.slice > mriRange[1])) {
+    selectMriSlice(Math.floor((mriRange[0] + mriRange[1]) / 2))
+  }
+  const petRange = nativePet.value?.bounds?.[2]
+  if (petRange && (!followMri.value || !hasPetTransform.value) &&
+      (props.petSlice == null || props.petSlice < petRange[0] || props.petSlice > petRange[1])) {
+    emit('petSlice', Math.floor((petRange[0] + petRange[1]) / 2))
+  }
+})
+
 function setFollowMri(value: boolean) {
   followMri.value = value
   if (value && props.slice != null) syncPet(props.slice, visibleTargets.value.find(target => target.id === selectedId.value))
@@ -261,7 +299,7 @@ function paintMri(canvas: HTMLCanvasElement, frame: PsmaRegionFrame, meta: PsmaR
 }
 
 function paintUptake(canvas: HTMLCanvasElement, { width, height }: { width: number; height: number },
-  values: Float64Array, [low, high]: [number, number], support?: Uint8Array, gland?: Uint8Array) {
+  values: Float64Array, [low, high]: [number, number], support?: Uint8Array, gland?: Uint8Array, table: ArrayLike<number> = colors) {
   const buffer = canvasPixels(canvas, width, height, !!gland)
   if (!buffer) return
   const { context, image } = buffer
@@ -270,10 +308,10 @@ function paintUptake(canvas: HTMLCanvasElement, { width, height }: { width: numb
     const rgba = index * 4
     const value = values[index]
     if ((!support || support[index]) && (!gland || gland[index]) && Number.isFinite(value)) {
-      const rgb = byte((value - low) * scale) * 3
-      image.data[rgba] = colors[rgb]
-      image.data[rgba + 1] = colors[rgb + 1]
-      image.data[rgba + 2] = colors[rgb + 2]
+      const rgb = byte(Math.round((value - low) * scale)) * 3
+      image.data[rgba] = table[rgb]
+      image.data[rgba + 1] = table[rgb + 1]
+      image.data[rgba + 2] = table[rgb + 2]
       image.data[rgba + 3] = 255
     } else if (!gland) {
       image.data[rgba] = 9
@@ -285,7 +323,7 @@ function paintUptake(canvas: HTMLCanvasElement, { width, height }: { width: numb
   context.putImageData(image, 0, 0)
 }
 
-function paintContour(canvas: HTMLCanvasElement, frame: PsmaRegionFrame, { width, height }: PsmaRegionMetadata) {
+function paintContour(canvas: HTMLCanvasElement, frame: {mask: Uint8Array}, { width, height }: {width:number;height:number}) {
   const buffer = canvasPixels(canvas, width, height, true)
   if (!buffer) return
   const { context, image } = buffer
@@ -308,15 +346,20 @@ function paintContour(canvas: HTMLCanvasElement, frame: PsmaRegionFrame, { width
 watch([mriCanvas, () => displayed.value.mri, () => props.metadata], ([canvas, frame, meta]) => {
   if (canvas && frame && meta) paintMri(canvas, frame, meta)
 }, { flush: 'post' })
-watch([heatmapCanvas, () => displayed.value.mri, () => props.metadata, activeRange], ([canvas, frame, meta, range]) => {
-  if (canvas && frame && meta?.mri_overlay_available && range && !meta.empty_signal) paintUptake(canvas, meta, frame.pet, range, frame.support, frame.mask)
+watch([heatmapCanvas, () => displayed.value.mri, () => props.metadata, displayRange, originalPet], ([canvas, frame, meta, range, original]) => {
+  if (canvas && frame && meta?.mri_overlay_available && range && !meta.empty_signal) paintUptake(canvas, meta, frame.pet, range, frame.support, frame.mask, original ? PET_HEAT_COLORS : colors)
 }, { flush: 'post' })
 watch([contourCanvas, () => displayed.value.mri, () => props.metadata], ([canvas, frame, meta]) => {
   if (canvas && frame && meta?.mri_overlay_available) paintContour(canvas, frame, meta)
 }, { flush: 'post' })
-watch([petCanvas, displayedPet, nativePet, () => props.metadata, activeRange], ([canvas, pet, native, meta, range]) => {
+watch([petContour, displayedPet, nativePet], ([canvas, frame, native]) => {
+  if (!canvas || !native || !frame || !('pixels' in frame)) return
+  if (frame.mask) paintContour(canvas, {mask:frame.mask}, native)
+  else canvas.getContext('2d')?.clearRect(0, 0, canvas.width, canvas.height)
+}, {flush:'post'})
+watch([petCanvas, displayedPet, nativePet, () => props.metadata, displayRange, originalPet], ([canvas, pet, native, meta, range, original]) => {
   if (!canvas || !pet || !range) return
-  if (native && 'pixels' in pet) paintUptake(canvas, native, pet.pixels, range)
+  if (native && 'pixels' in pet) paintUptake(canvas, native, pet.pixels, range, undefined, undefined, original ? PET_HEAT_COLORS : colors)
   else if (meta && 'support' in pet) paintUptake(canvas, meta, pet.pet, range, pet.support)
 }, { flush: 'post' })
 </script>
@@ -329,49 +372,53 @@ watch([petCanvas, displayedPet, nativePet, () => props.metadata, activeRange], (
         <h3>PSMA 摄取与靶点</h3>
       </div>
       <div class="layer-tools" aria-label="阅片叠加设置">
+        <ElRadioGroup v-model="localView" size="small" aria-label="视野"><ElRadioButton :value="false">完整视野</ElRadioButton><ElRadioButton :value="true" :disabled="!metadata?.mri_bounds && !nativePet?.bounds">前列腺局部</ElRadioButton></ElRadioGroup>
+        <ElRadioGroup v-model="originalPet" size="small" aria-label="PET 显示"><ElRadioButton :value="false">摄取伪彩</ElRadioButton><ElRadioButton :value="true" :disabled="!nativePet">原始 PET</ElRadioButton></ElRadioGroup>
         <ElCheckbox v-model="showHeatmap" :disabled="!hasMriOverlay">摄取热力图</ElCheckbox>
         <label class="opacity-control">
           <span>不透明度 {{ opacity }}%</span>
           <input v-model.number="opacity" type="range" min="0" max="100" :disabled="!hasMriOverlay || !showHeatmap" aria-label="热力图不透明度">
         </label>
-        <ElCheckbox v-model="showContour" :disabled="!hasMriOverlay">前列腺轮廓</ElCheckbox>
+        <ElCheckbox v-model="showContour" :disabled="!hasMriOverlay && !nativePet?.bounds">前列腺轮廓</ElCheckbox>
         <ElCheckbox v-model="showTargets">靶点标记</ElCheckbox>
         <ElCheckbox v-if="hasPetTransform" :model-value="followMri" @update:model-value="setFollowMri(Boolean($event))">PET 随 MRI 切层</ElCheckbox>
       </div>
     </header>
 
-    <div class="region-planes">
-      <PsmaSlicePanel title="MRI · T2WI" :description="metadata ? (metadata.mri_full_fov ? '完整原始序列' : '已保存的 MRI 区域') : ''" :slices="mriSlices" :slice="slice"
-        :displayed-slice="displayed.mri?.slice" :aspect="mriAspect" :loading="loading || (displayed.waiting && !error)" :error="error"
+    <PsmaLoadingPanel v-if="preparing" :bytes="preparedBytes" :stage="preparationStage" />
+    <div v-else class="region-planes">
+      <PsmaSlicePanel title="MRI · T2WI" :description="metadata ? (localView && metadata.mri_bounds ? '前列腺局部' : metadata.mri_full_fov ? '完整原始序列' : '已保存的 MRI 区域') : ''" :slices="mriSlices" :slice="slice"
+        :displayed-slice="displayed.mri?.slice" :bounds="metadata?.mri_bounds" :local="localView" :width="metadata?.width" :height="metadata?.height" :aspect="mriAspect" :loading="!metadata?.local_volumes && (loading || (displayed.waiting && !error))" :error="error"
         :markers="mriMarkers" :selected-id="selectedId" :orientation="mriOrientation" :crosshair="mriCrosshair"
         @slice="selectMriSlice" @retry="emit('retry')" @image-point="selectMriPoint">
         <canvas ref="mriCanvas" aria-hidden="true" />
         <canvas v-show="hasMriOverlay && showHeatmap" ref="heatmapCanvas" :style="{ opacity: opacity / 100 }" aria-hidden="true" />
         <canvas v-show="hasMriOverlay && showContour" ref="contourCanvas" aria-hidden="true" />
       </PsmaSlicePanel>
-      <PsmaSlicePanel title="PSMA PET" :description="nativePet ? '完整原始序列' : mappedPetOnly ? 'MRI 空间的区域映射' : ''"
+      <PsmaSlicePanel title="PSMA PET" :description="nativePet ? (localView && nativePet.bounds ? '前列腺局部' : '完整原始序列') : mappedPetOnly ? 'MRI 空间的区域映射' : ''"
         :slices="petSlices" :slice="mappedPetOnly ? slice : petSlice" :displayed-slice="displayedPet?.slice"
-        :aspect="petAspect" :loading="nativePet ? (petLoading || (displayed.waiting && !petError)) : (mappedPetOnly ? loading : (!metadata && loading))" :error="petError"
+        :bounds="nativePet?.bounds" :local="localView" :width="nativePet?.width" :height="nativePet?.height" :aspect="petAspect" :loading="metadata?.local_volumes ? false : nativePet ? (petLoading || (displayed.waiting && !petError)) : (mappedPetOnly ? loading : (!metadata && loading))" :error="petError"
         :unavailable="metadata && !nativePet && !mappedPetOnly ? '原始 PET 序列当前不可读取' : undefined"
         :markers="petMarkers" :selected-id="selectedId" :orientation="petOrientation" :crosshair="petCrosshair"
         @slice="selectPetSlice" @retry="emit('retryPet')">
         <canvas ref="petCanvas" aria-hidden="true" />
+        <canvas v-show="showContour && nativePet?.bounds" ref="petContour" aria-hidden="true" />
       </PsmaSlicePanel>
     </div>
 
-    <div v-if="activeRange && (nativePet || enhancedRange || mappedPetOnly)" class="legend">
+    <div v-if="displayRange && (nativePet || enhancedRange || mappedPetOnly)" class="legend">
       <div class="legend-label">
         <div class="legend-title"><strong>PET 摄取强度</strong><small>{{ metadata?.intensity_label || '源 PET 摄取值' }}</small></div>
-        <div v-if="enhancedRange" class="range-modes" role="group" aria-label="PET 色阶范围">
+        <div v-if="enhancedRange && !originalPet" class="range-modes" role="group" aria-label="PET 色阶范围">
           <button type="button" :aria-pressed="rangeMode === 'enhanced'" @click="rangeMode = 'enhanced'">增强对比</button>
           <button type="button" :aria-pressed="rangeMode === 'full'" @click="rangeMode = 'full'">{{ nativePet?.inferred_range || mappedPetOnly ? '区域范围' : '完整范围' }}</button>
         </div>
       </div>
       <div class="color-scale" :style="{ background: ramp }" />
       <div class="legend-ticks">
-        <span>{{ lowerClipped ? '≤ ' : '' }}{{ formatValue(activeRange[0]) }}</span>
-        <span>{{ formatValue(activeRange[0] / 2 + activeRange[1] / 2) }}</span>
-        <span>{{ upperClipped ? '≥ ' : '' }}{{ formatValue(activeRange[1]) }}</span>
+        <span>{{ lowerClipped ? '≤ ' : '' }}{{ formatValue(displayRange[0]) }}</span>
+        <span>{{ formatValue(displayRange[0] / 2 + displayRange[1] / 2) }}</span>
+        <span>{{ upperClipped ? '≥ ' : '' }}{{ formatValue(displayRange[1]) }}</span>
       </div>
     </div>
     <p v-if="petMappedLabel" class="reader-notice"><strong>MRI 对应的 PET 位置</strong> {{ petMappedLabel }}</p>

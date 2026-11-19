@@ -42,3 +42,22 @@ export function restoreReadingViewSnapshot(id:string,value:unknown){
     if([state.index,state.frame,state.center,state.width,state.zoom,...(state.pan??[])].every(Number.isFinite)&&state.width>0&&state.zoom>0&&state.pan?.length===2)setSliceViewState(id,axis,{...state,pan:[...state.pan]})
   })
 }
+
+// Only navigation settings are retained. File identities include the authenticated session and content revision.
+const recentViewsKey = 'pds.reading.recent-views.v1'
+function recentViews(): [string, unknown][] {
+  try {
+    const entries = JSON.parse(localStorage.getItem(recentViewsKey) || '[]')
+    return Array.isArray(entries) ? entries.filter(entry => Array.isArray(entry) && entry.length === 2) : []
+  } catch { return [] }
+}
+export function persistRemoteView(id: string, key: string) {
+  if (!key) return
+  const entries = recentViews().filter(([other]) => other !== key)
+  entries.push([key, readingViewSnapshot(id)])
+  try { localStorage.setItem(recentViewsKey, JSON.stringify(entries.slice(-32))) } catch { /* Optional navigation history. */ }
+}
+export function recoverRemoteView(id: string, key: string) {
+  if (!key || [0,1,2].some(axis => getSliceViewState(id, axis))) return
+  restoreReadingViewSnapshot(id, recentViews().find(([other]) => other === key)?.[1])
+}

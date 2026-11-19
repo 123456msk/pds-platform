@@ -127,6 +127,41 @@ class RegionalPetReaderTests(unittest.TestCase):
         np.testing.assert_array_equal(pet, np.where(support, self.saved[3], 0))
         np.testing.assert_allclose(np.asarray(metadata['native_pet']['mri_to_pet_index']) @ [14, 15, 3, 1], [15, 15, 3, 1])
 
+    def test_independent_native_masks_and_reusable_volume_assets(self):
+        self.crop_saved_map((7, 9, 1))
+        relative = 'inputs/pet-gland.nii.gz'
+        path = self.pet_path.with_name('pet-gland.nii.gz')
+        gland = np.zeros((3, 5, 6), dtype=np.uint8)
+        gland[1:, 1:4, 2:5] = 1
+        self.write(path, gland, (10, 6, 2))
+        checksum = sha256(path)
+        self.job.result.update(alignment=[{'kind': 'pet', 'masks': {'wg': relative}}],
+                               artifacts=[{'path': relative, 'sha256': checksum}])
+        self.result['source_hashes'] = {relative: checksum}
+        meta = self.metadata()
+        self.assertEqual(meta['mri_bounds'], [[14, 20], [15, 18], [1, 3]])
+        self.assertEqual(meta['native_pet']['bounds'], [[12, 14], [7, 9], [3, 4]])
+        self.assertEqual(meta['native_pet']['mask_offset'], [10, 6, 2])
+        self.assertEqual(meta['local_volumes']['pet-mask'], checksum)
+        asset = api.regional_file(1, 'pet-mask', 'saved-r', None, None)
+        self.assertEqual(Path(asset.path), path)
+        self.assertEqual(asset.headers['cache-control'], 'private, no-store')
+        count = self.pet.shape[1] * self.pet.shape[2]
+        for index in [1, 3]:
+            payload = api.regional_pet_plane(1, index, 'saved-r', None, None, contour=True).body
+            pixels = np.frombuffer(payload, '<f8', count=count).reshape(self.pet.shape[1:])
+            outline = np.frombuffer(payload, 'u1', offset=count*8).reshape(pixels.shape)
+            np.testing.assert_array_equal(pixels, self.pet[index])
+            expected = np.zeros_like(outline)
+            if index == 3:
+                expected[7:10, 12:15] = 1
+            np.testing.assert_array_equal(outline, expected)
+        self.result['source_hashes'] = {relative: 'a' * 64}
+        self.assertNotIn('pet-mask', self.metadata()['local_volumes'])
+        with self.assertRaises(HTTPException) as error:
+            api.regional_file(1, 'pet-mask', 'saved-r', None, None)
+        self.assertEqual(error.exception.status_code, 404)
+
     def test_unproved_crop_uses_verified_mri_without_overlay(self):
         self.crop_saved_map((7.25, 9, 1))
         metadata = self.metadata()

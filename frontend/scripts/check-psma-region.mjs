@@ -19,6 +19,11 @@ const bundle = await build({
   target: 'es2022',
   logOverride: { 'empty-import-meta': 'silent' },
   plugins: [{ name: 'legacy-source-fixture', setup(builder) {
+    builder.onResolve({ filter: /loadVolume$/ }, args => args.importer.endsWith('psmaLocal.ts')
+      ? { path: args.path, namespace: 'local-volume-fixture' } : undefined)
+    builder.onLoad({ filter: /.*/, namespace: 'local-volume-fixture' }, () => ({
+      contents: 'export const createStagedReadingSession = fixtureLocalVolume'
+    }))
     builder.onResolve({ filter: /(?:api\/reading|loadVolume)$/ }, args => args.importer.endsWith('psmaLegacy.ts')
       ? { path: args.path, namespace: 'legacy-source-fixture' } : undefined)
     builder.onLoad({ filter: /.*/, namespace: 'legacy-source-fixture' }, args => ({ contents: args.path.endsWith('loadVolume')
@@ -106,14 +111,19 @@ assert.equal(psmaSliceLabel([16, 17, 18, 20], 19), undefined)
 assert.equal(psmaSliceLabel(readyMetadata('first').slices, 22), '第 23 / 23 层')
 assert.equal(requests.length, 0)
 active.value = true
+assert.equal(reader.preparing.value, true)
+assert.equal(reader.preparationStage.value, 'metadata')
 assert.equal(latest(8).revision, 'first')
 latest(8).resolve(Response.json(readyMetadata('first')))
 await until(() => latest(8, 5), 'load the default source slice')
 latest(8, 5).resolve(responseFor(5))
 await until(() => reader.frame.value?.slice === 5 && latest(8, 5, true), 'MRI arrives first')
 assert.equal(visible().mri, undefined, 'wait for both selected frames before display')
+assert.equal(reader.preparationStage.value, 'slices')
+assert.equal(reader.preparing.value, true, 'the prominent loader remains until both first frames are ready')
 latest(8, 5, true).resolve(petResponseFor(5))
 await until(() => visible().mri?.slice === 5 && visible().pet?.slice === 5, 'show both selected frames together')
+assert.equal(reader.preparing.value, false)
 assert.deepEqual(Array.from(reader.petFrame.value.pixels), [5, NaN, 105])
 assert.deepEqual(Array.from(toNativePetIndex(reader.metadata.value.native_pet, [1, 2, 3])), [11, 7, 3])
 assert.equal(toNativePetIndex({ ...reader.metadata.value.native_pet, mri_to_pet_index: null }, [1, 2, 3]), undefined)
@@ -129,6 +139,7 @@ reader.setPetSlice(7)
 assert.equal(reader.requestedSlice.value, 7)
 assert.equal(reader.frame.value.slice, 5)
 assert.equal(reader.busy.value, true)
+assert.equal(reader.preparing.value, false, 'subsequent navigation retains the displayed frames without an opening card')
 await until(() => latest(8, 7) && latest(8, 7, true), 'linked selected frames are requested')
 latest(8, 7).resolve(responseFor(7))
 await until(() => reader.frame.value?.slice === 7, 'new MRI selected frame is ready')
@@ -160,8 +171,10 @@ source.value = { examinationId: 8, revision: undefined }
 source.value = { examinationId: 8, revision: 'first' }
 assert.equal(sent(8).length, 2, 'reopening revalidates the current source layout')
 latest(8).resolve(Response.json(readyMetadata('first')))
+await until(() => sent(8, 21).length === 2, 'route exit releases pixels and reopening restores the last navigation position')
+latest(8, 21).resolve(responseFor(21))
 await until(() => reader.frame.value?.slice === 21, 'unchanged metadata returns to the last slice')
-assert.equal(sent(8, 21).length, 1)
+assert.equal(sent(8, 21).length, 2)
 await until(() => latest(8, 21, true), 'reopening matches native PET to the restored MRI slice')
 latest(8, 21, true).resolve(petResponseFor(21))
 await until(() => visible().pet?.slice === 21, 'the reopened pair is synchronized')
@@ -171,6 +184,7 @@ active.value = true
 latest(8).resolve(Response.json({ ...readyMetadata('first'), mri_content_revision: 'mri-2' }))
 await until(() => sent(8, 5).length === 2, 'changed MRI content drops the previous frame cache')
 latest(8, 5).resolve(responseFor(5))
+if (latest(8, 5, true)) latest(8, 5, true).resolve(petResponseFor(5))
 await until(() => visible().mri?.slice === 5, 'the changed MRI loads with the cached PET default slice')
 
 reader.setSlice(11)
@@ -232,6 +246,41 @@ assert.equal(visible().mri.mask[0], 0)
 assert.deepEqual(Array.from(toNativePetIndex(recovered.native_pet, [2, 4, 19])), [1, 4, 11])
 assert.deepEqual(Array.from(psmaLpsPosition(recovered.native_pet.affine_lps, [1, 4, 11])), [9, 24, 19])
 assert.deepEqual({ ...psmaPlaneOrientation(recovered.native_pet.affine_lps) }, { left: 'L', right: 'R', top: 'A', bottom: 'P', plane: '轴位' })
+
+// The actual regional controller decodes both masks on their respective native grids.
+context.navigator.storage = { getDirectory() {} }
+context.DecompressionStream = DecompressionStream
+const staged = []
+context.fixtureLocalVolume = ({image}) => {
+  const role = new URL(image.url, 'https://pds.test').pathname.split('/').pop()
+  staged.push(role)
+  return { dispose() {}, async load({sliceIndex}) {
+    const length = role === 'mri' ? 4 : role === 'pet' ? 3 : 1
+    const pixels = new Float64Array(length).fill(role === 'mapped' ? 45 : ['mri','pet'].includes(role) ? sliceIndex + .25 : 1)
+    return {pixels, sliceIndex, windowLow: sliceIndex, windowHigh: sliceIndex + 100}
+  } }
+}
+source.value = { examinationId: 11, revision: 'local' }
+const localMeta = readyMetadata('local')
+localMeta.overlay_shape = [1,1,2]
+localMeta.mri_overlay_offset = [1,1,4]
+localMeta.native_pet.mask_shape = [1,1,2]
+localMeta.native_pet.mask_offset = [2,0,5]
+localMeta.local_volumes = Object.fromEntries(['mri','pet','mask','support','mapped','pet-mask'].map(role => [role,role]))
+latest(11).resolve(Response.json(localMeta))
+await until(() => reader.frame.value?.slice === 5 && reader.petFrame.value?.slice === 5, 'local frames staged')
+assert.equal(staged.length, 6)
+assert.deepEqual(Array.from(reader.frame.value.mask), [0,0,0,1])
+assert.equal(reader.frame.value.pet[3], 45)
+assert.deepEqual(Array.from(reader.petFrame.value.mask), [0,0,1])
+const initialWindow = Array.from(reader.petFrame.value.window)
+reader.setSlice(12); reader.setPetSlice(14)
+await until(() => reader.frame.value?.slice === 12 && reader.petFrame.value?.slice === 14, 'new native planes')
+assert.equal(reader.frame.value.mri[0], 12.25)
+assert.equal(reader.petFrame.value.pixels[0], 14.25)
+assert.deepEqual(Array.from(reader.petFrame.value.window), initialWindow)
+assert.equal(reader.petFrame.value.mask, undefined)
+assert.equal(requests.filter(r => r.exam === 11 && r.slice !== undefined).length, 0, 'sliders issue no HTTP slice requests')
 
 close()
 for (const request of requests) request.resolve(new Response(null, { status: 404 }))

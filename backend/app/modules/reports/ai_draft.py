@@ -25,14 +25,15 @@ def report_hotspot_revision(hotspots):
     return hotspots.get('review_revision') if hotspots.get('confirmed_at') else None
 
 
-def evidence(db, exam):
+def evidence(db, exam, chain=None):
     from app.modules.analysis.hotspots import result_current
     from app.modules.analysis.workflow import current_jobs
-    chain, _ = current_jobs(db, exam)
+    if chain is None:
+        chain, _ = current_jobs(db, exam)
     prediction = chain.get('prediction')
     if prediction and prediction.status != 'succeeded':
         prediction = None
-    hotspots = result_current(db, exam)
+    hotspots = result_current(db, exam, chain=chain)
     return prediction, hotspots if report_hotspot_revision(hotspots) else None
 
 
@@ -71,6 +72,9 @@ def build_draft(db, exam):
         'notice': '来源于当前分析结果。PET 摄取分布和模型风险不能单独作为免穿刺或病理确诊依据。',
         'lesion_count': len(lesions), 'coordinate_system': 'T2WI LPS / mm', 'lesions': lesions,
         'targets': locations,
+        'targets_status': (hotspots.get('targets_status', 'ready' if 'targets' in hotspots else 'pending')
+                           if heatmap else 'ready' if hotspots and hotspots.get('confirmed_at') else 'pending'),
+        'prediction_at': (prediction.finished_at.isoformat() if getattr(prediction, 'finished_at', None) else None),
         'probability_percent': probability, 'recommended_case': recommendation, 'recommendation_basis': rationale,
         'suggestions': {'findings': findings, 'recommendations': ('经医生核对的候选靶点（T2WI LPS / mm）：\n' + targets) if targets else ''}}
     # Location backfilling does not invalidate the heatmap revision. A separate
@@ -80,13 +84,13 @@ def build_draft(db, exam):
     return result
 
 
-def report_evidence_current(db, exam, report):
+def report_evidence_current(db, exam, report, *, chain=None):
     if not report:
         return True
     recorded = (report.document or {}).get('analysis_evidence')
     if not recorded:
         return True  # Existing manual reports have no model dependency.
-    prediction, hotspots = evidence(db, exam)
+    prediction, hotspots = evidence(db, exam) if chain is None else evidence(db, exam, chain)
     return (recorded.get('alignment_job_id') == (hotspots.get('source_job_id') if hotspots else None)
             and recorded.get('hotspot_revision') == report_hotspot_revision(hotspots)
             and recorded.get('prediction_job_id') == (prediction.id if prediction else None))
