@@ -13,10 +13,12 @@ def standardize(source: Path, target: Path, metadata: dict | None = None, checkp
     return values
 
 
-def standardize_dicom(paths: list[Path], target: Path, checkpoint=lambda: None) -> dict:
+def standardize_dicom(paths: list[Path], target: Path, checkpoint=lambda: None, *,
+                      headers=None, archived_sources=None, overwrite=False) -> dict:
     """The web importer and offline batches use the exact same DICOM converter."""
     from .standardizer.dicom import standardize_dicom as convert
-    record = convert(paths, target, checkpoint=checkpoint)
+    record = convert(paths, target, checkpoint=checkpoint, headers=headers, archived_sources=archived_sources,
+                     overwrite=overwrite)
     provenance = ('source_format', 'source_slices', 'volumes', 'fourth_dimension',
                   'reference_id', 'frame_of_reference_uid', 'dicom_intensity')
     return {**{key: record[key] for key in provenance}, 'schema_version': 3,

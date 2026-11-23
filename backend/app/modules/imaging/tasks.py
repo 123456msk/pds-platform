@@ -1,7 +1,13 @@
+from time import perf_counter, time
+
+from celery.utils.log import get_task_logger
+
 from app.core.task_runtime import session
 from app.models import ImportJob, Examination, Patient, now
 from app.celery_app import celery
 from . import importing, parsing
+
+logger = get_task_logger(__name__)
 
 @celery.task(bind=True, name="pds.run_imaging_import")
 def run_imaging_import(self, job_id: int):
@@ -11,6 +17,8 @@ def run_imaging_import(self, job_id: int):
     避免大文件上传时阻塞请求。幂等：终态 job 被重复投递时直接返回。
     """
 
+    worker_entered = time()
+    timing = importing.ImportTiming()
     with session() as db:
         job = db.get(ImportJob, job_id)
         if job is None:
@@ -45,15 +53,14 @@ def run_imaging_import(self, job_id: int):
         job.total_files = len(saved_paths)
         db.commit()
 
+        modality = job.modality
+        status = "failed"
+        series_count = 0
         try:
-            parsed = importing.parse_uploads(saved_paths, staging, job.modality, patient, exam, db)
-            importing.complete_import(db, job, exam, parsed)
-            # 清理暂存目录
-            try:
-                importing.cleanup_staging(staging)
-            except Exception:
-                pass
-            return {"job_id": job_id, "status": job.status, "series_count": len(parsed)}
+            parsed = importing.parse_uploads(saved_paths, staging, modality, patient, exam, db, timing=timing)
+            importing.complete_import(db, job, exam, parsed, timing=timing)
+            status, series_count = job.status, len(parsed)
+            return {"job_id": job_id, "status": status, "series_count": series_count}
         except parsing.ParseError as error:
             db.rollback()
             job = db.get(ImportJob, job_id)
@@ -71,11 +78,23 @@ def run_imaging_import(self, job_id: int):
             traceback.print_exc()
             return {"job_id": job_id, "status": "failed", "error": detail}
         finally:
-            importing.cleanup_staging(staging)
+            try:
+                with timing.measure("staging_cleanup"):
+                    importing.cleanup_staging(staging)
+            except Exception as error:
+                logger.warning("imaging_import_cleanup_failed error_type=%s", type(error).__name__)
+            queued_at = (self.request.headers or {}).get("pds_queued_at")
+            queue_seconds = round(max(0.0, worker_entered - queued_at), 3) if isinstance(queued_at, (int, float)) else None
+            logger.info(
+                "imaging_import_timing modality=%s status=%s uploads=%d dicom_files=%d series=%d "
+                "zip_uncompressed_bytes=%d queue_seconds=%s worker_seconds=%.3f stage_seconds=%s",
+                modality, status, len(saved_paths), timing.dicom_files, series_count,
+                timing.zip_uncompressed_bytes, queue_seconds, perf_counter() - timing.started, timing.stage_seconds(),
+            )
 
 
 def dispatch_imaging_import(job_id: int):
-    """投递影像解析任务到 analysis 队列。"""
-    return run_imaging_import.apply_async(args=[job_id], queue="imaging")
+    """投递影像解析任务到 imaging 队列。"""
+    return run_imaging_import.apply_async(args=[job_id], queue="imaging", headers={"pds_queued_at": time()})
 
 

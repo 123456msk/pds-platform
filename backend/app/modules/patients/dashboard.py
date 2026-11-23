@@ -19,17 +19,29 @@ PHASES = ('segmentation', 'alignment', 'prediction')
 def current_chain(exam, jobs):
     """Match workflow lineage, including deletion tombstones; never count revisions twice."""
     revision = (exam.workflow or {}).get('revision', 0)
-    parent, chain = None, {}
+    parent, parent_mask_revision, chain = None, '', {}
     for phase in PHASES:
-        job = next((item for item in jobs
+        candidates = (item for item in jobs
             if (item.input_snapshot or {}).get('phase') == phase
             and item.input_snapshot.get('workflow_revision') == revision
             and item.input_snapshot.get('parent_job_id') == parent
+            and (item.input_snapshot.get('parent_mask_revision') or '') == parent_mask_revision
             and not item.input_snapshot.get('historical_import')
-            and not (item.result or {}).get('imported_history')), None)
+            and not (item.result or {}).get('imported_history'))
+        job = next(candidates, None)
+        if job is not None and job.status in {'failed', 'canceled'}:
+            # A failed rerun can fall back to a successful version with the
+            # same inputs and parent, up to the most recent deletion.
+            for previous in candidates:
+                if previous.status == 'deleted':
+                    break
+                if previous.status == 'succeeded':
+                    job = previous
+                    break
         if job is None or job.status == 'deleted':
             break
         chain[phase], parent = job, job.id
+        parent_mask_revision = ((job.result or {}).get('revision') or {}).get('id', '')
     return chain
 
 

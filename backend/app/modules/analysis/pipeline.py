@@ -1,13 +1,15 @@
 """Orchestration contains no concrete model calls or HTTP/database operations."""
+import hashlib
 import shutil
 from dataclasses import asdict
-from .artifacts import artifact_index, current_cached_digest, file_version, relative_values, sha256, write_json
+from pathlib import Path
+from .artifacts import current_cached_digest, file_version, sha256
 from .contracts import AnalysisError, ZONES
 from .geometry import validate_masks
 from .image_inputs import alignment_ranges
 
 
-ANALYSIS_MASK_VALIDATION_VERSION = 1
+ANALYSIS_MASK_VALIDATION_VERSION = 2
 
 
 def _standard_grid(context, masks):
@@ -32,31 +34,99 @@ def _mask_artifacts(masks):
     return {'image': masks.image, **masks.masks}
 
 
-def validate_standard_output(context, masks, inherited=None):
+def validate_standard_output(context, masks, inherited=None, *, require_model_topology=False):
     """Validate the output lattice, reusing voxel checks only for identical files."""
     expected = _standard_grid(context, masks)
     if (inherited and inherited.get('analysis_mask_validation_version') == ANALYSIS_MASK_VALIDATION_VERSION
+            and (not require_model_topology or inherited.get('model_topology_validated'))
             and inherited.get('standard_grid_id') == expected['grid_id'] and set(masks.masks) == set(ZONES)):
         digests = {role: current_cached_digest(path, context.verified_artifacts)
                    for role, path in _mask_artifacts(masks).items()}
         if all(digests.values()) and digests == inherited.get('artifact_sha256'):
             return dict(inherited)
-    validation = validate_masks(masks)
+    validation = validate_masks(masks, require_model_topology=require_model_topology)
     validation.update(standard_grid_id=expected['grid_id'], head_to_foot=expected['head_to_foot'],
-        analysis_mask_validation_version=ANALYSIS_MASK_VALIDATION_VERSION)
+        analysis_mask_validation_version=ANALYSIS_MASK_VALIDATION_VERSION,
+        model_topology_validated=require_model_topology)
     return validation
 
 
-def run_phase(context, providers, phase, previous=None, progress=None):
+def _final_relative_mapper(context, stage_rel: str):
+    """Map workspace/staging paths onto their final location relative to the job root."""
+    root = context.root.resolve()
+    job = context.job_root.resolve()
+    staging = (context.input_staging or context.job_root / '.input-staging').resolve()
+
+    def mapper(path):
+        resolved = Path(path).resolve()
+        if resolved.is_relative_to(root):
+            return f'{stage_rel}/' + resolved.relative_to(root).as_posix()
+        if resolved.is_relative_to(staging):
+            return 'input/' + resolved.relative_to(staging).as_posix()
+        if resolved.is_relative_to(job):
+            return resolved.relative_to(job).as_posix()
+        raise AnalysisError('结果文件超出当前分析流程目录')
+
+    return mapper
+
+
+def _job_artifact_index(context, stage_rel: str, previous):
+    """Index this attempt and its inputs, without claiming unrelated history."""
+    entries = {}
+
+    def add(path, relative):
+        if relative in entries or not path.is_file():
+            return
+        digest = current_cached_digest(path, context.verified_artifacts) or sha256(path)
+        entries[relative] = {'id': hashlib.sha256(relative.encode()).hexdigest()[:20],
+            'path': relative, 'filename': path.name, 'size_bytes': path.stat().st_size, 'sha256': digest}
+
+    for path in sorted(context.root.rglob('*')):
+        parts = path.relative_to(context.root).parts
+        if not any(part.startswith('.') for part in parts):
+            add(path, f'{stage_rel}/' + path.relative_to(context.root).as_posix())
+    mapper = _final_relative_mapper(context, stage_rel)
+    for volume in context.volumes.values():
+        add(volume.image, mapper(volume.image))
+    job_root = context.job_root.resolve()
+    for artifact in previous.get('artifacts', []):
+        relative = artifact['path']
+        path = (job_root / relative).resolve()
+        if path.is_relative_to(job_root):
+            add(path, relative)
+    return list(entries.values())
+
+
+
+def _relative_result(value, mapper):
+    if isinstance(value, Path):
+        return mapper(value)
+    if isinstance(value, str):
+        candidate = Path(value)
+        if candidate.is_absolute():
+            try:
+                return mapper(candidate)
+            except AnalysisError:
+                return value
+        return value
+    if isinstance(value, dict):
+        return {key: _relative_result(item, mapper) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_relative_result(item, mapper) for item in value]
+    return value
+
+
+def run_phase(context, providers, phase, previous=None, progress=None, *, stage_rel: str):
     """Publish one immutable analysis stage."""
     from .contracts import MaskSet, RangeSelection
     previous = previous or {}
     checked = []
 
-    def check_masks(masks, entry, *, inherited=False):
+    def check_masks(masks, entry, *, inherited=False, require_model_topology=False):
         paths = _mask_artifacts(masks)
         versions = {role: file_version(path) for role, path in paths.items()}
-        validation = validate_standard_output(context, masks, entry.get('validation') if inherited else None)
+        validation = validate_standard_output(context, masks, entry.get('validation') if inherited else None,
+            require_model_topology=require_model_topology)
         # Bind a successful validation to the files in this task's published manifest.
         checked.append((validation, paths, versions))
         return {**entry, 'validation': validation}
@@ -70,12 +140,13 @@ def run_phase(context, providers, phase, previous=None, progress=None):
         report('分割前列腺')
         source = providers['segmentation'].segment(context, ranges)
         report('校验分割输出')
-        result = {'ranges': asdict(ranges), 'segmentation': check_masks(source, asdict(source))}
+        result = {'ranges': asdict(ranges),
+            'segmentation': check_masks(source, asdict(source), require_model_topology=True)}
     else:
         ranges = RangeSelection(**previous['ranges'])
         def restore(value):
-            return MaskSet(value['series_id'], value['kind'], context.root / value['image'],
-                           {z: context.root / path for z, path in value['masks'].items()}, value.get('metadata', {}))
+            return MaskSet(value['series_id'], value['kind'], context.storage_root / value['image'],
+                           {z: context.storage_root / path for z, path in value['masks'].items()}, value.get('metadata', {}))
         result = {key: previous[key] for key in ['ranges', 'segmentation', 'alignment'] if key in previous}
         if phase == 'alignment':
             ranges = alignment_ranges(context, previous)
@@ -98,7 +169,7 @@ def run_phase(context, providers, phase, previous=None, progress=None):
             result['prediction'] = providers['prediction'].predict(context, aligned)
         else:
             raise ValueError('未知分析阶段')
-    for name in ['.nnunet-workspace', '.dicom', '.model-inputs', 'prediction/.feature-input']:
+    for name in ['.nnunet-workspace', '.dicom', '.model-inputs', '.feature-input']:
         path = (context.root / name).resolve()
         if not path.is_relative_to(context.root.resolve()):
             raise ValueError('临时目录超出当前分析工作区')
@@ -106,15 +177,20 @@ def run_phase(context, providers, phase, previous=None, progress=None):
             shutil.rmtree(path)
     review_status = 'not_required' if phase == 'prediction' else 'pending'
     report('建立结果清单')
-    artifacts = artifact_index(context.root, context.verified_artifacts)
+    if not stage_rel or context.job_root is None:
+        raise AnalysisError('分析流程缺少阶段目录信息')
+    final_relative = _final_relative_mapper(context, stage_rel)
+    # 累积式产物索引：本次阶段输出 + 流程共享输入 + 已发布的前序阶段产物。
+    artifacts = _job_artifact_index(context, stage_rel, previous)
     checksums = {item['path']: item['sha256'] for item in artifacts}
     for validation, paths, versions in checked:
         if any(file_version(path) != versions[role] for role, path in paths.items()):
             raise AnalysisError('结果文件在校验后发生变化，请重新执行分析')
         validation['artifact_sha256'] = {
-            role: checksums[path.resolve().relative_to(context.root.resolve()).as_posix()]
+            role: checksums[final_relative(path)]
             for role, path in paths.items()
         }
-    result = relative_values({**result, 'phase': phase, 'review_status': review_status, 'artifacts': artifacts}, context.root)
-    write_json(context.root / 'manifest.json', result)
+    # 路径统一映射为最终 JOB 布局相对路径；JOB 级 manifest 由任务层发布后写入。
+    result = _relative_result({**result, 'phase': phase, 'review_status': review_status,
+        'artifacts': artifacts}, final_relative)
     return result

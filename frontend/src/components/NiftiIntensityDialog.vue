@@ -27,7 +27,7 @@ defineExpose({ open })
 <template>
   <ElDialog v-model="visible" :title="`${row?.modality || ''} NIfTI 强度设置`" width="min(560px, 95vw)" append-to-body :close-on-click-modal="!busy" :show-close="!busy">
     <p>{{ row?.series_description }}</p>
-    <ElAlert title="根据导出说明填写；这里指应用 NIfTI 文件头缩放后的像素值，不根据数值猜测单位。" type="info" :closable="false" />
+    <ElAlert title="这里设置应用 NIfTI 文件头缩放后的强度单位。默认 CT 为 HU，PET 为 Bq/mL。" type="info" :closable="false" />
     <ElForm label-position="top" :disabled="disabled || busy" class="intensity-form">
       <ElFormItem label="文件中的像素值">
         <ElSelect v-model="form.space" placeholder="选择已核实的强度类型">

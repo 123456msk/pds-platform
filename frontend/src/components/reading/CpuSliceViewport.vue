@@ -97,7 +97,7 @@ let loadingSelection: { frame: number; slice?: number } | null = null
 let observer: ResizeObserver | null = null
 let raster: HTMLCanvasElement | null = null, rgba: ImageData | null = null, rasterDirty = false
 let zoom = 1, pan: [number, number] = [0, 0]
-let dragging: { pointerId: number; x: number; y: number; mode: string; start?: [number,number] } | null = null
+let dragging: { pointerId: number; x: number; y: number; mode: typeof props.tool; start?: [number,number]; history?: ReturnType<typeof getMaskDraft>['history'] } | null = null
 let previewSession:ReadingSession|null=null,previewData:ReadingVolume|null=null,previewLoading=false,previewQueued=false,previewVersion=0,loadedFileRevision=0,previewSessionKey=''
 const sliceCache = new Map<string, ReadingVolume>()
 const MAX_SLICE_CACHE_BYTES = 32 * 1024 * 1024
@@ -194,7 +194,11 @@ function drawMaskBounds(context:CanvasRenderingContext2D,scale:number,ratio:numb
 }
 function setDisplaySlice(index:number){if(volume.value)setSlice(displayToNative(index,volume.value.originalDimensions[props.sliceAxis],reversed.value))}
 function cancelMove(event?:KeyboardEvent){if(event?.key!=='Escape'||dragging?.mode!=='mask-move')return;event.preventDefault();event.stopImmediatePropagation();pointerCancel()}
-function pointerCancel(){if(dragging?.mode==='mask-move'&&fileState.value)fileState.value.preview.value=null;pointerUp()}
+function pointerCancel(event?: PointerEvent) {
+  if (event && event.pointerId !== dragging?.pointerId) return
+  if (dragging?.mode === 'mask-move' && fileState.value) fileState.value.preview.value = null
+  pointerUp()
+}
 function movePreviewVolume(data:ReadingVolume):ReadingVolume {
   const move=fileState.value?.preview.value
   if(!move)return data
@@ -367,7 +371,7 @@ function localPoint(event: PointerEvent): [number, number] {
   const rect = canvas.value!.getBoundingClientRect(); return [event.clientX - rect.left, event.clientY - rect.top]
 }
 function pointerDown(event: PointerEvent) {
-  if (!volume.value || !canvas.value) return
+  if (!volume.value || !canvas.value || dragging) return
   const mode = event.button === 1 || event.button === 2 ? 'pan' : props.tool
   if ((mode === 'brush' || mode === 'erase' || mode === 'mask-move') && !editing.value) return
   const [x, y] = localPoint(event)
@@ -377,8 +381,8 @@ function pointerDown(event: PointerEvent) {
     if(!point||!bounds||point[0]<bounds[0]-3||point[0]>bounds[2]+3||point[1]<bounds[1]-3||point[1]>bounds[3]+3)return
   }
   canvas.value.setPointerCapture(event.pointerId)
-  dragging = { pointerId: event.pointerId, mode, x, y }; event.preventDefault()
-  if (mode === 'brush' || mode === 'erase') { if (brushAt(x, y)) publishBrushChanges() }
+  dragging = { pointerId: event.pointerId, mode, x, y, history: draft.value?.history }; event.preventDefault()
+  if (mode === 'brush' || mode === 'erase') { if (brushAt(x, y, mode)) publishBrushChanges() }
   else if (mode === 'navigate') locateAt(x, y)
   else if(mode==='mask-move'&&props.source&&fileState.value){try{dragging.start=imagePoint(x,y)??undefined;fileState.value.preview.value={ids:movingMaskIds(props.source,props.selectedMaskId||''),delta:[0,0,0],axis:props.sliceAxis}}catch(error){pointerUp();emit('error',error instanceof Error?error.message:'请选择掩膜')}}
 }
@@ -386,7 +390,7 @@ function pointerDown(event: PointerEvent) {
 function imagePoint(x: number, y: number): [number, number] | null {
   const data = volume.value, orientation = geometry.value
   if (!data || !orientation || !container.value) return null
-  const w = container.value.clientWidth, h = container.value.clientHeight - 28
+  const w = Math.max(1, container.value.clientWidth), h = Math.max(1, container.value.clientHeight - 28)
   const scale = Math.min(w / Math.max(1, orientation.width), h / Math.max(1, orientation.height)) * .88 * zoom
   const px = (x - w / 2 - pan[0]) / scale, py = (y - h / 2 - pan[1]) / scale, determinant = orientation.a * orientation.d - orientation.b * orientation.c
   if (Math.abs(determinant) < 1e-12) return null
@@ -401,29 +405,35 @@ function locateAt(x: number, y: number) {
   point[axes[0]] = local[0] * strides[0]; point[axes[1]] = local[1] * strides[1]
   setReadingCrosshair(props.source.id, point)
 }
-function brushAt(x: number, y: number) {
-  const data = volume.value, orientation = geometry.value
+function brushAt(x: number, y: number, mode: 'brush' | 'erase') {
+  const data = volume.value, local = imagePoint(x, y)
   const labels = selectedLabels.value, entry = draft.value
-  if (!data || !labels || !entry || !orientation || !container.value || !editing.value) return
-  const cssWidth = container.value.clientWidth, cssHeight = container.value.clientHeight - 28
-  const scale = Math.min(cssWidth / Math.max(1, orientation.width), cssHeight / Math.max(1, orientation.height)) * 0.88 * zoom
-  const px = (x - cssWidth / 2 - pan[0]) / scale, py = (y - cssHeight / 2 - pan[1]) / scale
-  const determinant = orientation.a * orientation.d - orientation.b * orientation.c
-  if (Math.abs(determinant) < 1e-12) return
-  const cx = (orientation.d * px - orientation.c * py) / determinant + data.dimensions[0] / 2 - 0.5
-  const cy = (-orientation.b * px + orientation.a * py) / determinant + data.dimensions[1] / 2 - 0.5
+  if (!data || !labels || !entry || !local || !editing.value) return false
+  const [cx, cy] = local
   const radius = Math.max(0.5, props.brushSize / 2)
   const nx = data.dimensions[0], ny = data.dimensions[1]
   let changed = false
+  const applyVoxel = (ix: number, iy: number) => {
+    const index = ix + nx * iy, previous = labels[index]
+    let value = previous
+    if (generic.value) value = mode === 'erase' ? 0 : 1
+    else if (mode === 'erase') { if (props.zone === 1) value = 0; else if (previous === props.zone) value = 1 }
+    else if (props.zone !== 1 || previous === 0) value = props.zone
+    if (value !== previous) {
+      entry.history.writeGlobal(globalIndex(index, data), previous, value)
+      labels[index] = value
+      changed = true
+    }
+  }
+  // A small eraser can miss every voxel centre on coarse grids even when the
+  // pointer is visibly over a mask pixel. Always include the pixel it points to.
+  if (mode === 'erase' && cx >= -0.5 && cy >= -0.5 && cx < nx - 0.5 && cy < ny - 0.5) {
+    applyVoxel(Math.round(cx), Math.round(cy))
+  }
   for (let iy = Math.max(0, Math.ceil(cy - radius / data.spacing[1])); iy <= Math.min(ny - 1, Math.floor(cy + radius / data.spacing[1])); iy++) {
     for (let ix = Math.max(0, Math.ceil(cx - radius / data.spacing[0])); ix <= Math.min(nx - 1, Math.floor(cx + radius / data.spacing[0])); ix++) {
       if (((ix - cx) * data.spacing[0]) ** 2 + ((iy - cy) * data.spacing[1]) ** 2 > radius ** 2) continue
-      const index = ix + nx * iy, previous = labels[index], global = globalIndex(index, data)
-      let value = previous
-      if (generic.value) value = props.tool === 'erase' ? 0 : 1
-      else if (props.tool === 'erase') { if (props.zone === 1) value = 0; else if (previous === props.zone) value = 1 }
-      else if (props.zone !== 1 || previous === 0) value = props.zone
-      if (value !== previous) { entry.history.writeGlobal(global, previous, value); labels[index] = value; changed = true }
+      applyVoxel(ix, iy)
     }
   }
   return changed
@@ -435,6 +445,7 @@ function publishBrushChanges() {
 }
 function pointerMove(event: PointerEvent) {
   if (!volume.value || !canvas.value) return
+  if (dragging && dragging.pointerId !== event.pointerId) return
   const [x, y] = localPoint(event)
   hoverPoint = [x, y]; requestProbe()
   if (!dragging) return
@@ -442,7 +453,7 @@ function pointerMove(event: PointerEvent) {
   if (dragging.mode === 'brush' || dragging.mode === 'erase') {
     const steps = Math.max(1, Math.ceil(Math.hypot(dx, dy) / 2))
     let changed = false
-    for (let step = 1; step <= steps; step++) changed = brushAt(dragging.x + dx * step / steps, dragging.y + dy * step / steps) || changed
+    for (let step = 1; step <= steps; step++) changed = brushAt(dragging.x + dx * step / steps, dragging.y + dy * step / steps, dragging.mode) || changed
     if (changed) publishBrushChanges()
   } else if (dragging.mode === 'pan') { pan = [pan[0] + dx, pan[1] + dy]; requestRender() }
   else if (dragging.mode === 'zoom') { zoom = Math.max(0.1, Math.min(30, zoom * Math.exp(-dy / 180))); requestRender() }
@@ -454,12 +465,12 @@ function pointerMove(event: PointerEvent) {
   else return
   dragging.x = x; dragging.y = y
 }
-function pointerUp() {
-  if (!dragging) return
+function pointerUp(event?: PointerEvent) {
+  if (!dragging || (event && event.pointerId !== dragging.pointerId)) return
   const previous = dragging; dragging = null
   if (canvas.value?.hasPointerCapture(previous.pointerId)) canvas.value.releasePointerCapture(previous.pointerId)
   if(previous.mode==='mask-move'&&props.source&&fileState.value?.preview.value){const delta=[...fileState.value.preview.value.delta] as [number,number,number];void translateMask(props.source,props.selectedMaskId||'',delta).then(result=>{if(result.clippedVoxels)emit('notice',`已平移掩膜，${result.clippedVoxels} 个体素移出图像边界，可撤销恢复`);emit('changed',props.source?sourceMaskDirty(props.source.id):false)}).catch(error=>emit('notice',error instanceof Error?error.message:'掩膜平移失败'));return}
-  rememberViewState();draft.value?.history.commit(); emit('changed', props.source ? sourceMaskDirty(props.source.id) : false)
+  rememberViewState();previous.history?.commit(); emit('changed', props.source ? sourceMaskDirty(props.source.id) : false)
 }
 function wheel(event: WheelEvent) {
   if (!volume.value) return

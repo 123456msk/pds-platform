@@ -7,8 +7,10 @@ from sqlalchemy.orm import Session
 from app.core import storage
 from app.models import AnalysisJob, Examination, ImagingSeries, ImagingStudy, ImportJob, Patient
 from app.modules.imaging.storage import model_input_metadata, public_metadata
-from .artifacts import VerifiedArtifacts, cached_sha256, copy_with_digest, current_cached_digest, write_json
-from .contracts import AnalysisError, PipelineContext, VolumeInput
+from .artifacts import (
+    VerifiedArtifacts, cached_sha256, copy_with_digest, current_cached_digest, file_version,
+)
+from .contracts import AnalysisError, FILE_PREFIX, PipelineContext, VolumeInput
 from .schemas import AnalysisInput
 
 ACTIVE = ['queued', 'running']
@@ -73,29 +75,35 @@ def snapshot_inputs(db: Session, exam: Examination, payload: AnalysisInput) -> d
     return result
 
 
-def materialize(snapshot: dict, root: Path, model_root: Path, checkpoint, timeout: int,
-                *, verified_artifacts: VerifiedArtifacts | None = None) -> PipelineContext:
+def materialize(snapshot: dict, root: Path, job_root: Path, model_root: Path, checkpoint, timeout: int,
+                *, verified_artifacts: VerifiedArtifacts | None = None, input_staging: Path | None = None) -> PipelineContext:
+    """Stage the run's shared model inputs once per job; published as <job>/input/."""
     verified = {} if verified_artifacts is None else verified_artifacts
+    staging = input_staging or job_root / '.input-staging'
+    shared_inputs = job_root / 'input'
     volumes = {}
     for kind, value in snapshot['series'].items():
         checkpoint()
         source = storage.absolute_path(value['volume_id'], value['nifti_path'])
         if not source.is_file():
             raise AnalysisError(f'{kind.upper()} 输入已不存在')
-        image = root / 'inputs' / f'{kind}.nii.gz'
+        image = (shared_inputs if shared_inputs.is_dir() else staging) / f'{FILE_PREFIX[kind]}.nii.gz'
         image.parent.mkdir(parents=True, exist_ok=True)
-        # A parent copy has already been checked against the parent's manifest.
-        # Compare that same digest with this task's input snapshot.
+        # The same run materialized its inputs in an earlier phase; reverify
+        # the exact bytes instead of copying a second copy per phase.
         try:
             if not image.is_file():
+                if image.parent == shared_inputs:
+                    raise ValueError('流程共享输入缺失')
                 verified[image.resolve()] = copy_with_digest(source, image, value['sha256'], checkpoint)
             else:
                 checksum = current_cached_digest(image, verified) or cached_sha256(image)
                 if checksum != value['sha256']:
                     raise ValueError('影像摘要与任务快照不一致')
+                verified[image.resolve()] = (file_version(image), checksum)
         except (OSError, ValueError) as error:
             raise AnalysisError(f'{kind.upper()} 影像已发生变化，请重新核查后提交') from error
-        # Immutable byte-for-byte copy of the exact standard volume the viewer
+        # Immutable view of the exact standard volume the viewer
         # sees. Model-specific tensor preparation belongs to its provider.
         header_image = nib.load(str(image))
         import numpy as np
@@ -109,8 +117,9 @@ def materialize(snapshot: dict, root: Path, model_root: Path, checkpoint, timeou
         if archive and (not archive.is_file() or cached_sha256(archive) != value['archive_sha256']):
             raise AnalysisError(f'{kind.upper()} 原始归档已发生变化')
         volumes[kind] = VolumeInput(value['series_id'], kind, image, archive, value)
-    write_json(root / 'input.json', snapshot)
-    return PipelineContext(root, volumes, snapshot, model_root, checkpoint, timeout, verified_artifacts=verified)
+    return PipelineContext(root=root, volumes=volumes, request=snapshot, model_root=model_root,
+                           job_root=job_root, checkpoint=checkpoint, timeout_seconds=timeout,
+                           verified_artifacts=verified, input_staging=staging)
 
 
 def available_inputs(db: Session, examination_id: int) -> list[dict]:

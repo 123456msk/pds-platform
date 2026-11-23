@@ -134,7 +134,8 @@ def _has_link(path: Path):
 
 def job_directories(job, exam):
     """Resolve and verify lexical ownership before any recursive removal."""
-    if not re.fullmatch(r'(?:JOB|EDIT)-[A-Za-z0-9-]{1,60}', job.job_no):
+    directory = (job.input_snapshot or {}).get('run_dir') or job.job_no
+    if not re.fullmatch(r'(?:JOB|EDIT)-[A-Za-z0-9-]{1,60}', directory):
         raise ValueError('Invalid analysis directory name')
     configured = storage.resolve_volume(job.volume_id)
     if not configured.is_absolute():
@@ -142,7 +143,7 @@ def job_directories(job, exam):
     volume = configured.resolve()
     bases = [volume / f'PT{exam.patient_id:04d}' / f'{exam.exam_date:%Y-%m-%d}_EX{exam.id:04d}',
         volume / f'PT{exam.patient_id}' / f'EX{exam.id}']
-    candidates = [base / 'analysis' / job.job_no for base in bases]
+    candidates = [base / 'analysis' / directory for base in bases]
     for candidate in candidates:
         resolved = candidate.resolve()
         if resolved != candidate or not resolved.is_relative_to(volume) or resolved == volume:
@@ -154,7 +155,8 @@ def job_directories(job, exam):
             cursor = cursor.parent
     if job.output_path:
         output = storage.absolute_path(job.volume_id, job.output_path)
-        if not any(output != candidate and output.is_relative_to(candidate) for candidate in candidates):
+        # 单 JOB 格式中 output_path 就是 JOB 根目录本身；旧格式指向其 attempt 子目录。
+        if not any(output.is_relative_to(candidate) for candidate in candidates):
             raise ValueError('Output is outside its analysis directory')
     return candidates
 
@@ -172,13 +174,19 @@ def _clean_directory(path: Path):
 
 def cleanup_deleted(db, exam, jobs):
     pending = []
+    live = db.execute(select(AnalysisJob.volume_id, AnalysisJob.job_no, AnalysisJob.input_snapshot['run_dir'])
+        .where(AnalysisJob.examination_id == exam.id, AnalysisJob.status != DELETED)).all()
+    shared = {(volume_id, run_dir or job_no) for volume_id, job_no, run_dir in live}
     for job in jobs:
         info = deepcopy((job.result or {}).get('deletion', {}))
         if job.status != DELETED or not info.get('cleanup_pending'):
             continue
         try:
-            for path in job_directories(job, exam):
-                _clean_directory(path)
+            paths = job_directories(job, exam)
+            run_dir = (job.input_snapshot or {}).get('run_dir') or job.job_no
+            if (job.volume_id, run_dir) not in shared:
+                for path in paths:
+                    _clean_directory(path)
             info.update(cleanup_pending=False, cleaned_at=now().isoformat())
         except (OSError, ValueError, RuntimeError, storage.StorageError):
             pending.append(job.id)

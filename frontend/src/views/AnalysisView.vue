@@ -14,7 +14,7 @@ import { workflowApi, canEnterAnalysis, type Workflow, type AnalysisJob, type An
 import { useImagingImportsStore } from '../stores/imagingImports'
 import { analysisAxis, toNativeRange, toDisplayRange, sameNativeRange } from '../utils/analysisRanges'
 
-const clock = ref(Date.now()), submittingPhase = ref('')
+const clock = ref(Date.now()), submittingPhase = ref(''), confirmingJob = ref<number>()
 let clockTimer: ReturnType<typeof setInterval> | undefined
 onMounted(() => { clockTimer = setInterval(() => { clock.value = Date.now() }, 1000) })
 onBeforeUnmount(() => { if (clockTimer) clearInterval(clockTimer) })
@@ -199,6 +199,23 @@ async function run(phase: string) {
   } catch (error) { ElMessage.error((error as Error).message) }
   finally { busy.value = false; submittingPhase.value = '' }
 }
+async function confirmResult(job: AnalysisJob) {
+  if (locked.value || job.status !== 'succeeded' || !needsConfirmation(job)) return
+  try {
+    await ElMessageBox.confirm('请确认你已核对该阶段的影像和掩膜。确认后可进入下一步。', '确认分析结果', {
+      confirmButtonText: '确认结果', cancelButtonText: '取消', type: 'warning',
+    })
+  } catch { return }
+  if (locked.value || state.value?.stages[phaseOf(job)]?.id !== job.id) return
+  busy.value = true
+  confirmingJob.value = job.id
+  try {
+    await workflowApi.confirm(job.id, job.result.revision?.id)
+    await header.value?.refresh()
+    ElMessage.success('此阶段结果已确认')
+  } catch (error) { ElMessage.error((error as Error).message) }
+  finally { busy.value = false; confirmingJob.value = undefined }
+}
 async function cancel(job: AnalysisJob) { if (recordReadonly.value) return; try { await workflowApi.cancel(job.id); await header.value?.refresh() } catch (error) { ElMessage.error((error as Error).message) } }
 function openWorkspace(job: AnalysisJob, requestedMode = previewMode.value) {
   const current = Object.values(state.value?.stages || {}).some(item => item.id === job.id)
@@ -273,7 +290,7 @@ async function retryCleanup() {
             <div class="task-pulse" role="status" aria-label="任务正在执行，当前阶段没有可用的百分比"><i /></div>
           </template>
           <ElAlert v-else-if="state.stages[stage.id]?.error" :title="state.stages[stage.id]!.error" type="error" :closable="false" />
-          <p v-else-if="state.stage_states?.[stage.id]?.status === 'needs_rerun'" class="state-hint">{{ state.stage_states[stage.id]?.reason }}</p>
+          <p v-else-if="state.stage_states?.[stage.id]?.reason && state.stage_states[stage.id]?.status !== 'not_started'" class="state-hint">{{ state.stage_states[stage.id]?.reason }}</p>
           <p v-else-if="stage.id === 'prediction' && state.stages[stage.id]?.status === 'succeeded'">评估结果已生成</p>
           <p v-else-if="blockedReason(stage.id)" class="state-hint">{{ blockedReason(stage.id) }}</p>
           <p v-else>{{ state.stages[stage.id]?.result.review_status === 'confirmed' ? '结果已确认' : state.stages[stage.id]?.status === 'succeeded' ? '结果已生成，等待核对' : '资料就绪，可以开始' }}</p>
@@ -289,7 +306,19 @@ async function retryCleanup() {
             </ul>
           </details>
         </div>
-        <div class="stage-actions"><ElButton v-if="['queued', 'running'].includes(state.stages[stage.id]?.status || '')" type="danger" plain :disabled="recordReadonly" @click="cancel(state.stages[stage.id]!)">取消任务</ElButton><template v-else><ElButton v-if="state.stages[stage.id]?.status === 'succeeded'" type="primary" :icon="View" @click="openResult(state.stages[stage.id]!)">{{ stage.id === 'prediction' || state.stages[stage.id]?.result.review_status === 'confirmed' ? '查看结果' : '查看与调整' }}</ElButton><ElButton :type="state.stages[stage.id]?.status === 'succeeded' ? 'default' : 'primary'" :disabled="!canRun(stage.id)" :loading="submittingPhase === stage.id" @click="run(stage.id)">{{ submittingPhase === stage.id ? '正在提交' : state.stages[stage.id] ? '重新执行' : verbs[stage.id] }}</ElButton></template></div>
+        <div class="stage-actions">
+          <ElButton v-if="['queued', 'running'].includes(state.stages[stage.id]?.status || '')" type="danger" plain
+            :disabled="recordReadonly" @click="cancel(state.stages[stage.id]!)">取消任务</ElButton>
+          <template v-else>
+            <ElButton v-if="state.stages[stage.id]?.status === 'succeeded'" type="primary" :icon="View"
+              @click="openResult(state.stages[stage.id]!)">{{ needsConfirmation(state.stages[stage.id]!) ? '查看与调整' : '查看结果' }}</ElButton>
+            <ElButton v-if="state.stages[stage.id]?.status === 'succeeded' && needsConfirmation(state.stages[stage.id]!)"
+              type="success" plain :disabled="locked" :loading="confirmingJob === state.stages[stage.id]?.id"
+              @click="confirmResult(state.stages[stage.id]!)">确认结果</ElButton>
+            <ElButton :type="state.stages[stage.id]?.status === 'succeeded' ? 'default' : 'primary'"
+              :disabled="!canRun(stage.id)" :loading="submittingPhase === stage.id" @click="run(stage.id)">{{ submittingPhase === stage.id ? '正在提交' : state.stages[stage.id] ? '重新执行' : verbs[stage.id] }}</ElButton>
+          </template>
+        </div>
       </section>
     </div>
     <PsmaHotspotsPanel :examination-id="eid" :alignment-job="state.stages.alignment" :original-series="state.selected_series" />

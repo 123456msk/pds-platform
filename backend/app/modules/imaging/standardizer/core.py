@@ -119,7 +119,7 @@ def describe_transform(image) -> dict:
     }
 
 
-def canonicalize_image(image, *, checkpoint=lambda: None):
+def canonicalize_image(image, *, checkpoint=lambda: None, values_checked=False):
     """Return (NIfTI, transform). The returned data is a permutation/flip view.
 
     Scaling from the source header is applied once by nibabel's ArrayProxy;
@@ -128,11 +128,12 @@ def canonicalize_image(image, *, checkpoint=lambda: None):
     transform = describe_transform(image)
     checkpoint()
     values = np.asanyarray(image.dataobj)
-    # Check one source slab at a time to avoid a second full-size boolean array.
-    for index in range(values.shape[0]):
-        checkpoint()
-        if not np.isfinite(values[index]).all():
-            raise StandardizationError('Image contains nonfinite voxel values')
+    if not values_checked and values.dtype.kind == 'f':
+        # Check one source slab at a time to avoid a second full-size boolean array.
+        for index in range(values.shape[0]):
+            checkpoint()
+            if not np.isfinite(values[index]).all():
+                raise StandardizationError('Image contains nonfinite voxel values')
     values = apply_orientation(values, np.asarray(transform['orientation_transform']))
     header = image.header.copy()
     header.set_data_dtype(values.dtype)

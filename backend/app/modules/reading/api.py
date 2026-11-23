@@ -234,7 +234,8 @@ def reading_catalogue(examination_id: int, job_id: int | None = Query(None, gt=0
                     'examination_id': examination_id,
                     'label': f'{KIND_LABELS[kind]} · {PHASE_LABELS.get(phase, phase)} · {job.job_no}',
                     'kind': kind, 'stage': phase, 'series_id': item.get('series_id'), 'job_id': job.id,
-                    'job_no': job.job_no, 'review_status': (job.result or {}).get('review_status', 'pending'),
+                    'job_no': job.job_no, 'mask_revision': ((job.result or {}).get('revision') or {}).get('id', ''),
+                    'review_status': (job.result or {}).get('review_status', 'pending'),
                     'is_current': job.id in current_ids,
                     'editable': job.id in current_ids and phase in {'segmentation', 'alignment'} and len(masks) == 3
                         and not active and not importing and not (exam.workflow or {}).get('archived_report_id'),
@@ -276,6 +277,7 @@ class MaskRevisionBase(BaseModel):
     base_source_id: str = Field(min_length=1, max_length=100)
     base_grid_id: str = Field(min_length=1, max_length=64)
     base_image_content_id: str = Field(min_length=1, max_length=64)
+    base_mask_revision: str | None = Field(default=None, max_length=64)
 
 
 class MaskRevisionInput(MaskRevisionBase):
@@ -302,6 +304,7 @@ def save_mask_files(examination_id: int, request: Request, job_id: int = Form(gt
     base_source_id: str = Form(min_length=1, max_length=100), mask_files: list[UploadFile] = File(),
     base_grid_id: str = Form(min_length=1, max_length=64),
     base_image_content_id: str = Form(min_length=1, max_length=64),
+    base_mask_revision: Annotated[str | None, Form(max_length=64)] = None,
     user=Depends(clinical), db: Session = Depends(db_session)):
     from types import SimpleNamespace
     from app.modules.imaging.storage import _native_temp
@@ -318,7 +321,7 @@ def save_mask_files(examination_id: int, request: Request, job_id: int = Form(gt
                 shutil.copyfileobj(file.file, target, length=1024 * 1024)
             paths[expected[file.filename]] = path
         payload = SimpleNamespace(job_id=job_id, kind=kind, base_source_id=base_source_id,
-            base_grid_id=base_grid_id, base_image_content_id=base_image_content_id)
+            base_grid_id=base_grid_id, base_image_content_id=base_image_content_id, base_mask_revision='' if base_mask_revision == 'initial' else base_mask_revision)
         return save_revision(db, request, user, examination_id, payload, replacement_paths=paths)
 
 

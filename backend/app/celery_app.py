@@ -1,5 +1,8 @@
 """Celery 应用：Redis 作为 broker，任务状态以数据库为唯一事实来源。"""
+from threading import Thread
+
 from celery import Celery
+from celery.signals import worker_init, worker_process_init, worker_process_shutdown, worker_shutdown
 from .core.config import Settings
 
 settings = Settings.from_env()
@@ -33,3 +36,30 @@ def configure(settings: Settings):
     celery.conf.task_soft_time_limit = settings.analysis_soft_time_limit
     celery.conf.task_time_limit = settings.analysis_soft_time_limit + 60
     celery.conf.broker_transport_options = {"visibility_timeout": settings.analysis_soft_time_limit + 120}
+
+
+_preload_segmentation = False
+
+
+@worker_init.connect
+def _select_segmentation_preload(sender, **kwargs):
+    global _preload_segmentation
+    # One resident process owns both segmentation models. Avoid starting
+    # competing copies in multi-process or imaging workers.
+    _preload_segmentation = (sender.app is celery and sender.concurrency == 1
+                             and 'analysis' in sender.app.amqp.queues.consume_from)
+
+
+@worker_process_init.connect
+def _start_segmentation_preload(**kwargs):
+    if _preload_segmentation:
+        from .modules.analysis.algorithms.segmentation.resident import warm_models
+        Thread(target=warm_models, args=(Settings.from_env(),), name='pds-segmentation-preload', daemon=True).start()
+
+
+@worker_process_shutdown.connect
+@worker_shutdown.connect
+def _stop_segmentation_preload(**kwargs):
+    if _preload_segmentation:
+        from .modules.analysis.algorithms.segmentation.resident import shutdown
+        shutdown()

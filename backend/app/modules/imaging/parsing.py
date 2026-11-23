@@ -33,6 +33,7 @@ from SimpleITK import ImageSeriesReader_GetGDCMSeriesFileNames
 from app.core.config import MAX_ARCHIVE_COMPRESSION_RATIO
 from app.core.config import MAX_ARCHIVE_MEMBERS
 from app.core.config import MAX_ARCHIVE_UNCOMPRESSED_BYTES
+from .standardizer.dicom import DicomHeader, ArchivedSource, describe_dicom_header, source_version
 
 DICOM_SUFFIXES = {".dcm", ".ima"}
 NIFTI_SUFFIXES = {".nii", ".nii.gz", ".gz"}
@@ -91,6 +92,8 @@ class DicomRecord:
     temporal_position: str = ""
     acquisition_number: str = ""
     echo_number: str = ""
+    conversion_header: DicomHeader | None = field(default=None, repr=False, compare=False)
+    header_version: tuple[int, int, int, int, int] | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -166,9 +169,10 @@ def _validate_archive(members: list[zipfile.ZipInfo]) -> None:
             raise ParseError(f"ZIP 条目压缩比异常：{member.filename}")
 
 
-def _read_dicom_record(path: Path) -> DicomRecord | None:
+def _read_dicom_record(path: Path, *, prepare_conversion: bool = False) -> DicomRecord | None:
     """读取单个 DICOM 文件的元数据。失败返回 None（交给调用方标记异常）。"""
     try:
+        version = source_version(path) if prepare_conversion else None
         ds = pydicom.dcmread(str(path), stop_before_pixels=True, force=True)
     except Exception:
         return None
@@ -181,9 +185,19 @@ def _read_dicom_record(path: Path) -> DicomRecord | None:
         if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", uid) or len(uid) > 64:
             return None
     try:
-        return _dicom_record(path, ds, position, orientation, spacing)
+        record = _dicom_record(path, ds, position, orientation, spacing)
     except (ValueError, TypeError, OverflowError):
         return None
+    if prepare_conversion:
+        try:
+            record.conversion_header = describe_dicom_header(path.resolve(), ds)
+        except (ValueError, TypeError, OverflowError, AttributeError):
+            # Archive still succeeds if strict geometry parsing later fails.
+            pass
+        if source_version(path) != version:
+            raise ParseError("读取期间 DICOM 源文件发生变化")
+        record.header_version = version
+    return record
 
 
 def _diffusion_metadata(ds):
@@ -245,7 +259,7 @@ def _dicom_record(path, ds, position, orientation, spacing) -> DicomRecord:
     )
 
 
-def extract_dicom_zip(zip_path: Path, destination: Path) -> list[DicomRecord]:
+def extract_dicom_zip(zip_path: Path, destination: Path, *, prepare_conversion: bool = False) -> list[DicomRecord]:
     """解压 ZIP 并读取其中的 DICOM 文件（含安全校验）。"""
     destination.mkdir(parents=True, exist_ok=True)
     records: list[DicomRecord] = []
@@ -261,7 +275,7 @@ def extract_dicom_zip(zip_path: Path, destination: Path) -> list[DicomRecord]:
             extracted = destination / f"{len(records):06d}_{name.name}"
             with archive.open(member) as source, extracted.open("wb") as target:
                 shutil.copyfileobj(source, target)
-            record = _read_dicom_record(extracted)
+            record = _read_dicom_record(extracted, prepare_conversion=prepare_conversion)
             if record is None:
                 extracted.unlink(missing_ok=True)
                 continue
@@ -491,11 +505,13 @@ def spatially_ordered_paths(directory: Path) -> list[Path]:
     return [Path(p) for p in ImageSeriesReader_GetGDCMSeriesFileNames(str(directory))]
 
 
-def convert_to_nifti(dicom_paths: list[Path], output_path: Path) -> dict:
+def convert_to_nifti(dicom_paths: list[Path], output_path: Path, *, headers: dict[Path, DicomHeader] | None = None,
+                     archived_sources: dict[Path, ArchivedSource] | None = None, overwrite: bool = False) -> dict:
     """Shared standalone conversion: physical sorting, scaling once, LPI/mm output."""
     from .standardizer import StandardizationError
     from .standardization import standardize_dicom
     try:
-        return standardize_dicom(dicom_paths, output_path)
+        return standardize_dicom(dicom_paths, output_path, headers=headers, archived_sources=archived_sources,
+                                 overwrite=overwrite)
     except StandardizationError as error:
         raise ParseError(str(error)) from error

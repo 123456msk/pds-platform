@@ -4,9 +4,43 @@ PDS 提供患者与检查管理、MRI / CT / PSMA PET 影像导入、阅片和 M
 
 前端使用 Vue 3、TypeScript、Vite 和 Element Plus；后端使用 FastAPI、SQLAlchemy 和 Alembic；数据存储使用 MySQL，影像导入与 AI 分析通过 Celery + Redis 执行。
 
-## 模型权重
+## GitHub 下载、拉取和上传
 
-默认分割与预测模型位于 `backend/artifacts/models/`。首次克隆后，在仓库根目录执行 `git lfs install` 和 `git lfs pull`，下载模型权重。也可通过 `PDS_MODEL_ROOT` 指向兼容模型目录，目录和文件名需满足 `backend/app/modules/analysis/providers.py` 的登记规则。缺少依赖或权重时，分析工作流会报告缺失项。
+项目使用 [私有仓库](https://github.com/123456msk/pds-platform) 的 `main` 分支。请使用有仓库权限的 GitHub 账号，并在本机安装 Git 和 Git LFS。
+
+### 首次克隆
+
+```powershell
+git lfs install
+git clone https://github.com/123456msk/pds-platform.git
+Set-Location pds-platform
+git lfs pull
+```
+
+### 拉取最新版本
+
+在克隆得到的 `pds-platform` 根目录运行。先处理需要保留的本地改动，再拉取远端版本。
+
+```powershell
+git status --short
+git switch main
+git pull --ff-only origin main
+git lfs pull
+```
+
+### 提交并上传改动
+
+同样在仓库根目录的 `main` 分支操作。下面以提交 README 为例，将文件名和提交说明换成这次的实际改动。
+
+```powershell
+git status --short
+git add -- README.md
+git diff --cached --stat
+git commit -m "更新项目文档"
+git push origin main
+```
+
+提交前核对暂存列表，仅提交准备分享的项目文件。患者影像、数据库、备份和本地凭据存放在 Git 仓库之外。
 
 ## 主要功能
 
@@ -29,7 +63,7 @@ pds-platform/
 │  │  └─ modules/            账号、病例、影像、阅片、分析、报告等模块
 │  ├─ migrations/            数据库迁移
 │  ├─ tests/                 后端回归检查
-│  ├─ artifacts/models/      本地模型权重（不入库）
+│  ├─ artifacts/models/      默认权重（Git LFS 下载）
 │  ├─ data/                  影像、分析产物与本地备份（不入库）
 │  ├─ requirements-web.txt   网站与影像处理依赖
 │  └─ requirements.txt       完整 AI 依赖，包含网站依赖
@@ -148,7 +182,7 @@ Set-Location backend
 
 ### 4. 准备模型并启动
 
-AI 权重不随源码分发。将兼容模型放入 `backend/artifacts/models/`，或通过 `PDS_MODEL_ROOT` 指定位置，目录和文件名需满足 `backend/app/modules/analysis/providers.py` 的登记规则。缺少依赖或权重时，分析工作流会报告缺失项。
+默认分割与预测权重通过 `git lfs pull` 下载到 `backend/artifacts/models/`。自备模型也可通过 `PDS_MODEL_ROOT` 指定位置，目录和文件名需满足 `backend/app/modules/analysis/providers.py` 的登记规则。缺少依赖或权重时，分析工作流会报告缺失项。
 
 完成初始化后，按“本地启动”分别启动后端、前端。
 
@@ -162,7 +196,7 @@ AI 权重不随源码分发。将兼容模型放入 `backend/artifacts/models/`�
 
 远程大影像按当前切片读取，先显示只读小预览，再自动补齐原始分辨率；预览阶段禁止编辑。原始切片按原数据类型和强度无损传输，最近查看的层保存在有上限的内存缓存中，翻层取消过期请求。三维 Mask 按需加载采样表面，不下载完整灰度影像；这不改变模型输入、保存的 Mask 或原始影像。服务器首次打开压缩 NIfTI 仍需本地解压，缓存默认位于系统临时目录的 `pds-reading-cache`，可通过 `PDS_READING_CACHE` 指定位置。
 
-分割在独立常驻进程中使用 CUDA，连续任务复用模型；对齐和风险预测保留原有 CPU 算法。页面显示实际设备和阶段耗时，不根据等待时间模拟百分比。PSMA 热力图以连续冷暖色显示源 PET 摄取强弱，所有切片共用色标范围；支持显示范围、透明度、热力层与 Mask 边界开关。只有 PET Mask 内有效数据参与显示映射，颜色限制在 T2WI 的前列腺 Mask 内，不修改原影像或分割结果。当前逆向映射复用既有近似配准，医生须核对叠加位置。热力颜色不代表良恶性或病灶分级，系统不自动将其作为免穿刺依据。
+单并发分析 Worker 启动后在后台预热两套分割模型。分割在独立常驻进程中使用 CUDA，连续任务复用模型；对齐和风险预测保留原有 CPU 算法。页面显示实际设备和阶段耗时，不根据等待时间模拟百分比。PSMA 热力图以连续冷暖色显示源 PET 摄取强弱，所有切片共用色标范围；支持显示范围、透明度、热力层与 Mask 边界开关。只有 PET Mask 内有效数据参与显示映射，颜色限制在 T2WI 的前列腺 Mask 内，不修改原影像或分割结果。当前逆向映射复用既有近似配准，医生须核对叠加位置。热力颜色不代表良恶性或病灶分级，系统不自动将其作为免穿刺依据。
 
 已有热力图直接复用，只有主动选择“重新计算”才重新生成。较早生成的热力图可在后台补齐靶点位置，无需重跑模型。位置来自映射后高摄取区域的峰值，表格显示 MRI 层号、LPS 毫米坐标和映射摄取值；它们用于阅片定位，不自动判定病灶性质。
 

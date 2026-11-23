@@ -1,4 +1,3 @@
-import json
 import os
 import signal
 import subprocess
@@ -37,28 +36,31 @@ class NnUNetProstateSegmenter:
         for path in checkpoint_paths(context.model_root, self.model_subdir):
             if not path.is_file():
                 raise AnalysisError(f'分割权重缺失：{path.name}')
-        directory = context.root / 'segmentation/t2w'
-        directory.mkdir(parents=True)
+        input_dir = context.root / 'input'
+        results_dir = context.root / 'results'
+        input_dir.mkdir(parents=True)
+        results_dir.mkdir(parents=True, exist_ok=True)
         # Segmentation always receives the complete T2W volume. Physician slice
         # selections are alignment ROIs, never segmentation input restrictions.
         from app.modules.analysis.geometry import spatial_image, write_image
         reference = spatial_image(context.volumes['t2w'].image)
         # A lossless axis permutation/flip makes equivalent native storage
         # orders identical for this model. It never selects or drops slices.
-        model_input = write_image(sitk.DICOMOrient(reference, 'LPS'), directory / 'model_input.nii.gz')
+        model_input = write_image(sitk.DICOMOrient(reference, 'LPS'), input_dir / 'mri.nii.gz')
         from .resident import infer
-        reused = infer(context, model_input, context.model_root / self.model_subdir, directory)
-        runtime = json.loads((directory / 'runtime.json').read_text(encoding='utf-8'))
-        runtime['resident_reused'] = reused
+        runtime = infer(context, model_input, context.model_root / self.model_subdir, results_dir)
+        # prepared_input is an nnU-Net internal tensor snapshot with no
+        # clinical value; the published input is mri.nii.gz itself.
+        (results_dir / 'prepared_input.nii.gz').unlink(missing_ok=True)
         context.progress('恢复标准影像网格并保存分割结果')
         for zone in ZONES:
-            for suffix, interpolator, dtype in [('', sitk.sitkNearestNeighbor, sitk.sitkUInt8),
+            for suffix, interpolator, dtype in [('_mask', sitk.sitkNearestNeighbor, sitk.sitkUInt8),
                 ('_probability', sitk.sitkLinear, sitk.sitkFloat32)]:
-                path = directory / f'{zone}{suffix}.nii.gz'
+                path = results_dir / f'mri{zone}{suffix}.nii.gz'
                 output = spatial_image(path)
                 write_image(sitk.Resample(output, reference, sitk.Transform(3, sitk.sitkIdentity), interpolator, 0, dtype), path)
         runtime.update(input_scope='complete_t2w', alignment_ranges_applied=False,
-            model_input='segmentation/t2w/model_input.nii.gz', mask_output_grid='full_standard_image',
+            model_input='input/mri.nii.gz', mask_output_grid='full_standard_image',
             spatial_contract='canonical-lpi-mm-v3',
             input_geometry=context.volumes['t2w'].metadata['model_input_metadata']['geometry'],
             reference_id=context.volumes['t2w'].metadata['model_input_metadata'].get('reference_id', ''),
@@ -66,4 +68,4 @@ class NnUNetProstateSegmenter:
                 {'operation': 'existing_model_resample_crop_pad', 'physical_geometry_preserved': True},
                 {'operation': 'resample_to_standard_input', 'interpolation': 'nearest_neighbor'}])
         return MaskSet(context.volumes['t2w'].series_id, 't2w', context.volumes['t2w'].image,
-            {zone: directory / f'{zone}.nii.gz' for zone in ZONES}, runtime)
+            {zone: results_dir / f'mri{zone}_mask.nii.gz' for zone in ZONES}, runtime)

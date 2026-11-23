@@ -82,9 +82,10 @@ def build_clinical_features(patient: dict, results_directory: Path) -> tuple[dic
     if missing_patient:
         raise ValueError(f"患者信息缺少字段：{sorted(missing_patient)}")
 
-    wg = calculate_mask_volume(results_directory / "mriwg_mask.nii.gz")
-    tz = calculate_mask_volume(results_directory / "mritz_mask.nii.gz")
-    pz = calculate_mask_volume(results_directory / "mripz_mask.nii.gz")
+    # 体积类临床特征统一从 PET 掩码计算（对齐后与 MRI 掩码同一空间，体积一致）。
+    wg = calculate_mask_volume(results_directory / "petwg_mask.nii.gz")
+    tz = calculate_mask_volume(results_directory / "pettz_mask.nii.gz")
+    pz = calculate_mask_volume(results_directory / "petpz_mask.nii.gz")
     zones = compute_zone_volumes(wg, tz, pz)
     pet_high = calculate_high_pet_volume(
         results_directory / "pet.nii.gz",
@@ -93,7 +94,7 @@ def build_clinical_features(patient: dict, results_directory: Path) -> tuple[dic
     volume_ml = float(wg["volume_ml"])
     psa = float(patient["psa"])
     if volume_ml <= 0:
-        raise ValueError("MRI WG 体积必须大于 0。")
+        raise ValueError("PET WG 体积必须大于 0。")
     features = {
         "age": float(patient["age"]),
         "PSA": psa,
@@ -110,17 +111,17 @@ def build_clinical_features(patient: dict, results_directory: Path) -> tuple[dic
             "age": "manifest.patient.age",
             "PSA": "manifest.patient.psa",
             "f_tPSA": "manifest.patient.ft_psa",
-            "volume_ml": "MRI mriwg_mask.nii.gz",
+            "volume_ml": "PET petwg_mask.nii.gz",
             "high_volume_ml": "PET pet.nii.gz within petwg_mask.nii.gz, values above masked 95th percentile",
-            "psad": "PSA / MRI WG volume_ml",
-            "tzv": "MRI mritz_mask.nii.gz",
-            "pzv": "MRI mripz_mask.nii.gz; fallback MRI WG - MRI TZ when PZ < 1 mL",
-            "pzratio": "MRI pzv / MRI WG volume_ml",
+            "psad": "PSA / PET WG volume_ml",
+            "tzv": "PET pettz_mask.nii.gz",
+            "pzv": "PET petpz_mask.nii.gz; fallback PET WG - PET TZ when PZ < 1 mL",
+            "pzratio": "PET pzv / PET WG volume_ml",
         },
-        "mri_wg": wg,
-        "mri_tz": tz,
-        "mri_pz": pz,
-        "mri_zones": zones,
+        "pet_wg": wg,
+        "pet_tz": tz,
+        "pet_pz": pz,
+        "pet_zones": zones,
         "pet_high": pet_high,
     }
     return features, details

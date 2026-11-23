@@ -70,6 +70,7 @@ export interface ReadingSource {
   examination_id?: number
   job_id?: number
   job_no?: string
+  mask_revision?: string
   review_status: string
   is_current: boolean
   editable: boolean
@@ -91,10 +92,11 @@ export type MaskVoxelPatch = Partial<Record<MaskZone, VoxelChange[]>>
 function revisionBase(source: ReadingSource) {
   const grid = source.image.geometry?.grid_id, content = source.image.content_id
   if (!grid || !content) throw new Error('影像版本信息不完整，请刷新影像后再保存修改')
-  return { base_grid_id: grid, base_image_content_id: content }
+  return { base_grid_id: grid, base_image_content_id: content, base_mask_revision: source.mask_revision ?? '' }
 }
 export interface MaskSaveResult {
   job_id: number
+  mask_revision?: string
   source_id: string
   review_status: string
   is_current: boolean
@@ -136,6 +138,7 @@ export const readingApi = {
     const body = new FormData()
     body.set('job_id', String(source.job_id)); body.set('kind', source.kind); body.set('base_source_id', source.id)
     body.set('base_grid_id', base.base_grid_id); body.set('base_image_content_id', base.base_image_content_id)
+    body.set('base_mask_revision', base.base_mask_revision || 'initial')
     for (const { zone, file } of masks) {
       if (file.size >= 1024 * 1024 && typeof CompressionStream !== 'undefined') {
         const compressed = await new Response(file.stream().pipeThrough(new CompressionStream('gzip'))).blob()

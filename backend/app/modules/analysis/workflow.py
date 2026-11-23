@@ -35,7 +35,7 @@ def choices(db, exam):
 def _workflow_jobs(db, examination_id):
     # DICOM snapshots contain every source instance. The workflow uses only
     # stage ancestry and range geometry, not the multi-megabyte input archive.
-    snapshot_keys = ('phase', 'workflow_revision', 'parent_job_id', 'spatial_contract', 'mri_range', 'ct_range')
+    snapshot_keys = ('phase', 'workflow_revision', 'parent_job_id', 'parent_mask_revision', 'historical_import', 'spatial_contract', 'mri_range', 'ct_range')
     names = ('id', 'job_no', 'patient_id', 'examination_id', 'modality', 'status', 'progress',
              'stage', 'attempts', 'error', 'created_at', 'started_at', 'finished_at', 'provider_snapshot', 'result')
     statement = select(*(getattr(AnalysisJob, name) for name in names),
@@ -53,21 +53,10 @@ def _workflow_jobs(db, examination_id):
 
 
 def current_jobs(db, exam, *, summaries=False):
-    revision = (exam.workflow or {}).get('revision', 0)
+    from app.modules.patients.dashboard import current_chain
     jobs = (_workflow_jobs(db, exam.id) if summaries else db.scalars(select(AnalysisJob)
         .where(AnalysisJob.examination_id == exam.id).order_by(AnalysisJob.id.desc())).all())
-    chain, parent = {}, None
-    for phase in PHASES:
-        job = next((j for j in jobs if j.input_snapshot.get('phase') == phase
-            and j.input_snapshot.get('workflow_revision') == revision
-            and j.input_snapshot.get('parent_job_id') == parent), None)
-        # Retain deletion tombstones in this lookup: removing the latest version
-        # must not silently promote an older result with the same parent.
-        if job is None or job.status == 'deleted':
-            break
-        chain[phase] = job
-        parent = job.id
-    return chain, [job for job in jobs if job.status != 'deleted']
+    return current_chain(exam, jobs), [job for job in jobs if job.status != 'deleted']
 
 
 def analysis_history(jobs):
@@ -105,7 +94,13 @@ def stage_states(chain, jobs):
             status = current.status
             if status == 'succeeded' and phase != 'prediction':
                 status = 'confirmed' if current.result.get('review_status') == 'confirmed' else 'pending_confirmation'
-            result[phase] = {'status': status, 'job_id': current.id, 'reason': ''}
+            reason = ''
+            if (previous and previous.id > current.id and previous.status in {'failed', 'canceled'}
+                    and previous.input_snapshot.get('workflow_revision') == current.input_snapshot.get('workflow_revision')
+                    and previous.input_snapshot.get('parent_job_id') == current.input_snapshot.get('parent_job_id')
+                    and (previous.input_snapshot.get('parent_mask_revision') or '') == (current.input_snapshot.get('parent_mask_revision') or '')):
+                reason = '最近一次重跑失败，仍可使用上一版结果' if previous.status == 'failed' else '重跑已取消，仍可使用上一版结果'
+            result[phase] = {'status': status, 'job_id': current.id, 'reason': reason}
         elif previous is not None:
             result[phase] = {'status': 'needs_rerun', 'previous_job_id': previous.id,
                 'reason': '前置结果或输入影像已更新，需重新评估' if phase == 'prediction'
@@ -187,7 +182,12 @@ def provider_input_problem(db, selected: dict, provider_id: str) -> str:
     spec = next((options[provider_id] for options in providers.REGISTRY.values() if provider_id in options), None)
     for kind, allowed in (spec.nifti_intensities.items() if spec else []):
         row = db.get(ImagingSeries, selected.get(kind)) if selected.get(kind) else None
-        if row and row.file_format == 'nifti' and model_input_metadata(row).get('intensity', {}).get('space') not in allowed:
+        if not row or row.file_format != 'nifti':
+            continue
+        space = model_input_metadata(row).get('intensity', {}).get('space')
+        if space not in allowed:
+            if kind == 'pet' and space in {'pet_bqml', 'pet_suvbw'} and 'pet_raw' in allowed:
+                return '当前风险模型需要 PET 原始存储像素，请选择原始 DICOM 或保存了原始像素的 NIfTI'
             return f'请在序列核查中设置 {kind.upper()} NIfTI 的强度单位及换算参数'
     return ''
 
@@ -291,14 +291,24 @@ def start_stage(eid:int,payload:StageInput,request:Request,user=Depends(clinical
         values=payload.clinical.model_dump()
         snapshot['clinical']={**values, 'age':db.get(Patient, exam.patient_id).age}
         exam.workflow={**(exam.workflow or {}), 'clinical':values}
-    snapshot.update(phase=payload.phase,parent_job_id=parent.id if parent else None,workflow_revision=(exam.workflow or {}).get('revision',0))
+    snapshot.update(phase=payload.phase, parent_job_id=parent.id if parent else None,
+                    parent_mask_revision=((parent.result.get('revision') or {}).get('id', '') if parent else ''),
+                    workflow_revision=(exam.workflow or {}).get('revision', 0))
     identity=providers.snapshot(settings,{payload.phase:payload.provider_id}, stages=['localization', payload.phase])
     if parent:
         for phase in PHASES[:PHASES.index(payload.phase)]:
             identity[phase]=parent.provider_snapshot[phase]
         if payload.phase != 'alignment':
             identity['localization']=parent.provider_snapshot['localization']
-    job=AnalysisJob(job_no=f'JOB-{now():%Y%m%d}-{secrets.token_hex(6).upper()}',patient_id=exam.patient_id,
+    # 一次流程 = 磁盘上一个共享目录（run_dir）。DB 中每个阶段仍是独立任务行，
+    # job_no 必须唯一，后续阶段从父任务继承 run_dir，保证产物落在同一 JOB 目录。
+    head = chain.get('segmentation')
+    run_dir = ((parent.input_snapshot or {}).get('run_dir') or parent.job_no) if parent else None
+    if not run_dir and head is not None and (head.input_snapshot or {}).get('workflow_revision') == snapshot['workflow_revision']:
+        run_dir = (head.input_snapshot or {}).get('run_dir') or head.job_no
+    job_no = f'JOB-{now():%Y%m%d}-{secrets.token_hex(6).upper()}'
+    snapshot['run_dir'] = run_dir or job_no
+    job=AnalysisJob(job_no=job_no,patient_id=exam.patient_id,
         examination_id=eid,modality='MRI + CT + PET',created_by=user.id,input_snapshot=snapshot,provider_snapshot=identity,result={},volume_id='v01')
     db.add(job);audit(db,request,user,'启动分步分析',exam.exam_number,payload.phase);db.commit()
     try:
@@ -311,14 +321,21 @@ def start_stage(eid:int,payload:StageInput,request:Request,user=Depends(clinical
     return job_view(job)
 
 
+class StageConfirmation(BaseModel):
+    mask_revision: str = Field(max_length=64)
+
+
 @router.post('/analysis-jobs/{job_id}/confirm')
-def confirm_stage(job_id:int,request:Request,user=Depends(clinical),db:Session=Depends(db_session)):
+def confirm_stage(job_id:int,request:Request,user=Depends(clinical),db:Session=Depends(db_session),
+                  payload: StageConfirmation | None = None):
     job=db.get(AnalysisJob,job_id)
     if job is None: raise HTTPException(404,'任务不存在')
     if job.status != 'succeeded': raise HTTPException(409, '任务尚未完成')
     # Expensive legacy checks run before acquiring the examination write lock.
     # Re-read and compare the exact version after locking before committing.
     baseline = deepcopy(job.result)
+    if payload is not None and payload.mask_revision != (baseline.get('revision') or {}).get('id', ''):
+        raise HTTPException(409, '标注版本已更新，请重新打开结果核对后确认')
     if baseline.get('review_status') != 'confirmed':
         from .confirmation import validate_for_confirmation
         validate_for_confirmation(job)

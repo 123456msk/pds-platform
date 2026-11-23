@@ -19,7 +19,8 @@ def same_grid(left: sitk.Image, right: sitk.Image) -> bool:
         (left.GetSpacing(), right.GetSpacing()), (left.GetOrigin(), right.GetOrigin()), (left.GetDirection(), right.GetDirection())))
 
 
-def validate_masks(mask_set: MaskSet) -> dict:
+def validate_masks(mask_set: MaskSet, *, require_model_topology=False) -> dict:
+    """Check independently editable masks, with optional checks for fresh model output."""
     if set(mask_set.masks) != set(ZONES):
         raise AnalysisError(f"{mask_set.kind} 必须包含 WG、PZ、TZ 三个独立 mask")
     from app.modules.imaging.spatial import describe_image
@@ -39,22 +40,24 @@ def validate_masks(mask_set: MaskSet) -> dict:
     counts, arrays = {}, {}
     for zone in ZONES:
         image, geometry = read_grid(mask_set.masks[zone])
-        if (geometry['shape'] != reference['shape'] or
+        if (image.ndim != 3 or geometry['shape'] != reference['shape'] or
                 not all(np.allclose(geometry[key], reference[key], atol=1e-4, rtol=0)
                         for key in ('spacing_mm', 'origin_lps', 'direction_lps'))):
             raise AnalysisError(f"{mask_set.kind}/{zone} 的尺寸、方向或空间坐标与影像不一致")
-        array = np.asanyarray(image.dataobj[..., 0] if image.ndim == 4 else image.dataobj)
+        array = np.asanyarray(image.dataobj)
         binary = array.max() <= 1 if array.dtype == np.uint8 else np.logical_or(array == 0, array == 1).all()
         if not binary:
             raise AnalysisError(f"{mask_set.kind}/{zone} 不是二值 mask")
         counts[zone] = int(np.count_nonzero(array))
-        if not counts[zone]:
-            raise AnalysisError(f"{mask_set.kind}/{zone} 为空，不能继续预测")
-        arrays[zone] = array.astype(np.uint8, copy=False)
-    if np.any(arrays['pz'] & arrays['tz']):
-        raise AnalysisError(f"{mask_set.kind} 的 PZ 与 TZ 重叠")
-    if np.any((arrays['pz'] | arrays['tz']) > arrays['wg']):
-        raise AnalysisError(f"{mask_set.kind} 的分区 mask 超出完整前列腺 mask")
+        if require_model_topology:
+            if not counts[zone]:
+                raise AnalysisError(f"{mask_set.kind}/{zone} 模型输出为空")
+            arrays[zone] = array.astype(np.uint8, copy=False)
+    if require_model_topology:
+        if np.any(arrays['pz'] & arrays['tz']):
+            raise AnalysisError(f"{mask_set.kind} 的 PZ 与 TZ 重叠")
+        if np.any((arrays['pz'] | arrays['tz']) > arrays['wg']):
+            raise AnalysisError(f"{mask_set.kind} 的分区 mask 超出完整前列腺 mask")
     return {"voxel_counts": counts, "grid": {"size": reference['shape'], "spacing": reference['spacing_mm'],
         "origin_lps": reference['origin_lps'], "direction_lps": reference['direction_lps']}}
 

@@ -89,6 +89,7 @@ class HotspotGeometryTests(unittest.TestCase):
                 {'kind':'t2w','image':'mri.nii','masks':{'wg':'mri_wg.nii'}}], 'artifacts':[{'path':p,'sha256':sha256(root/p)} for p in paths]},input_snapshot={})
             with patch('app.modules.analysis.hotspots._root',return_value=root):
                 result=_compute(job,root/'output',{})
+                self.assertEqual(list((root/'output').glob('*.json')), [])
                 self.assertEqual(result['display_mode'],'heatmap')
                 self.assertEqual(result['candidates'],[])
                 np.testing.assert_allclose(result['mri_to_pet_lps'], b @ a)

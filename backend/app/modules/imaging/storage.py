@@ -1,9 +1,11 @@
 """原始序列归档、NIfTI 派生文件与检查清单。路径全部相对于存储卷。"""
+import hashlib
 import json
 import os
 import shutil
 import tempfile
 import zipfile
+from contextlib import nullcontext
 from pathlib import Path
 from uuid import uuid4
 
@@ -16,11 +18,19 @@ from app.models import ImagingSeries
 from app.models import ImagingStudy
 from app.models import Patient
 from app.modules.imaging import parsing as imaging
+from .standardizer.dicom import ArchivedSource, source_version
+
+
+_NIFTI_INTENSITY_SPACES = {"MRI": "mr_signal", "CT": "ct_hu", "PET": "pet_bqml"}
+
+
+def _default_nifti_intensity(modality: str) -> dict:
+    return {"space": _NIFTI_INTENSITY_SPACES.get(modality, "unknown"), "source": "modality_default"}
 
 
 def prepare_layout(exam: Examination, volume_id="v01") -> Path:
     root = storage.exam_dir(volume_id, exam.patient_id, exam.id, exam.exam_date)
-    for name in ("original", "nifti", "segmentation", "prediction", "results"):
+    for name in ("original", "nifti"):
         (root / name).mkdir(parents=True, exist_ok=True)
     return root
 
@@ -56,6 +66,13 @@ def model_input_metadata(series: ImagingSeries) -> dict:
     image = storage.absolute_path(series.volume_id, series.nifti_path)
     path = model_input_metadata_path(image)
     metadata = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    if series.file_format == "nifti":
+        intensity = metadata.get("intensity") or {}
+        space = intensity.get("space")
+        # Resolve defaults against the active modality, including older sidecars
+        # and cases reclassified after import. Preserve explicit unit settings.
+        if space in (None, "", "unknown", "mr_signal") or intensity.get("source") == "modality_default":
+            metadata["intensity"] = _default_nifti_intensity(series.modality)
     if series.file_format == 'dicom' and not metadata.get('source_slices'):
         from .dicom_metadata import from_archive
         archive = storage.absolute_path(series.volume_id, series.relative_path)
@@ -74,28 +91,47 @@ def public_metadata(metadata: dict) -> dict:
         'intensity', 'dicom_intensity', 'volumes', 'fourth_dimension') if key in metadata}
 
 
-def store_dicom(db, series: ImagingSeries, exam: Examination, records, created_paths: list[Path]):
-    root = prepare_layout(exam, series.volume_id)
+def store_dicom(db, series: ImagingSeries, exam: Examination, records, created_paths: list[Path], *, timing=None):
     archive_path = original_directory(series, exam) / f"{series_name(series)}.zip"
     archive_path.parent.mkdir(parents=True, exist_ok=True)
-    # x 模式确保不会覆盖已有归档。
-    with zipfile.ZipFile(archive_path, "x", compression=zipfile.ZIP_STORED, allowZip64=True) as archive:
-        created_paths.append(archive_path)
-        for index, record in enumerate(records, 1):
-            member = f"{index:06d}.dcm"
-            archive.write(record.source_path, member)
-            db.add(ImagingFile(
-                series_id=series.id, study_id=series.study_id, filename=record.filename,
-                file_size=record.source_path.stat().st_size,
-                file_hash=imaging.sha256_file(record.source_path), file_format="dicom",
-                volume_id=series.volume_id, relative_path=storage.relative_path(series.volume_id, archive_path),
-                archive_member=member, instance_number=record.instance_number, sop_instance_uid=record.sop_uid,
-            ))
-    series.relative_path = storage.relative_path(series.volume_id, archive_path)
-    convert_dicom_input(series, exam, records, created_paths)
+    relative = storage.relative_path(series.volume_id, archive_path)
+    archived_sources: dict[Path, ArchivedSource] = {}
+    hash_originals = series.modality not in {"PET", "CT"}
+    with timing.measure("dicom_archive") if timing is not None else nullcontext():
+        # PET/CT uses the ZIP member CRC; other modalities retain per-file SHA-256.
+        with zipfile.ZipFile(archive_path, "x", compression=zipfile.ZIP_STORED, allowZip64=True) as archive:
+            created_paths.append(archive_path)
+            for index, record in enumerate(records, 1):
+                path = record.source_path.resolve()
+                version = source_version(path)
+                if record.header_version is not None and record.header_version != version:
+                    raise imaging.ParseError("归档前 DICOM 源文件发生变化")
+                member = f"{index:06d}.dcm"
+                info = zipfile.ZipInfo.from_file(path, member)
+                digest = hashlib.sha256() if hash_originals else None
+                with path.open("rb") as source, archive.open(info, "w") as target:
+                    while chunk := source.read(1024 * 1024):
+                        target.write(chunk)
+                        if digest is not None:
+                            digest.update(chunk)
+                if source_version(path) != version:
+                    raise imaging.ParseError("归档期间 DICOM 源文件发生变化")
+                archived = ArchivedSource(member, digest.hexdigest() if digest is not None else "",
+                                          version, crc32=info.CRC)
+                archived_sources[path] = archived
+                db.add(ImagingFile(
+                    series_id=series.id, study_id=series.study_id, filename=record.filename,
+                    file_size=version[0], file_hash=archived.sha256, file_format="dicom",
+                    volume_id=series.volume_id, relative_path=relative,
+                    archive_member=member, instance_number=record.instance_number, sop_instance_uid=record.sop_uid,
+                ))
+    series.relative_path = relative
+    with timing.measure("dicom_conversion") if timing is not None else nullcontext():
+        convert_dicom_input(series, exam, records, created_paths, archived_sources=archived_sources)
 
 
-def convert_dicom_input(series: ImagingSeries, exam: Examination, records, created_paths: list[Path]):
+def convert_dicom_input(series: ImagingSeries, exam: Examination, records, created_paths: list[Path], *,
+                        archived_sources: dict[Path, ArchivedSource] | None = None):
     root = prepare_layout(exam, series.volume_id)
     target = root / "nifti" / f"{series_name(series)}_lpi_v3.nii.gz"
     metadata_target = model_input_metadata_path(target)
@@ -103,31 +139,28 @@ def convert_dicom_input(series: ImagingSeries, exam: Examination, records, creat
     try:
         if target.exists() or metadata_target.exists():
             raise imaging.ParseError("模型输入文件已存在，未覆盖")
-        with _native_temp() as directory:
-            native = Path(directory)
-            paths = []
-            for index, record in enumerate(records):
-                dest = native / f"{index:06d}.dcm"
-                try:
-                    os.link(record.source_path, dest)
-                except OSError:
-                    shutil.copy2(record.source_path, dest)
-                paths.append(dest)
-            output = native / "image.nii.gz"
-            metadata = imaging.convert_to_nifti(paths, output)
-            # 同时验证文件确实可被后续 Python 模型读取。
+        paths = [record.source_path.resolve() for record in records]
+        headers = {path: record.conversion_header for path, record in zip(paths, records)
+                   if record.conversion_header is not None and record.header_version == source_version(path)}
+        # Pydicom/nibabel accept the original paths. Stage the derived volume
+        # on its final filesystem so publishing does not copy a full NIfTI.
+        with tempfile.TemporaryDirectory(prefix=".dicom-", dir=target.parent) as directory:
+            output = Path(directory) / target.name
+            metadata = imaging.convert_to_nifti(paths, output, headers=headers, archived_sources=archived_sources,
+                                                overwrite=True)
             parsed = imaging.parse_nifti(output, series.modality, series.series_type)
-            with target.open("xb") as out, output.open("rb") as source:
-                created_paths.append(target)
-                shutil.copyfileobj(source, out)
-            if metadata:
-                metadata["shape"] = parsed.nifti_shape
-                originals = {r.sop_uid: r.filename for r in records}
-                for row in metadata.get('source_slices', []):
-                    row['original_filename'] = originals.get(row['sop_instance_uid'], row['filename'])
-                with metadata_target.open("x", encoding="utf-8") as handle:
-                    created_paths.append(metadata_target)
-                    json.dump(metadata, handle, ensure_ascii=False, indent=2)
+            if os.name == "nt":
+                output.rename(target)  # Windows rename does not replace an existing file.
+            else:
+                os.link(output, target)
+            created_paths.append(target)
+            metadata["shape"] = parsed.nifti_shape
+            originals = {record.sop_uid: record.filename for record in records}
+            for row in metadata.get('source_slices', []):
+                row['original_filename'] = originals.get(row['sop_instance_uid'], row['filename'])
+            with metadata_target.open("x", encoding="utf-8") as handle:
+                created_paths.append(metadata_target)
+                json.dump(metadata, handle, ensure_ascii=False, indent=2)
         series.nifti_path = storage.relative_path(series.volume_id, target)
         series.conversion_status, series.conversion_error = "ready", ""
     except Exception as error:
@@ -147,53 +180,55 @@ def retry_dicom_input(db, series: ImagingSeries, exam: Examination, created_path
     if not archive.is_file() or not zipfile.is_zipfile(archive):
         raise imaging.ParseError("原始 DICOM 归档不存在或格式不正确")
     with _native_temp() as directory:
-        records = imaging.extract_dicom_zip(archive, Path(directory))
+        records = imaging.extract_dicom_zip(archive, Path(directory), prepare_conversion=True)
         if len(records) != series.slice_count:
             raise imaging.ParseError("原始归档的有效切片数量与记录不一致，未转换")
         convert_dicom_input(series, exam, records, created_paths)
 
 
-def store_nifti(db, series: ImagingSeries, exam: Examination, source: Path, created_paths: list[Path]):
+def store_nifti(db, series: ImagingSeries, exam: Examination, source: Path, created_paths: list[Path], *, timing=None):
     root = prepare_layout(exam, series.volume_id)
     original = root / "original" / "nifti" / f"{series.id:03d}" / source.name
     original.parent.mkdir(parents=True, exist_ok=True)
-    with original.open("xb") as out, source.open("rb") as handle:
-        created_paths.append(original)
-        shutil.copyfileobj(handle, out)
-    series.relative_path = storage.relative_path(series.volume_id, original)
-    db.add(ImagingFile(
-        series_id=series.id, study_id=series.study_id, filename=source.name,
-        file_size=source.stat().st_size, file_hash=imaging.sha256_file(source), file_format="nifti",
-        volume_id=series.volume_id, relative_path=series.relative_path,
-    ))
+    with timing.measure("nifti_archive") if timing is not None else nullcontext():
+        with original.open("xb") as out, source.open("rb") as handle:
+            created_paths.append(original)
+            shutil.copyfileobj(handle, out)
+        series.relative_path = storage.relative_path(series.volume_id, original)
+        db.add(ImagingFile(
+            series_id=series.id, study_id=series.study_id, filename=source.name,
+            file_size=source.stat().st_size, file_hash=imaging.sha256_file(source), file_format="nifti",
+            volume_id=series.volume_id, relative_path=series.relative_path,
+        ))
     target = root / "nifti" / f"{series_name(series)}_lpi_v3.nii.gz"
-    try:
-        if target.exists():
-            raise imaging.ParseError("模型输入文件已存在，未覆盖")
-        from .standardization import standardize
-        with _native_temp() as directory:
-            output = Path(directory) / "image.nii.gz"
-            metadata = standardize(source, output, {'source_format': 'nifti',
-                'intensity': {'space': 'mr_signal' if series.modality == 'MRI' else 'unknown'},
-                'original_file_sha256': imaging.sha256_file(source)})
-            with target.open("xb") as out, output.open("rb") as handle:
-                created_paths.append(target)
-                shutil.copyfileobj(handle, out)
-        imaging.parse_nifti(target, series.modality, series.series_type)
-        metadata_target = model_input_metadata_path(target)
-        with metadata_target.open('x', encoding='utf-8') as handle:
-            created_paths.append(metadata_target)
-            json.dump(metadata, handle, ensure_ascii=False, indent=2)
-        series.nifti_path = storage.relative_path(series.volume_id, target)
-        series.conversion_status, series.conversion_error = "ready", ""
-    except Exception as error:
-        series.nifti_path, series.conversion_status = "", "failed"
-        series.conversion_error = f"NIfTI 准备失败：{error}"[:480]
-        if target in created_paths:
-            target.unlink(missing_ok=True)
-        sidecar = model_input_metadata_path(target)
-        if sidecar in created_paths:
-            sidecar.unlink(missing_ok=True)
+    with timing.measure("nifti_conversion") if timing is not None else nullcontext():
+        try:
+            if target.exists():
+                raise imaging.ParseError("模型输入文件已存在，未覆盖")
+            from .standardization import standardize
+            with _native_temp() as directory:
+                output = Path(directory) / "image.nii.gz"
+                metadata = standardize(source, output, {'source_format': 'nifti',
+                    'intensity': _default_nifti_intensity(series.modality),
+                    'original_file_sha256': imaging.sha256_file(source)})
+                with target.open("xb") as out, output.open("rb") as handle:
+                    created_paths.append(target)
+                    shutil.copyfileobj(handle, out)
+            imaging.parse_nifti(target, series.modality, series.series_type)
+            metadata_target = model_input_metadata_path(target)
+            with metadata_target.open('x', encoding='utf-8') as handle:
+                created_paths.append(metadata_target)
+                json.dump(metadata, handle, ensure_ascii=False, indent=2)
+            series.nifti_path = storage.relative_path(series.volume_id, target)
+            series.conversion_status, series.conversion_error = "ready", ""
+        except Exception as error:
+            series.nifti_path, series.conversion_status = "", "failed"
+            series.conversion_error = f"NIfTI 准备失败：{error}"[:480]
+            if target in created_paths:
+                target.unlink(missing_ok=True)
+            sidecar = model_input_metadata_path(target)
+            if sidecar in created_paths:
+                sidecar.unlink(missing_ok=True)
 
 
 def write_manifest(db, exam: Examination):

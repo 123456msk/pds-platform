@@ -3,8 +3,7 @@ import csv
 import math
 from itertools import product
 from functools import lru_cache
-from app.modules.analysis.artifacts import write_json
-from app.modules.analysis.contracts import AnalysisError, MaskSet, PipelineContext, ZONES
+from app.modules.analysis.contracts import AnalysisError, MaskSet, PipelineContext, ZONE_LABELS, ZONES
 
 
 @lru_cache(maxsize=2)
@@ -35,7 +34,7 @@ def native_pet_crop(image, reference):
     return sitk.RegionOfInterest(image, size.tolist(), start.tolist()), start.tolist()
 
 
-def feature_range_for_masks(item: MaskSet, whole_gland=None) -> dict:
+def feature_range_for_masks(item: MaskSet, mask_images=None, *, required_zones=()) -> dict:
     """Retain reviewed ROI context while including every confirmed mask voxel.
 
     The viewer edits masks on the full standard grid. A later translation may
@@ -44,25 +43,31 @@ def feature_range_for_masks(item: MaskSet, whole_gland=None) -> dict:
     """
     import numpy as np
     import SimpleITK as sitk
-    if whole_gland is None:
+    if mask_images is None:
         from app.modules.analysis.geometry import spatial_image, validate_masks
         validate_masks(item)
-        whole_gland = spatial_image(item.masks['wg'])
+        mask_images = {zone: spatial_image(item.masks[zone]) for zone in ZONES}
     selected = item.metadata.get('analysis_range')
     if not isinstance(selected, dict):
         raise AnalysisError('预测缺少已确认的对齐范围，请重新对齐')
     axis, first, last = (selected.get(key) for key in ('axis', 'start', 'end'))
-    shape = whole_gland.GetSize()
+    shape = mask_images['wg'].GetSize()
     if any(not isinstance(value, int) or isinstance(value, bool) for value in (axis, first, last)) or axis not in (0, 1, 2) or not 0 <= first <= last < shape[axis]:
         raise AnalysisError('已确认的对齐范围无效，请重新对齐')
     actual_first, actual_last = first, last
-    # Validated masks have PZ and TZ inside WG, so the WG extent covers all three.
     # SimpleITK arrays index in z, y, x order while the saved range is native x, y, z.
     other_axes = tuple(value for value in range(3) if value != 2 - axis)
-    occupied = np.flatnonzero(np.any(sitk.GetArrayViewFromImage(whole_gland), axis=other_axes))
-    if occupied.size:
-        actual_first = min(actual_first, int(occupied[0]))
-        actual_last = max(actual_last, int(occupied[-1]))
+    missing = []
+    for zone, image in mask_images.items():
+        occupied = np.flatnonzero(np.any(sitk.GetArrayViewFromImage(image), axis=other_axes))
+        if occupied.size:
+            actual_first = min(actual_first, int(occupied[0]))
+            actual_last = max(actual_last, int(occupied[-1]))
+        elif zone in required_zones:
+            missing.append(ZONE_LABELS[zone])
+    if missing:
+        modality = 'MRI' if item.kind == 't2w' else item.kind.upper()
+        raise AnalysisError(f"{modality} 的{'、'.join(missing)}掩膜为空，当前风险模型需要这些区域才能计算")
     requested = {'axis': axis, 'start': first, 'end': last}
     actual = {'axis': axis, 'start': actual_first, 'end': actual_last}
     return {'requested_alignment_range': requested, 'actual_feature_range': actual,
@@ -78,8 +83,11 @@ class PetRadiomicsGbdtPredictor:
         import pandas as pd
         from .clinical_features import CLINICAL_FEATURE_ORDER, build_clinical_features
         from .radiomics_features import extract_pz_tz_features
-        directory = context.root / 'prediction'
-        views = directory / '.feature-input'
+        input_dir = context.root / 'input'
+        results_dir = context.root / 'results'
+        input_dir.mkdir(parents=True)
+        results_dir.mkdir(parents=True)
+        views = context.root / '.feature-input'
         views.mkdir(parents=True)
         by_kind = {item.kind: item for item in aligned}
         from app.modules.analysis.image_inputs import load_input
@@ -87,45 +95,46 @@ class PetRadiomicsGbdtPredictor:
         from app.modules.imaging.spatial import native_crop
         import SimpleITK as sitk
 
-        feature_modalities = [('t2w', 'mri'), ('pet', 'pet')]
-        for kind, _ in feature_modalities:
-            item = by_kind.get(kind)
-            if item is None:
-                raise AnalysisError(f'预测缺少 {kind.upper()} 影像与分区 mask')
-            if not any(item is checked for checked in context.validated_masks):
-                validate_masks(item)
-
-        feature_ranges = {}
-        for kind, prefix in feature_modalities:
-            item = by_kind[kind]
-            whole_gland = spatial_image(item.masks['wg'])
-            feature_ranges[kind] = feature_range_for_masks(item, whole_gland)
-            selection = feature_ranges[kind]['actual_feature_range']
-            interval = selection['start'], selection['end']
-            for zone in ZONES:
-                context.checkpoint()
-                mask = whole_gland if zone == 'wg' else spatial_image(item.masks[zone])
-                cropped = native_crop(mask, interval, selection['axis'])
-                write_image(sitk.DICOMOrient(cropped, 'LPS'), views / f'{prefix}{zone}_mask.nii.gz')
-            del whole_gland, mask
+        # The trained model consumes PET radiomics on PZ/TZ masks plus clinical
+        # features only; MRI masks are not part of its feature set.
+        item = by_kind.get('pet')
+        if item is None:
+            raise AnalysisError('预测缺少 PET 影像与分区 mask')
+        if not any(item is checked for checked in context.validated_masks):
+            validate_masks(item)
+        masks = {}
+        for zone in ZONES:
+            context.checkpoint()
+            masks[zone] = spatial_image(item.masks[zone])
+        feature_ranges = feature_range_for_masks(item, masks, required_zones=ZONES)
+        selection = feature_ranges['actual_feature_range']
+        interval = selection['start'], selection['end']
+        cropped = {}
+        for zone in ZONES:
+            context.checkpoint()
+            cropped[zone] = native_crop(masks.pop(zone), interval, selection['axis'])
 
         # Display/registration retains quantitative rescaled PET. Only this
         # provider's adapter chooses the declared training-input convention.
         adapted = load_input(context, 'pet', target_space=self.pet_intensity_space)
         if adapted.intensity_space != self.pet_intensity_space:
             raise AnalysisError('PET 强度适配结果与模型契约不一致')
-        selection = feature_ranges['pet']['actual_feature_range']
-        reference = native_crop(spatial_image(by_kind['pet'].image),
-                                (selection['start'], selection['end']), selection['axis'])
+        reference = native_crop(spatial_image(item.image), (selection['start'], selection['end']), selection['axis'])
         model_pet, native_start = native_pet_crop(adapted.image, reference)
         if not same_grid(model_pet, reference):
             raise AnalysisError('PET 模型输入与已确认 mask 网格不一致')
         pet_provenance = {**adapted.provenance, 'model_input_grid': 'native_crop_no_interpolation',
             'model_input_native_start': native_start, 'model_input_size': list(model_pet.GetSize()),
-            'feature_range': feature_ranges['pet']}
-        write_image(model_pet, directory / 'pet_model_input.nii.gz')
+            'feature_range': feature_ranges}
+        # Published model input: one image plus three zone masks (WG/PZ/TZ).
+        write_image(model_pet, input_dir / 'pet.nii.gz')
+        write_image(sitk.DICOMOrient(cropped['wg'], 'LPS'), input_dir / 'petwg_mask.nii.gz')
+        write_image(sitk.DICOMOrient(cropped['pz'], 'LPS'), input_dir / 'petpz_mask.nii.gz')
+        write_image(sitk.DICOMOrient(cropped['tz'], 'LPS'), input_dir / 'pettz_mask.nii.gz')
         # Keep the legacy training axes and the same on-disk NIfTI round trip.
         write_image(sitk.DICOMOrient(model_pet, 'LPS'), views / 'pet.nii.gz')
+        for zone in ('wg', 'pz', 'tz'):
+            write_image(sitk.DICOMOrient(cropped[zone], 'LPS'), views / f'pet{zone}_mask.nii.gz')
         context.checkpoint()
         clinical, clinical_details = build_clinical_features(context.request['clinical'], views)
         radiomics, radiomics_details = extract_pz_tz_features(views, context.model_root / self.model_subdir / 'radiomics_params.yaml', context.progress)
@@ -147,20 +156,15 @@ class PetRadiomicsGbdtPredictor:
         probability = float(probabilities[classes.index(1)])
         if not math.isfinite(probability) or not 0 <= probability <= 1:
             raise AnalysisError('预测模型返回了无效概率')
-        write_json(directory / 'features.json', {'feature_names': expected, 'values': [features[name] for name in expected],
-            'features': features, 'clinical_details': clinical_details, 'radiomics_details': radiomics_details,
-            'pet_intensity_space': self.pet_intensity_space, 'pet_input_provenance': pet_provenance,
-            'feature_preprocessing': {'roi': 'alignment_context_including_all_confirmed_mask_voxels',
-                'ranges': feature_ranges, 'voxel_axes': 'LPS',
-                'interpolation': 'none', 'shared_input_orientation': 'LPI'},
-            'excluded_from_model': ['volume_ml'], 'used_modalities': ['T2W masks', 'PET image/masks'],
-            'dwi_adc_used_by_current_predictor': False}, context.root)
-        with (directory / 'features.csv').open('w', newline='', encoding='utf-8-sig') as stream:
+        with (results_dir / 'features.csv').open('w', newline='', encoding='utf-8-sig') as stream:
             writer = csv.writer(stream); writer.writerow(expected); writer.writerow([features[name] for name in expected])
-        result = {'malignant_probability': probability, 'probability_percent': probability * 100,
+        return {'malignant_probability': probability, 'probability_percent': probability * 100,
             'feature_count': len(expected), 'model_classes': classes,
             'risk_level': 'unknown', 'dwi_adc_used_by_current_predictor': False,
             'feature_ranges': feature_ranges,
-            'pet_intensity_space': self.pet_intensity_space, 'pet_input_provenance': pet_provenance}
-        write_json(directory / 'result.json', result)
-        return result
+            'pet_intensity_space': self.pet_intensity_space, 'pet_input_provenance': pet_provenance,
+            'features': features, 'clinical_details': clinical_details, 'radiomics_details': radiomics_details,
+            'feature_preprocessing': {'roi': 'alignment_context_including_all_confirmed_mask_voxels',
+                'ranges': feature_ranges, 'voxel_axes': 'LPS',
+                'interpolation': 'none', 'shared_input_orientation': 'LPI'},
+            'excluded_from_model': ['volume_ml'], 'used_modalities': ['PET image/masks']}

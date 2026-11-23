@@ -24,6 +24,7 @@ from app.core import storage, task_runtime
 from app.core.security import audit, db_session, require_roles
 from app.models import AnalysisJob, Examination, now
 from .artifacts import cached_sha256, sha256
+from .contracts import FILE_PREFIX
 from .geometry import same_grid
 from .pet_heatmap import map_heatmap, palette_rgb, render_heatmap_slice
 from .heatmap_targets import locate_targets, render_target_markers, TARGET_METHOD, TARGET_PARAMETERS
@@ -313,8 +314,14 @@ def _compute(job, directory, parameters):
         raise ValueError('对齐结果缺少 PET 或 T2WI')
     if not items['t2w'].get('masks', {}).get('wg') or not items['pet'].get('masks', {}).get('wg'):
         raise ValueError('对齐结果缺少 MRI 或 PET 的前列腺 Mask')
+    transform_manifest = next((entry['path'] for entry in job.result.get('artifacts', [])
+        if entry['path'].endswith('transforms/manifest.json')), None)
+    if transform_manifest is None:
+        transform_manifest = next((candidate for candidate in (
+            'alignment/results/transforms/manifest.json', 'alignment/transforms/manifest.json')
+            if (root / candidate).is_file()), 'alignment/transforms/manifest.json')
     paths = [items['pet']['image'], items['t2w']['image'], items['pet']['masks']['wg'],
-             items['t2w']['masks']['wg'], 'alignment/transforms/manifest.json']
+             items['t2w']['masks']['wg'], transform_manifest]
     hashes = {entry['path']: entry['sha256'] for entry in job.result.get('artifacts', [])}
     for relative in paths:
         if not hashes.get(relative) or sha256(_inside(root, relative)) != hashes[relative]:
@@ -337,7 +344,7 @@ def _compute(job, directory, parameters):
     values = pixels[np.isfinite(pixels)]
     window = np.percentile(values, [1, 99]).tolist() if values.size else [0, 1]
     unit = (job.input_snapshot.get('series', {}).get('pet', {}).get('model_input_metadata', {}).get('intensity') or {}).get('space', 'unknown')
-    result = {'candidates': [], 'display_mode': 'heatmap', **metadata, 'intensity_space': unit,
+    return {'candidates': [], 'display_mode': 'heatmap', **metadata, 'intensity_space': unit,
         'targets': targets, 'targets_status': 'ready', 'targets_revision': uuid4().hex,
         'targets_method': TARGET_METHOD, 'targets_parameters': TARGET_PARAMETERS,
         'coordinate_system': 'LPS / mm', 'slices': mri.GetSize()[2], 'mri_size': list(mri.GetSize()),
@@ -345,8 +352,6 @@ def _compute(job, directory, parameters):
         'manual_mask_revision': any(bool(items[kind].get('metadata', {}).get('manual_revision')) for kind in ['pet', 't2w']),
         'source_hashes': {key: hashes[key] for key in paths}, 'algorithm': 'masked-pet-to-t2w-heatmap-v1',
         'notice': NOTICE}
-    (directory / 'result.json').write_text(json.dumps(result, ensure_ascii=False), encoding='utf-8')
-    return result
 
 
 @celery.task(name='pds.generate_hotspots')
@@ -422,16 +427,16 @@ def confirm_hotspots(eid: int, payload: Review, request: Request, user=Depends(c
 def _original_regional_source(job, root, kind, artifacts):
     """Resolve the immutable, uncropped input of this analysis, never a newer series."""
     snapshot = ((getattr(job, 'input_snapshot', None) or {}).get('series') or {}).get(kind) or {}
-    relative = f'inputs/{kind}.nii.gz'
-    digest = snapshot.get('sha256') or artifacts.get(relative)
-    if not digest:
-        return None, None
-    try:
-        copied = _inside(root, relative)
-        if cached_sha256(copied) == digest:
-            return copied, digest
-    except (OSError, ValueError):
-        pass
+    for relative in (f'input/{FILE_PREFIX[kind]}.nii.gz', f'inputs/{kind}.nii.gz'):
+        digest = snapshot.get('sha256') or artifacts.get(relative)
+        if not digest:
+            continue
+        try:
+            copied = _inside(root, relative)
+            if cached_sha256(copied) == digest:
+                return copied, digest
+        except (OSError, ValueError):
+            pass
     if snapshot.get('volume_id') and snapshot.get('nifti_path'):
         try:
             original = storage.absolute_path(snapshot['volume_id'], snapshot['nifti_path'])

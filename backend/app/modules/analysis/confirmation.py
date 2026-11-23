@@ -2,6 +2,7 @@
 from fastapi import HTTPException
 from app.core import storage
 from .artifacts import cached_sha256
+from .contracts import ZONES
 
 
 def validate_for_confirmation(job):
@@ -18,8 +19,8 @@ def validate_for_confirmation(job):
     for source in sources:
         validation = (source or {}).get('validation', {})
         counts = validation.get('voxel_counts', {})
-        if not validation.get('grid') or validation.get('topology_valid') is False or any(
-                counts.get(zone, 0) <= 0 for zone in ('wg', 'pz', 'tz')):
+        if (not validation.get('grid') or validation.get('topology_valid') is False
+                or set(counts) != set(ZONES)):
             reusable = False
             break
         paths = [source.get('image'), *(source.get('masks') or {}).values()]

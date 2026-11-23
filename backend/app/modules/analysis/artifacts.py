@@ -1,12 +1,36 @@
 """Readable, immutable per-job artifacts and atomic manifests."""
 import hashlib
 import json
+import os
+import shutil
 from functools import lru_cache
 from pathlib import Path
 from uuid import uuid4
 
 FileVersion = tuple[int, int, int, int]
 VerifiedArtifacts = dict[Path, tuple[FileVersion, str]]
+ReusableArtifacts = dict[str, tuple[Path, FileVersion, FileVersion]]
+
+
+def link_nifti(source: Path, target: Path) -> bool:
+    """Share immutable image bytes when the filesystem supports hard links."""
+    if not source.name.lower().endswith(('.nii', '.nii.gz')):
+        return False
+    try:
+        os.link(source, target)
+        return True
+    except OSError:
+        if target.exists():
+            raise
+        # Separate volumes and filesystems without hard links still support copies.
+        return False
+
+
+def reuse_artifact(source, target):
+    source, target = Path(source), Path(target)
+    if not link_nifti(source, target):
+        shutil.copy2(source, target)
+    return str(target)
 
 
 def sha256(path: Path) -> str:
@@ -37,8 +61,22 @@ def cached_sha256(path: Path):
 
 
 def copy_with_digest(source: Path, target: Path, expected: str, checkpoint) -> tuple[FileVersion, str]:
-    """Hash the bytes sent to the private task workspace in the same pass as copying."""
+    """Share immutable NIfTI inputs, falling back to a single verified copy."""
     version = file_version(source)
+    if link_nifti(source, target):
+        try:
+            # Creating a hard link can update ctime without changing file content.
+            linked_version = file_version(source)
+            if version[:2] + version[3:] != linked_version[:2] + linked_version[3:]:
+                raise ValueError('文件在准备期间发生变化')
+            checkpoint()
+            checksum = cached_sha256(source)
+            if checksum != expected or file_version(source) != linked_version or file_version(target) != linked_version:
+                raise ValueError('文件内容与已记录的摘要不一致')
+            return linked_version, checksum
+        except BaseException:
+            target.unlink(missing_ok=True)
+            raise
     digest = hashlib.sha256()
     with source.open('rb') as incoming, target.open('xb') as outgoing:
         try:

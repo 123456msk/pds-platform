@@ -26,6 +26,7 @@ export function applySavedSourceLineage(sources: ReadingSource[], previousJob: n
       savedIds.set(item.id, `job-${saved.job_id}-${item.kind}`)
       item.job_id = saved.job_id
       item.review_status = saved.review_status
+      item.mask_revision = saved.mask_revision
     }
     if (item.job_id) {
       item.is_current = currentIds.has(item.job_id)

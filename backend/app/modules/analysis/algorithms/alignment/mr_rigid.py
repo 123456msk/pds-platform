@@ -3,7 +3,7 @@ import math
 from itertools import product
 import numpy as np
 import SimpleITK as sitk
-from app.modules.analysis.contracts import AnalysisError, MaskSet, PipelineContext, RangeSelection, ZONES
+from app.modules.analysis.contracts import AnalysisError, MaskSet, PipelineContext, RangeSelection, ZONES, mask_filename
 from app.modules.analysis.geometry import spatial_image, write_image, same_grid
 from app.modules.analysis.image_inputs import shared_reference
 from app.modules.imaging.spatial import native_crop
@@ -140,26 +140,31 @@ def align_mr(context: PipelineContext, source: MaskSet, kind: str, reference_id:
     moving = spatial_image(source.image)
     transform, diagnostics = register(fixed, moving, context.checkpoint,
         verified_shared_frame=shared_reference(context, 't2w', kind))
-    directory = context.root / 'alignment' / kind
-    directory.mkdir(parents=True)
-    sitk.WriteTransform(transform, str(directory / 'target_to_t2w.tfm'))
+    results_dir = context.root / 'results'
+    results_dir.mkdir(parents=True, exist_ok=True)
+    transform_file = results_dir / f'{kind}_target_to_t2w.tfm'
+    sitk.WriteTransform(transform, str(transform_file))
     masks = {}
+    full_mask_projection = bool(source.metadata.get('manual_revision'))
+    source_axis = ranges.provenance['native_axes']['t2w']
+    source_extent = (0, moving.GetSize()[source_axis] - 1) if full_mask_projection else ranges.mri
     for zone in ZONES:
         image = spatial_image(source.masks[zone])
         if not same_grid(image, moving):
             raise AnalysisError(f'{kind.upper()} 配准前的 MRI 标注与参考影像网格不一致')
-        image = native_crop(image, ranges.mri, ranges.provenance['native_axes']['t2w'])
+        if not full_mask_projection:
+            image = native_crop(image, source_extent, source_axis)
         mapped = sitk.Resample(image, fixed, transform, sitk.sitkNearestNeighbor, 0, sitk.sitkUInt8)
-        masks[zone] = write_image(mapped, directory / f'{zone}.nii.gz')
+        masks[zone] = write_image(mapped, results_dir / mask_filename(kind, zone))
     # Keep the complete original 4D DWI. The masks are spatial 3D volumes.
     to_reference = mri_to_reference @ transform_matrix(transform)
     method = 'target_to_t2w_rigid_then_t2w_to_ct' if diagnostics['registration_accepted'] else 'verified_target_t2w_frame_then_t2w_to_ct'
     link = spatial_link(reference_id, to_reference, method,
         context.volumes[kind].metadata.get('model_input_metadata', {}).get('reference_id', ''))
     return MaskSet(context.volumes[kind].series_id, kind, context.volumes[kind].image, masks,
-        {**selection, **diagnostics, **link, 'transform_file': str(directory / 'target_to_t2w.tfm'),
+        {**selection, **diagnostics, **link, 'transform_file': str(transform_file),
          'spatial_contract': 'canonical-lpi-mm-v3', 'mask_output_grid': 'full_standard_image',
          'intensity_space': 'mr_signal',
-         'registration_context': 'full_native_volumes', 'mask_scope': 'selected_mri_range',
-         'mask_source_range': {'start': ranges.mri[0], 'end': ranges.mri[1],
-             'axis': ranges.provenance['native_axes']['t2w']}})
+         'registration_context': 'full_native_volumes',
+         'mask_scope': 'full_edited_mri_mask' if full_mask_projection else 'selected_mri_range',
+         'mask_source_range': {'start': source_extent[0], 'end': source_extent[1], 'axis': source_axis}})

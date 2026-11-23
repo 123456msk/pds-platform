@@ -101,6 +101,37 @@ class Frame:
     group: tuple
 
 
+@dataclass(frozen=True)
+class DicomHeader:
+    study_uid: str
+    series_uid: str
+    sop_uid: str
+    patient_id: str
+    description: str
+    modality: str
+    bits: int
+    signed: int
+    frames: list[Frame]
+
+
+@dataclass(frozen=True)
+class ArchivedSource:
+    member: str
+    sha256: str
+    version: tuple[int, int, int, int, int]
+    crc32: int = 0
+
+    def fingerprint(self) -> dict:
+        if self.sha256:
+            return {'path': self.member, 'sha256': self.sha256}
+        return {'path': self.member, 'crc32': f'{self.crc32:08x}', 'size_bytes': self.version[0]}
+
+
+def source_version(path: Path) -> tuple[int, int, int, int, int]:
+    stat = path.stat()
+    return stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_dev, stat.st_ino
+
+
 def identify_dicom(path: Path):
     """Header-only discovery, including extensionless files; non-images return None."""
     try:
@@ -173,6 +204,18 @@ def read_frames(path: Path, ds=None):
     return records
 
 
+def describe_dicom_header(path: Path, ds) -> DicomHeader:
+    if not all(getattr(ds, key, None) for key in ('StudyInstanceUID', 'SeriesInstanceUID', 'SOPInstanceUID', 'Rows', 'Columns')):
+        raise StandardizationError(f'Invalid DICOM file: {path.name}')
+    return DicomHeader(
+        study_uid=str(ds.StudyInstanceUID), series_uid=str(ds.SeriesInstanceUID),
+        sop_uid=str(ds.SOPInstanceUID), patient_id=str(getattr(ds, 'PatientID', '')),
+        description=str(getattr(ds, 'SeriesDescription', '')), modality=str(getattr(ds, 'Modality', '')),
+        bits=int(getattr(ds, 'BitsStored', getattr(ds, 'BitsAllocated', 0))),
+        signed=int(getattr(ds, 'PixelRepresentation', 0)), frames=read_frames(path, ds),
+    )
+
+
 def enrich_source_slices(metadata: dict, source_records: list[dict]) -> bool:
     """Refresh source labels by SOP/frame identity without changing voxels or order."""
     indexed = {(row['sop_instance_uid'], int(row.get('frame_index', 0))): row for row in source_records}
@@ -239,20 +282,25 @@ def _ordered(frames):
     return ordered, np.diag([-1., -1., 1., 1.]) @ affine
 
 
-def dicom_layout(paths, *, checkpoint=lambda: None):
-    frames, headers = [], []
+def _dicom_layout(paths, headers, checkpoint):
+    frames, first = [], None
     identities, patients, sop_ids = set(), set(), set()
     for path in paths:
-        checkpoint(); path = Path(path).resolve()
-        ds = identify_dicom(path)
-        if ds is None:
-            raise StandardizationError(f'Invalid DICOM file: {path.name}')
-        identities.add((str(ds.StudyInstanceUID), str(ds.SeriesInstanceUID)))
-        patients.add(str(getattr(ds, 'PatientID', '')))
-        if str(ds.SOPInstanceUID) in sop_ids:
+        checkpoint()
+        header = headers.get(path)
+        if header is None:
+            ds = identify_dicom(path)
+            if ds is None:
+                raise StandardizationError(f'Invalid DICOM file: {path.name}')
+            header = describe_dicom_header(path, ds)
+        identities.add((header.study_uid, header.series_uid))
+        patients.add(header.patient_id)
+        if header.sop_uid in sop_ids:
             raise StandardizationError('Duplicate SOPInstanceUID; remove duplicate input references')
-        sop_ids.add(str(ds.SOPInstanceUID))
-        headers.append(ds); frames.extend(read_frames(path, ds))
+        sop_ids.add(header.sop_uid)
+        if first is None:
+            first = header
+        frames.extend(header.frames)
     if len(identities) != 1 or len(patients) != 1 or not frames:
         raise StandardizationError('Input must contain one patient and one Study/Series UID')
     position_keys = [tuple(np.round(frame.header['position_lps'], 5)) for frame in frames]
@@ -287,14 +335,20 @@ def dicom_layout(paths, *, checkpoint=lambda: None):
         if volumes and (len(ordered) != len(volumes[0][0]) or not np.allclose(affine, volumes[0][1], atol=1e-4, rtol=0)):
             raise StandardizationError('DWI/time volumes must share the same spatial grid')
         volumes.append((ordered, affine))
-    first = headers[0]
-    return volumes, {'source_format': 'dicom', 'study_instance_uid': str(first.StudyInstanceUID),
-        'series_instance_uid': str(first.SeriesInstanceUID), 'series_description': str(getattr(first, 'SeriesDescription', '')),
-        'modality': str(getattr(first, 'Modality', '')), 'fourth_dimension':
+    provenance = {'source_format': 'dicom', 'study_instance_uid': first.study_uid,
+        'series_instance_uid': first.series_uid, 'series_description': first.description,
+        'modality': first.modality, 'fourth_dimension':
         ('diffusion_volume' if any(f.header['b_value_s_per_mm2'] is not None for f in frames) else 'temporal_volume') if len(volumes)>1 else None}
+    return volumes, provenance, first.bits, first.signed
 
 
-def standardize_dicom(paths, destination, *, overwrite=False, intensity_mode='rescaled', checkpoint=lambda: None):
+def dicom_layout(paths, *, checkpoint=lambda: None):
+    volumes, provenance, _, _ = _dicom_layout([Path(path).resolve() for path in paths], {}, checkpoint)
+    return volumes, provenance
+
+
+def standardize_dicom(paths, destination, *, overwrite=False, intensity_mode='rescaled', checkpoint=lambda: None,
+                      headers=None, archived_sources=None):
     """Convert a series without interpolation; stored mode is explicit model-only compatibility."""
     if intensity_mode not in {'rescaled', 'stored'}:
         raise StandardizationError('intensity_mode must be rescaled or stored')
@@ -302,16 +356,22 @@ def standardize_dicom(paths, destination, *, overwrite=False, intensity_mode='re
     destination = Path(destination).resolve()
     if destination in paths or any(destination.exists() and destination.samefile(path) for path in paths):
         raise StandardizationError('Destination must not replace a source file')
-    source_stats = {path:(path.stat().st_size, path.stat().st_mtime_ns) for path in paths}
-    volumes, provenance = dicom_layout(paths, checkpoint=checkpoint)
-    fingerprints = [{'path': str(path), 'sha256': sha256_file(path, checkpoint)} for path in sorted(paths)]
+    source_stats = {path: source_version(path) for path in paths}
+    if archived_sources is None:
+        fingerprints = None
+    else:
+        if source_stats.keys() != archived_sources.keys() or any(
+                archived_sources[path].version != version for path, version in source_stats.items()):
+            raise StandardizationError('DICOM source changed after archival')
+        fingerprints = [source.fingerprint()
+            for source in sorted(archived_sources.values(), key=lambda item: item.member)]
+    volumes, provenance, bits, signed = _dicom_layout(paths, headers or {}, checkpoint)
+    if fingerprints is None:
+        fingerprints = [{'path': str(path), 'sha256': sha256_file(path, checkpoint)} for path in sorted(paths)]
     first = volumes[0][0][0].header
     shape = (first['columns'], first['rows'], len(volumes[0][0])) + ((len(volumes),) if len(volumes)>1 else ())
     # Integer linear transforms can retain integer precision and compact storage.
     # Fractional scaling stays float64, matching exact per-slice conversion.
-    header = identify_dicom(paths[0])
-    bits = int(getattr(header, 'BitsStored', getattr(header, 'BitsAllocated', 0)))
-    signed = int(getattr(header, 'PixelRepresentation', 0))
     dtype = np.dtype('float64')
     all_frames = [frame for group, _ in volumes for frame in group]
     scales = [(frame.header['slope'], frame.header['intercept']) if intensity_mode == 'rescaled' else (1., 0.) for frame in all_frames]
@@ -351,9 +411,12 @@ def standardize_dicom(paths, destination, *, overwrite=False, intensity_mode='re
                 array = pixels[frame.frame] if pixels.ndim == 3 else pixels
                 if array.shape != (first['rows'], first['columns']):
                     raise StandardizationError('Decoded DICOM pixel dimensions do not match the header')
-                actual = np.asarray(array, dtype=np.float64)
                 if intensity_mode == 'rescaled' and not already_scaled:
-                    actual = actual * frame.header['slope'] + frame.header['intercept']
+                    actual = np.array(array, dtype=np.float64, copy=True)
+                    actual *= frame.header['slope']
+                    actual += frame.header['intercept']
+                else:
+                    actual = np.asarray(array, dtype=np.float64)
                 if not np.isfinite(actual).all():
                     raise StandardizationError('DICOM decoded pixels contain nonfinite values')
                 if len(volumes)>1:
@@ -362,17 +425,22 @@ def standardize_dicom(paths, destination, *, overwrite=False, intensity_mode='re
                     data[:, :, zi] = actual.T
         image = nib.Nifti1Image(data, volumes[0][1], dtype=data.dtype); image.header.set_xyzt_units('mm')
         image.set_sform(volumes[0][1], 1); image.set_qform(volumes[0][1], 1)
-        canonical, transform = canonicalize_image(image, checkpoint=checkpoint)
-        if any((path.stat().st_size, path.stat().st_mtime_ns) != previous for path,previous in source_stats.items()):
+        # Each decoded slice was checked before writing the backing volume.
+        canonical, transform = canonicalize_image(image, checkpoint=checkpoint, values_checked=True)
+        if any(source_version(path) != previous for path, previous in source_stats.items()):
             raise StandardizationError('DICOM source changed during conversion')
         _atomic_image(canonical, destination, overwrite=overwrite, checkpoint=checkpoint)
         del canonical, image
         del data
-    frames_metadata = [[frame.header for frame in frames] for frames, _ in volumes]
+    frames_metadata = [[frame.header if archived_sources is None else
+                        {**frame.header, 'filename': archived_sources[frame.path].member}
+                        for frame in frames] for frames, _ in volumes]
     frame_ids = {row['frame_of_reference_uid'] for group in frames_metadata for row in group}
     reference = next(iter(frame_ids)) if len(frame_ids) == 1 else ''
-    digest = hashlib.sha256(json.dumps(fingerprints, sort_keys=True).encode()).hexdigest()
-    return {**transform, **provenance, 'source_files': fingerprints, 'source_sha256': digest,
+    source_provenance = {'source_files': fingerprints}
+    if all('sha256' in item for item in fingerprints):
+        source_provenance['source_sha256'] = hashlib.sha256(json.dumps(fingerprints, sort_keys=True).encode()).hexdigest()
+    return {**transform, **provenance, **source_provenance,
         'output_sha256': sha256_file(destination, checkpoint), 'output_name': destination.name,
         'source_slices': frames_metadata[0] if len(volumes)==1 else [row for group in frames_metadata for row in group],
         'volumes': [{'index':i, 'b_value_s_per_mm2': group[0]['b_value_s_per_mm2'],

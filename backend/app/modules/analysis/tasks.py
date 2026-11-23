@@ -14,7 +14,10 @@ from app.celery_app import celery
 from app.core import storage, task_runtime
 from app.models import AnalysisJob, Examination, Report, now
 from . import providers
-from .artifacts import VerifiedArtifacts, artifact_index, copy_with_digest, write_json
+from .artifacts import (
+    artifact_index,
+    write_json,
+)
 from .contracts import AnalysisCanceled, AnalysisError
 from .pipeline import run_phase
 from .service import input_readiness, materialize
@@ -58,53 +61,49 @@ def _progress(job_id, token, stage, execution):
 
 
 def _publish(workspace: Path, destination: Path, checkpoint):
-    pending = destination.with_name(f'.{destination.name}.pending')
-    if pending.exists() or destination.exists():
+    """Publish a stage attempt from the temporary workspace, all at once."""
+    if destination.exists():
         raise AnalysisError('分析输出目录已存在，拒绝覆盖历史产物')
     destination.parent.mkdir(parents=True, exist_ok=True)
-    try:
+    with tempfile.TemporaryDirectory(prefix='.pending-', dir=destination.parent) as temporary:
+        pending = Path(temporary) / 'attempt'
         shutil.copytree(workspace, pending, ignore=shutil.ignore_patterns('.*'))
         checkpoint()
-        for attempt in range(6):
-            try:
-                pending.rename(destination)
-                break
-            except PermissionError:
-                if os.name != 'nt' or attempt == 5:
-                    raise
-                # Windows indexing/antivirus may briefly hold newly copied files.
-                checkpoint()
-                time.sleep(0.2 * (attempt + 1))
-    finally:
-        if pending.is_dir() and pending.resolve().is_relative_to(destination.parent.resolve()):
-            shutil.rmtree(pending)
+        pending.rename(destination)
 
 
-def _restore_parent(parent_root: Path, workspace: Path, artifacts: list[dict], checkpoint) -> VerifiedArtifacts:
-    """Copy inherited outputs once, checking registered bytes as they are read."""
-    parent_root = parent_root.resolve()
-    remaining = {Path(artifact['path']).as_posix(): artifact['sha256'] for artifact in artifacts}
-    verified: VerifiedArtifacts = {}
+def _publish_inputs(job_root: Path, source: Path, checkpoint):
+    """Move materialized run inputs from the workspace into the shared job input dir."""
+    target = job_root / 'input'
+    if not source.is_dir():
+        return
+    if not target.exists():
+        checkpoint()
+        source.rename(target)
+    else:
+        # A later phase: the exact bytes are already there, drop the duplicate.
+        shutil.rmtree(source)
 
-    def copy_file(src, dst):
-        source, target = Path(src), Path(dst)
-        if not source.resolve().is_relative_to(parent_root):
-            raise AnalysisError('上一步产物路径超出结果目录')
-        relative = source.relative_to(parent_root).as_posix()
-        if relative in remaining:
-            try:
-                verified[target.resolve()] = copy_with_digest(source, target, remaining.pop(relative), checkpoint)
-            except (OSError, ValueError) as error:
-                raise AnalysisError('上一步产物发生变化，请重新执行并确认') from error
-        else:
-            checkpoint()
-            shutil.copy2(source, target)
-        return dst
 
-    shutil.copytree(parent_root, workspace, dirs_exist_ok=True, copy_function=copy_file)
-    if remaining:
-        raise AnalysisError('上一步产物缺失，请重新执行并确认')
-    return verified
+def _parent_result(parent, job_root):
+    output = storage.absolute_path(parent.volume_id, parent.output_path)
+    if output == job_root.resolve():
+        return dict(parent.result)
+    if not output.is_relative_to(job_root.resolve()):
+        raise AnalysisError('上一步的结果目录与本次分析不一致，请重新执行上一步')
+    prefix = output.relative_to(job_root.resolve()).as_posix()
+    paths = {item['path'] for item in parent.result.get('artifacts', [])}
+
+    def rebase(value):
+        if isinstance(value, str):
+            return f'{prefix}/{value}' if value in paths else value
+        if isinstance(value, dict):
+            return {key: rebase(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [rebase(item) for item in value]
+        return value
+
+    return rebase(parent.result)
 
 
 def _run(job_id, celery_id):
@@ -119,18 +118,27 @@ def _run(job_id, celery_id):
         exam = db.get(Examination, job.examination_id)
         if exam is None:
             raise AnalysisError('分析所属检查已不存在')
-        job.status, job.run_token, job.stage = 'running', token, '校验输入与算法版本'
+        phase = (job.input_snapshot or {}).get('phase')
+        if phase not in ('segmentation', 'alignment', 'prediction'):
+            raise AnalysisError('旧版分析任务不再执行，请使用分步分析重新提交')
+        snapshot, identity = dict(job.input_snapshot), dict(job.provider_snapshot)
+        volume_id = job.volume_id
+        # 一次流程一个 JOB：run_dir 是磁盘共享目录名，由 workflow 分配并沿
+        # parent 链继承。旧任务没有该字段时回退到自己的 job_no（各自 attempt 根）。
+        run_dir = snapshot.get('run_dir') or job.job_no
+        job_root = storage.exam_dir(job.volume_id, exam.patient_id, exam.id, exam.exam_date) / 'analysis' / run_dir
+        stage_attempt = f'attempt-{job.attempts + 1}-{job.id}-{token[:8]}'
+        staging = job_root / f'.input-staging-{token}'
+        destination = job_root / phase / stage_attempt
         job.attempts += 1
+        job.status, job.run_token, job.stage = 'running', token, '校验输入与算法版本'
         job.started_at = job.started_at or now()
         job.celery_task_id = celery_id or job.celery_task_id
         job.lease_expires_at = now() + timedelta(seconds=90)
-        snapshot, identity = dict(job.input_snapshot), dict(job.provider_snapshot)
-        destination = storage.exam_dir(job.volume_id, exam.patient_id, exam.id, exam.exam_date) / 'analysis' / job.job_no / f'attempt-{job.attempts}-{token[:8]}'
-        volume_id = job.volume_id
         db.commit()
     checkpoint = _guard(job_id, token, settings.analysis_soft_time_limit)
     from .execution import ExecutionTrace
-    trace = ExecutionTrace(snapshot.get('phase'))
+    trace = ExecutionTrace(phase)
     def progress(stage):
         _progress(job_id, token, stage, trace.update(stage))
     native_temp = os.getenv('PDS_NATIVE_TEMP') or None
@@ -139,9 +147,6 @@ def _run(job_id, celery_id):
         try:
             if not str(root).isascii():
                 raise AnalysisError('PDS_NATIVE_TEMP 需配置为可写的英文目录')
-            phase = snapshot.get('phase')
-            if phase not in ('segmentation', 'alignment', 'prediction'):
-                raise AnalysisError('旧版分析任务不再执行，请使用分步分析重新提交')
             # Submission and execution are separate transactions. Recheck after
             # claiming the job, before reading/copying inputs or loading models.
             with task_runtime.session() as db:
@@ -154,34 +159,33 @@ def _run(job_id, celery_id):
                 if snapshot.get('workflow_revision') != (exam.workflow or {}).get('revision', 0):
                     raise AnalysisError('影像核查状态已变化，请重新提交分析')
             previous = None
-            verified = {}
             progress('校验上一步结果与准备输入')
             if snapshot.get('parent_job_id'):
                 with task_runtime.session() as db:
                     parent = db.get(AnalysisJob, snapshot['parent_job_id'])
                     if (parent is None or parent.examination_id != job.examination_id or parent.status != 'succeeded'
-                            or parent.result.get('review_status') != 'confirmed'):
+                            or parent.result.get('review_status') != 'confirmed'
+                            or (snapshot.get('parent_mask_revision') or '') != (parent.result.get('revision') or {}).get('id', '')):
                         raise AnalysisError('上一步尚未确认')
-                    previous = dict(parent.result)
-                    parent_root = storage.absolute_path(parent.volume_id, parent.output_path)
-                verified = _restore_parent(parent_root, root, previous.get('artifacts', []), checkpoint)
-            context = materialize(snapshot, root, settings.model_root, checkpoint, settings.analysis_soft_time_limit,
-                                  verified_artifacts=verified)
+                    previous = _parent_result(parent, job_root)
+            # 该流程的共享输入先写入 JOB 根的暂存目录，成功后转为 input/。
+            context = materialize(snapshot, root, job_root, settings.model_root, checkpoint, settings.analysis_soft_time_limit,
+                                  input_staging=staging)
             context.progress = progress
-            write_json(root / 'algorithms.json', identity)
             progress('校验模型版本')
             resolved = providers.resolve_snapshot(settings, identity, ['localization', phase] if phase == 'segmentation' else [phase])
             context.model_identity = identity.get(phase, {}).get('artifacts', {})
-            result = run_phase(context, resolved, phase, previous)
+            # 单 JOB 模型：context.job_root 已设，产物相对路径以 JOB 根为基准。
+            result = run_phase(context, resolved, phase, previous, stage_rel=f'{phase}/{stage_attempt}')
             if phase == 'segmentation':
                 metadata = result['segmentation'].get('metadata', {})
                 trace.device = metadata.get('device', 'pending')
                 trace.device_name = metadata.get('device_name', '')
             checkpoint()
             progress('保存结果文件')
+            _publish_inputs(job_root, staging, checkpoint)
             _publish(root, destination, checkpoint)
             result['execution'] = trace.snapshot(finished=True)
-            write_json(destination / 'manifest.json', result)
             with task_runtime.session() as db:
                 job = _owned_job(db, job_id, token)
                 report = None
@@ -198,19 +202,27 @@ def _run(job_id, celery_id):
                 job.stage = '已完成' if phase == 'prediction' else '已完成，待医生核查'
                 job.finished_at, job.lease_expires_at = now(), None
                 job.result = result
-                job.output_path = storage.relative_path(volume_id, destination)
+                # output_path 指向 JOB 根：input/ 与三阶段产物共用一个基准目录。
+                job.output_path = storage.relative_path(volume_id, job_root)
+                report_id = report.id if report else None
                 db.commit()
-                return {'job_id': job_id, 'status': 'succeeded', 'report_id': report.id if report else None}
+            try:
+                write_json(job_root / 'manifest.json', result)
+            except (OSError, ValueError):
+                # The committed job result is the source of truth. A summary
+                # export failure cannot invalidate an already published attempt.
+                logger.warning('Could not update analysis manifest for job %s', job_id, exc_info=True)
+            return {'job_id': job_id, 'status': 'succeeded', 'report_id': report_id}
         except AnalysisCanceled:
-            if destination.is_dir() and destination.resolve().is_relative_to(storage.resolve_volume(volume_id).resolve()):
-                shutil.rmtree(destination)
+            storage.remove_tree(destination)
             return {'job_id': job_id, 'status': 'canceled'}
         except OperationalError:
             raise
         except (Exception, SoftTimeLimitExceeded) as error:
             logger.exception('Analysis job %s failed', job_id)
-            failure = destination.with_name(destination.name + '-failed')
-            logs = list(root.glob('segmentation/t2w/*.log')) + list(root.glob('alignment/diagnostics.json'))
+            failure = job_root / phase / (stage_attempt + '-failed')
+            logs = (list(root.glob('results/*.log')) + list(root.glob('segmentation/t2w/*.log'))
+                + list(root.glob('results/diagnostics.json')) + list(root.glob('alignment/diagnostics.json')))
             if logs:
                 failure.mkdir(parents=True, exist_ok=False)
                 for log in logs:
@@ -230,6 +242,8 @@ def _run(job_id, celery_id):
                 job.result = {**(job.result or {}), 'execution': trace.snapshot(finished=True)}
                 db.commit()
             return {'job_id': job_id, 'status': 'failed'}
+        finally:
+            storage.remove_tree(staging)
 
 
 @celery.task(bind=True, name='pds.run_analysis')

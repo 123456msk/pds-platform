@@ -122,7 +122,7 @@ export interface ImagingSeriesRecord {
   conversion_status: string
   conversion_error: string
   model_input_metadata?: {
-    intensity?: { space: 'ct_hu' | 'ct_raw' | 'pet_raw' | 'pet_scaled'; slope: number; intercept: number }
+    intensity?: { space: 'unknown' | 'mr_signal' | 'ct_hu' | 'ct_raw' | 'pet_raw' | 'pet_scaled' | 'pet_bqml' | 'pet_suvbw'; slope?: number; intercept?: number }
     shape?: number[]
     fourth_dimension?: string
     volumes?: { index: number; b_value_s_per_mm2: number; slice_count: number }[]
