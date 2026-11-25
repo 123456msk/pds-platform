@@ -7,9 +7,10 @@ import ReadingCasePicker from '../components/reading/ReadingCasePicker.vue'
 import ReadingSeriesPicker from '../components/reading/ReadingSeriesPicker.vue'
 import ReadingPatientImagesDialog from '../components/reading/ReadingPatientImagesDialog.vue'
 import ReadingViewport from '../components/reading/ReadingViewport.vue'
+import DwiFrameControl from '../components/reading/DwiFrameControl.vue'
 import ReadingDataProbe from '../components/reading/ReadingDataProbe.vue'
 import type { ReadingProbe } from '../utils/reading/types'
-import { readingApi, type MaskSaveResult, type ReadingCatalog, type ReadingStage, type ReadingImage, type ReadingSource } from '../api/reading'
+import { readingApi, type MaskSaveResult, type ProstateSliceRange, type ReadingCatalog, type ReadingStage, type ReadingImage, type ReadingSource } from '../api/reading'
 import { prepareExternalImages, disposeExternalImages } from '../utils/reading/externalImport'
 import { buildExternalImportPlan, applyExternalImportPlan, externalGeometry, saveExternalEdits, saveExternalMaskEdits, exportExternalMasks, type ExternalImportRow } from '../utils/reading/externalMasks'
 import { workflowApi } from '../api/workflow'
@@ -23,15 +24,17 @@ import { getSourceColorMap, setSourceColorMap } from '../utils/reading/displayPr
 import type { ReadingColorMap } from '../utils/reading/colorMaps'
 import { maskFileState,discardMaskFiles,cleanupStaleMaskWorkFiles,releaseMaskWorkFiles } from '../utils/reading/maskFiles'
 import { applySavedSourceLineage, confirmsReadingSource, persistedReadingSource, readingEntryMode, revealAddedLocalMasks } from '../utils/reading/readingContext'
+import { randomId } from '../utils/randomId'
 import { createEmptyMaskFile } from '../utils/reading/maskHeader'
 import { createDicomZip } from '../utils/imagingZip'
 import { editedPatientMaskFiles } from '../utils/reading/maskTranslation'
 import { exportLocalWorkspace } from '../utils/reading/workspacePersistence'
 import { saveLocalSourceMasks } from '../utils/reading/localMaskPersistence'
-import { pickLocalFiles, pickLocalDirectory, droppedLocalFiles, MaskSaveNeedsGesture } from '../utils/reading/localFileAccess'
+import { pickLocalFiles, pickLocalDirectory, droppedLocalFiles, MaskSaveNeedsGesture, supportsLocalMaskSourceSave } from '../utils/reading/localFileAccess'
 import { getReadingCrosshair, setReadingCrosshair, readingViewSnapshot, restoreReadingViewSnapshot } from '../utils/reading/readingViewState'
 import { canLinkSources, sourceGeometry, anatomicalAxes, voxelToWorld, worldToVoxel, referenceGeometry } from '../utils/reading/spatialNavigation'
 import { canReuseReadingImage, sourceRevision, sourceIsStale } from '../utils/reading/sourceRevision'
+import { useProstateRange } from '../utils/reading/prostateRange'
 import type { ExternalGeometry } from '../utils/reading/externalMasks'
 const recordReadonly = recordEditingState.readonly
 
@@ -40,6 +43,7 @@ const auth = useAuthStore()
 const localSession = useReadingSessionStore()
 const examinationId = computed(() => Number(route.params.examinationId || route.query.examinationId || 0))
 const external = computed(() => !examinationId.value)
+const canWriteLocalMaskFiles = supportsLocalMaskSourceSave()
 const resultReview = computed(() => !external.value && !!route.query.jobId)
 const entryMode = computed(() => readingEntryMode(external.value, route.query.mode, route.query.jobId))
 const stageConfirmation = computed(() => confirmsReadingSource(entryMode.value, route.query.jobId, source.value))
@@ -77,7 +81,10 @@ function probeChanged(value: ReadingProbe) {
   probe.value = value
 }
 watch(() => [source.value?.id, source.value && sourceRevision(source.value), compareSource.value?.id], () => { probe.value = null })
-const layout = ref<'axial' | 'mpr' | 'compare'>(!external.value && route.query.layout === 'compare' ? 'compare' : 'mpr')
+const initialLayout = route.query.layout
+const layout = ref<'axial' | 'mpr' | 'compare'>(
+  !external.value && (initialLayout === 'axial' || initialLayout === 'compare') ? initialLayout : 'mpr',
+)
 const linkViews=ref(true),comparisonOutside=ref(false)
 const comparisonGeometry=shallowRef<{first:ExternalGeometry;second:ExternalGeometry;firstAxis:number;secondAxis:number}|null>(null)
 const comparisonLinked=computed(()=>{
@@ -169,6 +176,12 @@ const dirty = ref(false), imageReady = ref(false), imageLoading = ref(false), im
 const preview = shallowRef<{ originalDimensions: number[]; displayDimensions: number[]; strides: number[]; reason: string }>()
 const editingAvailable = ref(false)
 const slice = ref(1), frames = ref(1), frame = ref(1), windowCenter = ref(0), windowWidth = ref(1)
+const compareFrame = ref<number>(), compareLoading = ref(false)
+watch(() => compareSource.value?.id, () => { compareFrame.value = undefined })
+const prostateRangeRequests = new Map<string, Promise<ProstateSliceRange | null>>()
+const prostateRange = useProstateRange(() => source.value, () => imageReady.value, prostateRangeRequests)
+const compareProstateRange = useProstateRange(() => layout.value === 'compare' ? compareSource.value : null,
+  () => imageReady.value, prostateRangeRequests)
 
 const staleSource = computed(() => sourceIsStale(source.value))
 watch(staleSource, value => { if (value) tool.value = 'navigate' })
@@ -316,7 +329,7 @@ function restoreWorkspaceDisplay(states:Record<string,unknown>){
     if(state&&typeof state==='object'&&'colorMap'in state&&['pet-hot','grayscale'].includes(String(state.colorMap)))setSourceColorMap(id,state.colorMap as ReadingColorMap)
   }
 }
-async function saveWorkspace(_download=true){
+async function saveWorkspace(){
   if(!external.value||!localSession.sources.length||saving.value||exporting.value||moving.value)return
   preserveLocalChanges()
   const items=[...localSession.sources]
@@ -330,6 +343,7 @@ async function saveWorkspace(_download=true){
 }
 async function saveLocalChanges(){
   if(!external.value||saving.value||exporting.value||moving.value)return
+  if(!canWriteLocalMaskFiles){await saveWorkspace();return}
   preserveLocalChanges()
   const items=localSession.sources.filter(item=>item.masks.length&&(sourceMaskDirty(item.id)||unexported.has(item.id)))
   if(!items.length){ElMessage.info('没有需要保存的 Mask 修改');return}
@@ -386,7 +400,7 @@ async function confirm() {
   finally { confirming.value = false }
 }
 async function exportMasks() {
-  if(external.value){await saveWorkspace(true);return}
+  if(external.value){await saveWorkspace();return}
   if (!catalog.value?.sources.length || exporting.value || saving.value) return
   exporting.value = true
   const leases: File[] = []
@@ -400,7 +414,8 @@ async function exportMasks() {
       const masks = await editedPatientMaskFiles(item)
       for (const mask of masks) {
         leases.push(mask.file)
-        files.push(new File([mask.file], `${item.id}/masks/${mask.zone}.nii`))
+        const extension = mask.file.name.endsWith('.nii.gz') ? '.nii.gz' : '.nii'
+        files.push(new File([mask.file], `${item.id}/masks/${mask.zone}${extension}`))
       }
     }
     const blob = await createDicomZip(files)
@@ -508,7 +523,7 @@ async function createLocalMask() {
     const result = await ElMessageBox.prompt('为新的空白标注命名，随后可用画笔绘制。', '新建 Mask', { inputValue: `Mask ${current.masks.length + 1}`, inputPattern: /\S/, inputErrorMessage: '请输入名称' })
     const geometry = await externalGeometry(current)
     if (!geometry.verified) throw new Error('影像缺少明确的空间坐标，无法新建对齐的 Mask')
-    const id = `local-mask-${crypto.randomUUID()}`, name = result.value.trim()
+    const id = `local-mask-${randomId()}`, name = result.value.trim()
     const file = createEmptyMaskFile(geometry, name)
     const mask = { ...current.image, shape: current.image.shape.slice(0, 3), content_id: undefined, decoded_byte_size: file.size - 352, id, zone: id, label: name, name: file.name, file, url: '', dicomFiles: undefined, byte_size: file.size, volume_count: 1 }
     const merged = localSession.sources.map(item => item.id === current.id ? markRaw({ ...item, masks: [...item.masks, mask], editable: true }) : item)
@@ -609,15 +624,16 @@ onBeforeUnmount(() => { workspaceSaveController?.abort();catalogVersion++; scanC
           <div class="viewer-toolbar"><div class="tool-buttons"><ElButton v-for="item in tools" :key="item.id" size="small" :type="tool === item.id ? 'primary' : 'default'" :disabled="!imageReady || saving || confirming || moving || (['brush', 'erase', 'mask-move'].includes(item.id) && !canEdit)" @click="tool = item.id">{{ item.label }}</ElButton><ElButton size="small" :disabled="!canEdit" @click="viewport?.undo()">撤销</ElButton><ElButton size="small" :disabled="!canEdit" @click="viewport?.redo()">重做</ElButton><ElButton size="small" :type="showGrid ? 'primary' : 'default'" :aria-pressed="showGrid" title="定位线（G）" @click="showGrid = !showGrid">定位线</ElButton></div><ElRadioGroup :model-value="layout" size="small" :disabled="saving || moving" @update:model-value="changeLayout($event as typeof layout)"><ElRadioButton value="axial">单窗</ElRadioButton><ElRadioButton value="mpr">四视图</ElRadioButton><ElRadioButton value="compare">双窗</ElRadioButton></ElRadioGroup></div>
           <div class="viewport-heading">
             <span>{{ modalityLabels[source?.kind || 'other'] }} · {{ source?.label }}</span>
+            <DwiFrameControl :source="source" :frame-index="imageReady ? frame - 1 : undefined" :disabled="!imageReady || imageLoading || saving || moving" @select="viewport?.setFrame($event)" />
             <span v-if="eraseTarget" class="erase-target" :title="eraseTarget.name">橡皮 · {{ eraseTarget.name }}</span>
             <span :class="{ 'dirty-label': dirty }">{{ dirty ? '修改未保存' : canEdit ? '可编辑' : '' }}</span>
           </div>
           <div class="viewport-grid" :class="{ comparison: layout === 'compare' }">
             <div class="primary-viewport" @pointerenter="activeWindow = 'primary'">
               <div v-if="layout==='compare'" class="comparison-header"><span>{{ modalityLabels[source?.kind||'other'] }} · {{ source?.label }}</span><button class="link-views" :class="{'is-linked':comparisonLinked}" :disabled="!canLinkSources(source,compareSource)" :title="comparisonLinked?'按相同物理位置联动':'独立浏览；共同空间明确后可联动'" @click="linkViews=!linkViews">{{ comparisonLinked?'位置联动':'独立浏览' }}</button></div>
-              <ReadingViewport ref="viewport" :source="source" :layout="layout === 'mpr' ? 'mpr' : 'axial'" :active="layout!=='compare'||activeWindow==='primary'" :tool="saving || confirming || moving || exporting || (!canEdit && ['brush', 'erase', 'mask-move'].includes(tool)) ? 'navigate' : tool" :zone="zone" :brush-size="brushSize" :opacity="displayedOpacity" :visible-zones="displayedZones" :selected-mask-id="selectedMaskId" :visible-mask-ids="displayedMaskIds" :mask-colors="maskColors" :show-grid="showGrid" :color-map="colorMap" @active="activeWindow='primary'" @ready="ready" @display="displayChanged" @position="positionChanged" @probe="probeChanged" @changed="dirty = $event" @notice="ElMessage.warning($event)" @error="onImageError" @loading="imageLoading = $event" />
+              <ReadingViewport ref="viewport" :source="source" :prostate-range="prostateRange" :layout="layout === 'mpr' ? 'mpr' : 'axial'" :active="layout!=='compare'||activeWindow==='primary'" :tool="saving || confirming || moving || exporting || (!canEdit && ['brush', 'erase', 'mask-move'].includes(tool)) ? 'navigate' : tool" :zone="zone" :brush-size="brushSize" :opacity="displayedOpacity" :visible-zones="displayedZones" :selected-mask-id="selectedMaskId" :visible-mask-ids="displayedMaskIds" :mask-colors="maskColors" :show-grid="showGrid" :color-map="colorMap" @active="activeWindow='primary'" @ready="ready" @display="displayChanged" @position="positionChanged" @probe="probeChanged" @changed="dirty = $event" @notice="ElMessage.warning($event)" @error="onImageError" @loading="imageLoading = $event" />
             </div>
-            <div v-if="layout === 'compare'" class="comparison-viewport" @pointerenter="activeWindow = 'compare'"><div class="comparison-header"><ElSelect v-model="compareId" placeholder="选择对照影像" aria-label="对照影像"><ElOption v-for="item in catalog.sources.filter(item=>item.id!==selectedId)" :key="item.id" :value="item.id" :label="`${modalityLabels[item.kind]} · ${item.label}`" /></ElSelect></div><ReadingViewport ref="compareViewport" :source="compareSource" layout="axial" :active="activeWindow==='compare'" :tool="['brush', 'erase', 'mask-move'].includes(tool) ? 'navigate' : tool" :zone="zone" :brush-size="brushSize" :opacity="opacity" :visible-zones="visibleZones" :selected-mask-id="selectedMaskId" :visible-mask-ids="compareSource?.masks.map(mask => mask.id || mask.zone) || []" :mask-colors="maskColors" :show-grid="showGrid" :color-map="compareColorMap" @active="activeWindow='compare'" @probe="probeChanged" @error="ElMessage.error($event)" /><span v-if="comparisonOutside" class="comparison-position-note">当前位置超出对照影像范围</span></div>
+            <div v-if="layout === 'compare'" class="comparison-viewport" @pointerenter="activeWindow = 'compare'"><div class="comparison-header"><ElSelect v-model="compareId" placeholder="选择对照影像" aria-label="对照影像"><ElOption v-for="item in catalog.sources.filter(item=>item.id!==selectedId)" :key="item.id" :value="item.id" :label="`${modalityLabels[item.kind]} · ${item.label}`" /></ElSelect><DwiFrameControl :source="compareSource" :frame-index="compareFrame" :disabled="compareFrame === undefined || compareLoading" @select="compareViewport?.setFrame($event)" /></div><ReadingViewport ref="compareViewport" :source="compareSource" :prostate-range="compareProstateRange" layout="axial" :active="activeWindow==='compare'" :tool="['brush', 'erase', 'mask-move'].includes(tool) ? 'navigate' : tool" :zone="zone" :brush-size="brushSize" :opacity="opacity" :visible-zones="visibleZones" :selected-mask-id="selectedMaskId" :visible-mask-ids="compareSource?.masks.map(mask => mask.id || mask.zone) || []" :mask-colors="maskColors" :show-grid="showGrid" :color-map="compareColorMap" @active="activeWindow='compare'" @probe="probeChanged" @ready="compareFrame = $event.frameIndex" @loading="compareLoading = $event" @error="ElMessage.error($event)" /><span v-if="comparisonOutside" class="comparison-position-note">当前位置超出对照影像范围</span></div>
           </div>
         </template>
         <section v-else class="empty-workspace" v-loading="loading"><span class="empty-mark">P</span><h1>{{ external ? '打开影像，开始阅片' : '暂无可用影像' }}</h1><p>支持 NIfTI、DICOM、文件夹和 ZIP；导入时指定影像与 Mask 的对应关系。</p><div class="open-buttons"><ElButton v-if="external" type="primary" :loading="scanning" @click="openLocalFiles()">打开影像文件</ElButton><ElButton v-if="external" @click="openLocalFolder">打开文件夹</ElButton><ElButton v-else @click="backFromReading">返回</ElButton></div><small>也可以将文件或文件夹拖到这里</small></section>
@@ -626,9 +642,25 @@ onBeforeUnmount(() => { workspaceSaveController?.abort();catalogVersion++; scanC
         <section class="control-section mask-layers"><div v-if="external" class="local-mask-actions"><ElButton size="small" :disabled="!source || scanning" @click="openLocalFiles(true)">添加 Mask</ElButton><ElButton size="small" :loading="creatingMask" :disabled="!source || !imageReady || saving" @click="createLocalMask">新建 Mask</ElButton></div><div class="section-title"><h2>Mask 图层</h2><span>{{ maskItems.length }}</span></div><ElCheckboxGroup v-model="displayedMaskIds" :disabled="!!eraseTarget || saving || moving || exporting"><div v-for="item in maskItems" :key="item.id" class="mask-row" :class="{ 'mask-selected': selectedMaskId === item.id }"><ElCheckbox :value="item.id" :aria-label="`显示 ${item.name}`" /><button class="mask-name" :title="item.name" :disabled="moving || saving" @click="selectedMaskId = item.id"><i :style="{ background: item.color }" />{{ item.name }}</button><input class="mask-color" type="color" :disabled="saving || moving || exporting" :value="item.color" :aria-label="`${item.name} 颜色`" @input="maskColors[item.id] = ($event.target as HTMLInputElement).value" /></div></ElCheckboxGroup><label class="control-label">叠加透明度 <span>{{ Math.round(displayedOpacity * 100) }}%</span></label><ElSlider v-model="opacity" :min="0" :max="1" :step=".05" :disabled="!source?.masks.length" aria-label="标注透明度" /><p v-if="!source?.masks.length">添加 Mask 文件后，在导入确认中关联到当前影像。</p></section>
         <section class="control-section"><h2>掩膜编辑</h2><label class="control-label">编辑掩膜</label><ElSelect v-model="selectedMaskId" :disabled="!source?.masks.length || moving || saving" aria-label="编辑掩膜"><ElOption v-for="item in maskItems" :key="item.id" :value="item.id" :label="item.name" /></ElSelect><label class="control-label">画笔直径 <span>{{ brushSize }} mm</span></label><ElSlider v-model="brushSize" :min="1" :max="30" :disabled="!canEdit" aria-label="画笔直径，单位毫米" /><p v-if="eraseTarget">橡皮模式仅显示当前编辑的掩膜。</p><p v-else-if="source?.masks.length">{{ external ? '选择要修改的 Mask，再使用画笔或橡皮。各掩膜独立保留。' : '选择要修改的区域，再使用画笔或橡皮。' }}</p></section>
         <section v-if="source?.masks.length" class="control-section mask-move-settings"><ElButton size="small" :type="tool === 'mask-move' ? 'primary' : 'default'" :disabled="!canEdit" @click="tool = 'mask-move'">移动当前 Mask（M）</ElButton><p>拖动图中的选中框移动整个掩膜；Esc 取消，撤销可恢复。</p></section>
-        <section class="control-section display-settings"><div class="section-title"><h2>图像显示</h2><ElButton link size="small" :disabled="!imageReady" @click="viewport?.reset()">重置</ElButton></div><ElRadioGroup v-model="colorMap" size="small" class="color-presets" @change="changeColorMap"><ElRadioButton value="grayscale">灰度</ElRadioButton><ElRadioButton value="pet-hot">PET 热色</ElRadioButton></ElRadioGroup><div class="window-inputs"><label><span>窗宽 <small>W</small></span><ElInputNumber v-model="windowWidth" :min=".01" :disabled="!imageReady" :controls="false" aria-label="窗宽" @change="applyWindow" /></label><label><span>窗位 <small>L</small></span><ElInputNumber v-model="windowCenter" :disabled="!imageReady" :controls="false" aria-label="窗位" @change="applyWindow" /></label></div><p>使用“调窗”工具拖动图像调整亮度与对比度。</p><template v-if="frames > 1"><label class="control-label">体积 / 时相</label><ElInputNumber v-model="frame" :min="1" :max="frames" :disabled="!imageReady || saving" controls-position="right" aria-label="体积或时相" @change="viewport?.setFrame(frame - 1)" /></template></section>
+        <section class="control-section display-settings"><div class="section-title"><h2>图像显示</h2><ElButton link size="small" :disabled="!imageReady" @click="viewport?.reset()">重置</ElButton></div><ElRadioGroup v-model="colorMap" size="small" class="color-presets" @change="changeColorMap"><ElRadioButton value="grayscale">灰度</ElRadioButton><ElRadioButton value="pet-hot">PET 热色</ElRadioButton></ElRadioGroup><div class="window-inputs"><label><span>窗宽 <small>W</small></span><ElInputNumber v-model="windowWidth" :min=".01" :disabled="!imageReady" :controls="false" aria-label="窗宽" @change="applyWindow" /></label><label><span>窗位 <small>L</small></span><ElInputNumber v-model="windowCenter" :disabled="!imageReady" :controls="false" aria-label="窗位" @change="applyWindow" /></label></div><p>使用“调窗”工具拖动图像调整亮度与对比度。</p><template v-if="frames > 1 && source?.kind !== 'dwi'"><label class="control-label">体积 / 时相</label><ElInputNumber v-model="frame" :min="1" :max="frames" :disabled="!imageReady || saving" controls-position="right" aria-label="体积或时相" @change="viewport?.setFrame(frame - 1)" /></template></section>
 
-      </div><section class="control-section result-actions"><ElButton v-if="external || (entryMode !== 'history' && source?.editable)" type="primary" :disabled="external ? !catalog?.sources.length || moving || exporting : !canEdit || !dirty" :loading="saving" @click="save">保存修改</ElButton><ElButton v-if="external" :disabled="!catalog?.sources.length || saving || moving || exporting" @click="saveWorkspace(true)">导出工作区 ZIP</ElButton><template v-else><ElButton :disabled="!catalog?.sources.length || exporting || moving || saving" :loading="exporting" @click="exportMasks()">导出全部影像与 Mask ZIP</ElButton><ElButton v-if="stageConfirmation && source?.review_status !== 'confirmed'" :icon="Check" :disabled="!canConfirm" :loading="confirming" @click="confirm">确认此阶段结果</ElButton></template><p>{{ external ? '保存修改或 Ctrl+S 直接写回打开的 Mask 源文件；原始影像保持不变。新建或 ZIP 内 Mask 首次选择保存位置；已有文件按提示授权写入。需 Chrome / Edge 和 HTTPS 或本机地址。' : stageConfirmation && source?.review_status !== 'confirmed' ? (dirty ? '保存修改后可确认本阶段。' : '核对影像和掩膜后可确认本阶段。') : entryMode === 'history' ? '历史版本仅供查看，可导出。' : source?.stage === 'prediction' ? '风险评估结果可查看和导出。' : '' }}</p><p v-if="saveProgress">{{ saveProgress }} <ElButton v-if="workspaceSaveController" link size="small" @click="workspaceSaveController?.abort()">取消</ElButton></p></section></aside>
+      </div>
+      <section class="control-section result-actions">
+        <ElButton v-if="external || (entryMode !== 'history' && source?.editable)" type="primary" :disabled="external ? !catalog?.sources.length || moving || exporting : !canEdit || !dirty" :loading="saving" @click="save">保存修改</ElButton>
+        <template v-if="external">
+          <ElButton v-if="canWriteLocalMaskFiles" :disabled="!catalog?.sources.length || saving || moving || exporting" @click="saveWorkspace">导出工作区 ZIP</ElButton>
+          <p v-if="canWriteLocalMaskFiles">保存修改或 Ctrl+S 可写回 Mask 文件。新建或 ZIP 内的 Mask 首次保存时需要选择位置。</p>
+          <p v-else>保存修改或 Ctrl+S 会下载工作区 ZIP，内含影像和修改后的 Mask。下载完成后可重新导入此 ZIP。</p>
+        </template>
+        <template v-else>
+          <ElButton :disabled="!catalog?.sources.length || exporting || moving || saving" :loading="exporting" @click="exportMasks()">导出全部影像与 Mask ZIP</ElButton>
+          <ElButton v-if="stageConfirmation && source?.review_status !== 'confirmed'" :icon="Check" :disabled="!canConfirm" :loading="confirming" @click="confirm">确认此阶段结果</ElButton>
+          <p v-if="stageConfirmation && source?.review_status !== 'confirmed'">{{ dirty ? '保存修改后可确认本阶段。' : '核对影像和掩膜后可确认本阶段。' }}</p>
+          <p v-else-if="entryMode === 'history'">历史版本仅供查看，可导出。</p>
+          <p v-else-if="source?.stage === 'prediction'">风险评估结果可查看和导出。</p>
+        </template>
+        <p v-if="saveProgress">{{ saveProgress }} <ElButton v-if="workspaceSaveController" link size="small" @click="workspaceSaveController?.abort()">取消</ElButton></p>
+      </section></aside>
     </div>
     <footer class="workspace-status"><span>{{ moving ? '正在应用 Mask 平移…' : scanning ? scanMessage : imageLoading && !imageReady ? '正在准备影像…' : dirty ? 'Mask 已修改' : `${catalog?.sources.length || 0} 个序列 · 滚轮翻片 · Ctrl + 滚轮缩放` }}</span><span>{{ external ? '本标签本地工作区' : '患者检查' }} · R 右 / L 左 / A 前 / P 后 / S 上 / I 下</span></footer>
     <div v-if="scanning" class="local-import-progress"><span>{{ scanMessage }} · {{ scanCompleted }} / {{ scanTotal }}</span><ElButton link @click="scanController?.abort()">取消</ElButton><ElProgress :percentage="scanTotal ? Math.min(100, Math.round(scanCompleted / scanTotal * 100)) : 0" :show-text="false" /></div>

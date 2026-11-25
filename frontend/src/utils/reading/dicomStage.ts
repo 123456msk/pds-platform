@@ -1,7 +1,8 @@
 import type { DicomHeader, dicomGeometry } from './externalHeaders'
 import type { ReadingLoadOptions, ReadingVolume } from './types'
 import type { ReadingSession } from './loadVolume'
-const directory=`pds-dicom-stage-${Date.now()}-${crypto.randomUUID()}`,budget=2*1024*1024*1024
+import { randomId } from '../randomId'
+const directory=`pds-dicom-stage-${Date.now()}-${randomId()}`,budget=2*1024*1024*1024
 const workspaceReady=new Promise<void>(resolve=>{
   if(!navigator.locks){resolve();return}
   void navigator.locks.request(directory,async()=>{
@@ -9,6 +10,7 @@ const workspaceReady=new Promise<void>(resolve=>{
     await new Promise<void>(release=>window.addEventListener('pagehide',event=>{if(!event.persisted)release()}))
   }).catch(()=>resolve())
 })
+export function supportsDicomStaging() { return typeof navigator.storage?.getDirectory === 'function' }
 async function cleanupAbandonedStages(){
   if(!navigator.storage?.getDirectory||!navigator.locks)return
   await workspaceReady
@@ -33,7 +35,12 @@ async function removeStage(key:string,entry:Stage){
   if(file){const{releaseReadingSources}=await import('./loadVolume');await releaseReadingSources([{image:{file},masks:[]}])}
   try{const root=await(await navigator.storage.getDirectory()).getDirectoryHandle(directory);await root.removeEntry(entry.name)}catch{/* Cancellation owns incomplete output cleanup. */}
 }
-export function clearDicomStages(){const removals=[...stages].map(([key,entry])=>removeStage(key,entry));void Promise.all(removals).then(async()=>{if(!stages.size)await(await navigator.storage.getDirectory()).removeEntry(directory,{recursive:true}).catch(()=>{})})}
+export function clearDicomStages(){
+  const removals=[...stages].map(([key,entry])=>removeStage(key,entry))
+  void Promise.all(removals).then(async()=>{
+    if(!stages.size&&supportsDicomStaging())await(await navigator.storage.getDirectory()).removeEntry(directory,{recursive:true})
+  }).catch(()=>{})
+}
 function trim(){let bytes=[...stages.values()].reduce((n,entry)=>n+entry.bytes,0);for(const[key,entry]of stages){if(bytes<=budget&&stages.size<=8)break;if(!entry.active){bytes-=entry.bytes;void removeStage(key,entry)}}}
 /** One native Float32 file per selected temporal/b-value frame, shared by all three planes. */
 export async function loadStagedDicom(key:string,files:File[],metadata:DicomHeader[],geometry:ReturnType<typeof dicomGeometry>,frameIndex:number,options:ReadingLoadOptions,signal:AbortSignal):Promise<ReadingVolume>{
@@ -41,7 +48,7 @@ export async function loadStagedDicom(key:string,files:File[],metadata:DicomHead
   if(signal.aborted)throw new DOMException('Cancelled','AbortError')
   let entry=stages.get(key)
   if(!entry){
-    const name=crypto.randomUUID()+'.nii',worker=new Worker(new URL('./dicomStage.worker.ts',import.meta.url),{type:'module'})
+    const name=randomId()+'.nii',worker=new Worker(new URL('./dicomStage.worker.ts',import.meta.url),{type:'module'})
     let cancel=()=>{},cancelled=false,finished=false,kill:ReturnType<typeof setTimeout>|undefined
     const ready=new Promise<{file:File;windowLow?:number;windowHigh?:number}>((resolve,reject)=>{
       const stop=()=>{finished=true;clearTimeout(kill);worker.terminate()}

@@ -1,9 +1,10 @@
 import type { ReadingSource } from '../../api/reading'
-import { dicomGeometry, dicomReadingGeometry, dicomSliceProvenance, inferKind, readDicomHeader, readNiftiHeader, type DicomHeader } from './externalHeaders'
+import { randomId } from '../randomId'
+import { dicomDiffusionValues, dicomGeometry, dicomReadingGeometry, dicomSliceProvenance, inferKind, readDicomHeader, readNiftiHeader, type DicomHeader } from './externalHeaders'
 import { externalZipFiles } from './externalZip'
 import { WORKSPACE_MANIFEST, parseWorkspaceManifest, restoredWorkspaceSource } from './workspaceFormat'
 
-self.onmessage = async ({ data }: MessageEvent<{ files: File[]; cacheDirectory: string }>) => {
+self.onmessage = async ({ data }: MessageEvent<{ files: File[]; cacheDirectory: string; cacheScope?: string }>) => {
   // Returning File references in the same message graph preserves their identity in sources.
   const inputRecords = data.files.map((file, index) => ({ file, index }))
   const sources: ReadingSource[] = [], warnings: string[] = []
@@ -11,7 +12,7 @@ self.onmessage = async ({ data }: MessageEvent<{ files: File[]; cacheDirectory: 
   const cacheRecords: { file: File; path: string }[] = []
   let completed = 0, unreadable = 0
   let workspace: { displayStates: Record<string, unknown> } | undefined
-  const base = () => ({ id: `local-${crypto.randomUUID()}`, stage: 'original' as const, series_id: 0,
+  const base = () => ({ id: `local-${randomId()}`, stage: 'original' as const, series_id: 0,
     review_status: 'local', is_current: true, editable: false, masks: [] })
   const progress = (message: string, total = data.files.length) => self.postMessage({ progress: { completed, total, message } })
   const scan = async (file: File) => {
@@ -43,7 +44,7 @@ self.onmessage = async ({ data }: MessageEvent<{ files: File[]; cacheDirectory: 
         const headers=[];for(const file of originals)headers.push(await readDicomHeader(file))
         const geometry=dicomGeometry(headers),shape=[...geometry.dimensions]
         if(geometry.volumes.length>1)shape.push(geometry.volumes.length)
-        image={url:'',name:record.image.name,dicomFiles:originals,shape,spacing:geometry.spacing,geometry:await dicomReadingGeometry(headers,geometry),slice_provenance:dicomSliceProvenance(headers,geometry),volume_count:geometry.volumes.length,byte_size:originals.reduce((sum,file)=>sum+file.size,0),decoded_byte_size:shape.reduce((a,b)=>a*b,4)}
+        image={url:'',name:record.image.name,dicomFiles:originals,shape,spacing:geometry.spacing,geometry:await dicomReadingGeometry(headers,geometry),slice_provenance:dicomSliceProvenance(headers,geometry),diffusion_b_values:dicomDiffusionValues(geometry),volume_count:geometry.volumes.length,byte_size:originals.reduce((sum,file)=>sum+file.size,0),decoded_byte_size:shape.reduce((a,b)=>a*b,4)}
       }else image={url:'',name:record.image.name,file:originals[0],...await readNiftiHeader(originals[0])}
       const masks:ReadingSource['masks']=[]
       for(const item of record.masks){
@@ -71,7 +72,7 @@ self.onmessage = async ({ data }: MessageEvent<{ files: File[]; cacheDirectory: 
         const sourceCount = sources.length
         try {
           const archiveFiles=new Map<string,File>()
-          for await (const entry of externalZipFiles(file, data.cacheDirectory)) {
+          for await (const entry of externalZipFiles(file, data.cacheDirectory, data.cacheScope)) {
             if (entry.cachePath) cacheRecords.push({ file: entry.file, path: entry.cachePath })
             archiveFiles.set(entry.file.name,entry.file); progress(`正在扫描 ${file.name}（${entry.index}/${entry.total}）`)
           }
@@ -96,7 +97,7 @@ self.onmessage = async ({ data }: MessageEvent<{ files: File[]; cacheDirectory: 
         sources.push({ ...base(), label: reference.description || `DICOM · ${reference.uid.slice(-16)}`, kind: reference.kind,
           image: { url: '', dicomFiles: ordered.map(item => item.file), name: reference.description || files[0]!.name,
             shape, spacing: geometry.spacing, geometry:await dicomReadingGeometry(orderedHeaders,geometry), slice_provenance:dicomSliceProvenance(orderedHeaders,geometry), volume_count: geometry.volumes.length, byte_size: files.reduce((sum, file) => sum + file.size, 0),
-            decoded_byte_size: shape.reduce((product, value) => product * value, 1) * 4 } })
+            diffusion_b_values: dicomDiffusionValues(geometry), decoded_byte_size: shape.reduce((product, value) => product * value, 1) * 4 } })
         if (!geometry.spatial) warnings.push(`${reference.description || files[0]!.name}：缺少物理空间坐标，按单张影像查看`)
       } catch (error) { warnings.push(`${headers[0]?.description || files[0]?.name}：${(error as Error).message}`) }
     }

@@ -145,7 +145,8 @@ async function command(value: string) {
       <ElMain class="app-content">
         <div v-if="recordReadonly" class="record-editing-notice" role="status">
           <span v-if="editingStatus === 'acquiring'">正在确认编辑权限…</span>
-          <span v-else-if="editingStatus === 'unsupported'">当前浏览器暂不支持多页编辑保护，本页仅供查看。请使用新版 Chrome 或 Edge 打开本机地址或 HTTPS 网站。</span>
+          <span v-else-if="editingStatus === 'lost'">编辑保护已中断，本页仅供查看。请刷新页面后再编辑。</span>
+          <span v-else-if="editingStatus === 'unsupported'">无法建立多页编辑保护，本页仅供查看。请检查浏览器是否允许此网站保存本地数据。</span>
           <span v-else>此{{ recordResource?.kind === 'patient' ? '患者' : '检查' }}已在其他标签页编辑，本页仅供查看；编辑页关闭后会自动刷新并接管。</span>
           <ElButton v-if="editingStatus === 'readonly'" link type="primary" @click="focusEditor">返回编辑页</ElButton>
         </div>

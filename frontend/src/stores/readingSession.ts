@@ -35,6 +35,14 @@ export const useReadingSessionStore = defineStore('readingSession', () => {
     // Let dependent viewports stop their workers before deleting staged File handles.
     void nextTick().then(async () => { await releaseReadingSources(removed); await disposeExternalImages(removed) })
   }
-  function reset() { resetLocalWorkspaceDestination();clearReadingSourceVersions();for(const id of Object.keys(displayStates))delete displayStates[id]; sources.value = []; warnings.value = []; selectedId.value = ''; unexported.clear(); clearExternalEdits(); clearMaskDrafts(); clearReadingViewStates(); clearDisplayPreferences(); void nextTick().then(async () => { await clearReadingDataCache(); await clearExternalImportCache() }) }
+  function reset(endedScope?: string) {
+    resetLocalWorkspaceDestination()
+    clearReadingSourceVersions()
+    for (const id of Object.keys(displayStates)) delete displayStates[id]
+    sources.value = []; warnings.value = []; selectedId.value = ''; unexported.clear()
+    clearExternalEdits(); clearMaskDrafts(); clearReadingViewStates(); clearDisplayPreferences()
+    const unmounted = nextTick()
+    return Promise.all([unmounted.then(() => clearReadingDataCache(endedScope)), clearExternalImportCache(unmounted)])
+  }
   return { sources, displayStates, warnings, selectedId, unexported, append, setSources, remove, reset }
 })

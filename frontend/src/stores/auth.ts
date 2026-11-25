@@ -7,6 +7,7 @@ import { useImagingImportsStore } from './imagingImports'
 import { useReadingSessionStore } from './readingSession'
 import { setReadingCacheScope } from '../utils/reading/loadVolume'
 import { resetPsmaRegionCache } from '../utils/reading/psmaRegion'
+import { randomId } from '../utils/randomId'
 
 export const useAuthStore = defineStore('auth', () => {
   const user = ref<User | null>(null)
@@ -20,11 +21,13 @@ export const useAuthStore = defineStore('auth', () => {
   const showDemoHints = computed(() => SHOW_DEMO_HINTS && config.value?.demo === true)
   let lifecycle = 0
   let loginPending = false
+  let readingScope = ''
 
   function accept(identity: Identity) {
     lifecycle++
     resetPsmaRegionCache()
-    setReadingCacheScope(`${identity.user.id}:${identity.expires_at}`)
+    readingScope = `${identity.user.id}:${identity.expires_at}`
+    setReadingCacheScope(readingScope)
     user.value = identity.user
     idleMinutes.value = identity.idle_minutes
     sessionExpiresAt.value = identity.expires_at
@@ -34,13 +37,15 @@ export const useAuthStore = defineStore('auth', () => {
   function clear() {
     lifecycle++
     useImagingImportsStore().reset()
-    useReadingSessionStore().reset()
+    const cleanup = useReadingSessionStore().reset(readingScope).catch(() => undefined)
     resetPsmaRegionCache()
+    readingScope = ''
     setReadingCacheScope('')
     user.value = null
     sessionExpiresAt.value = ''
     setCsrfToken('')
     restored.value = true
+    return cleanup
   }
   async function loadConfig() {
     configError.value = ''
@@ -81,7 +86,7 @@ export const useAuthStore = defineStore('auth', () => {
   }
   function broadcast(action: 'login' | 'logout') {
     // 仅广播状态变化，不向 localStorage 保存会话凭证。
-    try { localStorage.setItem('pds:auth-change', JSON.stringify({ action, nonce: crypto.randomUUID() })) } catch { /* 隐私模式仍由服务端校验 */ }
+    try { localStorage.setItem('pds:auth-change', JSON.stringify({ action, nonce: randomId() })) } catch { /* 隐私模式仍由服务端校验 */ }
   }
   return { user, config, configError, restored, idleMinutes, sessionExpiresAt, isAdmin, roleLabel, showDemoHints, loadConfig, restore, login, logout, clear, changePassword }
 })

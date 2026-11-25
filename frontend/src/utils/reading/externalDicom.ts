@@ -2,7 +2,8 @@ import { dicomGeometry, readDicomHeader, type DicomHeader } from './externalHead
 import type { ReadingVolume, Vec3 } from './types'
 import { intensityRange, planSampling } from './volumeBudget'
 import { decodeDicomPixels, releaseDicomPixelWorkers } from './dicomPixelPool'
-import { loadStagedDicom, clearDicomStages } from './dicomStage'
+import { loadStagedDicom, clearDicomStages, supportsDicomStaging } from './dicomStage'
+import { randomId } from '../randomId'
 
 export interface LocalDicomOptions {
   signal: AbortSignal
@@ -53,13 +54,14 @@ export async function decodeLocalDicom(files: File[], options: LocalDicomOptions
     const index = Math.max(0, Math.min(originalDimensions[axis] - 1, Math.floor(options.sliceIndex ?? originalDimensions[axis] / 2)))
     const dimensions: Vec3 = [originalDimensions[axes[0]], originalDimensions[axes[1]], 1]
     if (dimensions[0] * dimensions[1] * 4 > options.maxPixelBytes) throw new Error('当前重建切面超过二维显示预算')
-    if (!frameIds.has(files)) frameIds.set(files, crypto.randomUUID())
+    if (!frameIds.has(files)) frameIds.set(files, randomId())
     const key = `${frameIds.get(files)}:${frameIndex}`
-    if(originalDimensions.reduce((total,value)=>total*value,4)>MAX_FRAME_BYTES){
+    const frameBytes = originalDimensions.reduce((total, value) => total * value, 4)
+    if (frameBytes > MAX_FRAME_BYTES && supportsDicomStaging()) {
       return loadStagedDicom(`${options.cacheKey||frameIds.get(files)}:${frameIndex}`,files,metadata,geometry,frameIndex,options,options.signal)
     }
     let native = frames.get(key)
-    if (!native && originalDimensions.reduce((total, value) => total * value, 4) <= MAX_FRAME_BYTES) {
+    if (!native && frameBytes <= MAX_FRAME_BYTES) {
       native = await decodeLocalDicom(files, { ...options, mode: 'volume', sliceAxis: 2, maxPixelBytes: MAX_FRAME_BYTES,
         maxTextureDimension: Math.max(...originalDimensions), nativeSliceIfPreview: false })
       frames.set(key, native)

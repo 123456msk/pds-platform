@@ -1,7 +1,9 @@
 import type { ReadingSource, VoxelChange } from '../../api/reading'
+import { randomId } from '../randomId'
 import type { Vec3 } from './types'
 import { getMaskDraft, LEGACY_MASK_ID } from './maskDrafts'
 import { releaseNiftiFile } from './niftiCache'
+import { getReadingCacheScope } from './loadVolume'
 import type { SliceEditSnapshot } from './sliceEditHistory'
 import { externalGeometry, getExternalEdits, getExternalMaskEdits, snapshotExternalMaskEdits, restoreExternalMaskEdits, clearBakedExternalEdits } from './externalMasks'
 import { MASK_WORK_DIRECTORY, maskFileState, maskWorkingSource, registerMaskWorkFile, commitMaskFileOperation, releaseMaskWorkFiles, ensureMaskWorkspace, isMaskFileStateCurrent } from './maskFiles'
@@ -14,7 +16,8 @@ export function movingMaskIds(source:ReadingSource,selectedId:string){
   return[selectedId]
 }
 async function produce(source:ReadingSource,ids:string[],delta:Vec3,state:ReturnType<typeof maskFileState>,onProgress?:(value:number)=>void){
-  await ensureMaskWorkspace()
+  const buffered = typeof navigator.storage?.getDirectory !== 'function'
+  if (!buffered) await ensureMaskWorkspace()
   if(!isMaskFileStateCurrent(source.id,state))throw new DOMException('掩膜处理已取消','AbortError')
   const geometry=await externalGeometry(source),legacy=!source.masks.some(mask=>mask.id),working=maskWorkingSource(source)
   if(!geometry.verified)throw new Error('影像缺少明确的空间坐标或单位，无法安全保存或移动掩膜')
@@ -26,11 +29,11 @@ async function produce(source:ReadingSource,ids:string[],delta:Vec3,state:Return
   const changes=legacy?merge(getExternalEdits(source),getMaskDraft(source.id,LEGACY_MASK_ID).history.getChanges()):[]
   const maskChanges=Object.fromEntries(ids.map(id=>[id,merge(getExternalMaskEdits(source,id),getMaskDraft(source.id,id).history.getChanges())]))
   if(!isMaskFileStateCurrent(source.id,state))throw new DOMException('掩膜处理已取消','AbortError')
-  const signal=state.lifecycle.signal,paths=ids.map(()=>`${Date.now()}-${crypto.randomUUID()}.nii`),stageKeys=ids.map(()=>'mask-move-'+crypto.randomUUID())
+  const signal=state.lifecycle.signal,paths=ids.map(()=>`${Date.now()}-${randomId()}.nii`),stageKeys=ids.map(()=>'mask-move-'+randomId())
   return new Promise<{files:{id:string;file:File;path:string}[];movedVoxels:number;clippedVoxels:number}>((resolve,reject)=>{
     const worker=new Worker(new URL('./maskMove.worker.ts',import.meta.url),{type:'module'})
     let settled=false
-    const removePartial=async()=>{await Promise.all(stageKeys.map(key=>releaseNiftiFile(key).catch(()=>{})));try{const dir=await(await navigator.storage.getDirectory()).getDirectoryHandle(MASK_WORK_DIRECTORY);for(const path of paths)await dir.removeEntry(path).catch(()=>{})}catch{/* Output directory may not have been created. */}}
+    const removePartial=async()=>{await Promise.all(stageKeys.map(key=>releaseNiftiFile(key,buffered).catch(()=>{})));if(buffered)return;try{const dir=await(await navigator.storage.getDirectory()).getDirectoryHandle(MASK_WORK_DIRECTORY);for(const path of paths)await dir.removeEntry(path).catch(()=>{})}catch{/* Output directory may not have been created. */}}
     const stop=()=>{clearTimeout(timer);signal.removeEventListener('abort',cancel);worker.terminate()}
     const fail=(error:unknown)=>{if(settled)return;settled=true;stop();void removePartial();reject(error)}
     const cancel=()=>fail(new DOMException('掩膜处理已取消','AbortError'))
@@ -40,13 +43,16 @@ async function produce(source:ReadingSource,ids:string[],delta:Vec3,state:Return
     worker.onmessage=({data})=>{
       if(data.progress!==undefined){onProgress?.(data.progress);return}
       if(settled)return
-      if(data.error){fail(new Error(data.error));return}
+      if(data.error){
+        if(data.error==='SESSION_EXPIRED')window.dispatchEvent(new CustomEvent('pds:session-expired',{detail:'expired'}))
+        fail(new Error(data.error==='SESSION_EXPIRED'?'登录已过期，请重新登录':data.error));return
+      }
       settled=true;stop()
-      for(const output of data.files)registerMaskWorkFile(source.id,output.file,output.path)
+      if(!buffered)for(const output of data.files)registerMaskWorkFile(source.id,output.file,output.path)
       resolve(data)
     }
     worker.onerror=event=>fail(new Error(event.message||'掩膜处理器启动失败'))
-    try{worker.postMessage({source:readingSourceTransport(working),geometry,ids:[...ids],delta:[...delta],paths,stageKeys,changes,maskChanges,directory:MASK_WORK_DIRECTORY})}catch(error){fail(error)}
+    try{worker.postMessage({source:readingSourceTransport(working),geometry,ids:[...ids],delta:[...delta],paths,stageKeys,changes,maskChanges,directory:MASK_WORK_DIRECTORY,buffered,cacheScope:getReadingCacheScope()})}catch(error){fail(error)}
   })
 }
 /** Disk-backed whole-mask transaction; undo retains File handles and only existing brush deltas. */
@@ -68,6 +74,7 @@ export async function translateMask(source:ReadingSource,selectedId:string,delta
     if(!isMaskFileStateCurrent(source.id,state))throw new DOMException('掩膜处理已取消','AbortError')
     let after:{id:string;snapshot:SliceEditSnapshot}[]=snapshots.map(item=>({id:item.id,snapshot:{baseline:new Map(),values:new Map(),undo:[],redo:[]}}))
     const memoryBytes=snapshots.reduce((sum,item)=>sum+(item.snapshot.values.size+item.snapshot.baseline.size)*48+[...item.snapshot.undo,...item.snapshot.redo].reduce((s,step)=>s+step.length*32,0),0)+[...saved.masks.values()].reduce((sum,map)=>sum+map.size*48,0)+saved.legacy.size*48
+      +(typeof navigator.storage?.getDirectory==='function'?0:produced.reduce((sum,file)=>sum+file.size,0))
     commitMaskFileOperation(source.id,new Map(output.files.map(item=>[item.id,item.file])),{
       memoryBytes,
       undo(){after=draftIds.map(id=>({id,snapshot:getMaskDraft(source.id,id).history.snapshot()}));restoreExternalMaskEdits(source,saved);for(const item of snapshots){const draft=getMaskDraft(source.id,item.id);draft.history.restore(item.snapshot);draft.revision.value++}},

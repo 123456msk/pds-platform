@@ -2,10 +2,55 @@ import * as nifti from 'nifti-reader-js'
 import type { ReadingSource, VoxelChange } from '../../api/reading'
 import type { ExternalGeometry } from './externalMasks'
 import type { Vec3 } from './types'
-import { prepareNiftiFile, releaseNiftiFile } from './niftiCache'
+import { prepareIndexedReadingFile, prepareNiftiFile, releaseNiftiFile } from './niftiCache'
+import { openRemoteNifti, type NiftiReader } from './remoteNifti'
 
-interface Request { source: ReadingSource; geometry: ExternalGeometry; ids: string[]; delta: Vec3; paths: string[]; stageKeys: string[]; changes: VoxelChange[]; maskChanges: Record<string,VoxelChange[]>; directory: string }
-interface Info { file: File; header: nifti.NIFTI1|nifti.NIFTI2; id: string; zone: string; bytes: number }
+interface Request { source: ReadingSource; geometry: ExternalGeometry; ids: string[]; delta: Vec3; paths: string[]; stageKeys: string[]; changes: VoxelChange[]; maskChanges: Record<string,VoxelChange[]>; directory: string; buffered?: boolean; cacheScope?: string }
+interface Info { file: NiftiReader; header: nifti.NIFTI1|nifti.NIFTI2; id: string; zone: string; bytes: number }
+const READ_AHEAD_BYTES = 4 * 1024 * 1024
+const MAX_BUFFERED_MASK_BYTES = 160 * 1024 * 1024
+const MAX_COMPRESSED_MASK_BYTES = 128 * 1024 * 1024
+
+// Read server masks in contiguous blocks when the file workspace is unavailable,
+// keeping at most one read-ahead window per mask while scanning its slices.
+async function bufferedMaskInput(mask: ReadingSource['masks'][number], key: string, cacheScope?: string): Promise<NiftiReader> {
+  if (mask.file) return prepareIndexedReadingFile({ file: mask.file, cacheScope }, key)
+  const remote = await openRemoteNifti(mask.url, () => undefined)
+  let from = 0, to = 0, block: ArrayBuffer | undefined
+  return {
+    size: remote.size,
+    slice: (start, end) => ({ arrayBuffer: async () => {
+      if (start === 0) return remote.slice(start, end).arrayBuffer()
+      if (!block || start < from || end > to) {
+        from = start
+        to = Math.min(remote.size, Math.max(end, start + READ_AHEAD_BYTES))
+        block = await remote.slice(from, to).arrayBuffer()
+      }
+      return block.slice(start - from, end - from)
+    } }),
+  }
+}
+
+function compressedMaskOutput(path: string, account: (size: number) => void) {
+  const stream = new CompressionStream('gzip'), writer = stream.writable.getWriter()
+  const reader = stream.readable.getReader()
+  const file = (async () => {
+    const parts: Uint8Array<ArrayBuffer>[] = []
+    try {
+      for (;;) {
+        const value = await reader.read()
+        if (value.done) return new File(parts, `${path}.gz`, { type: 'application/gzip' })
+        account(value.value.byteLength)
+        parts.push(new Uint8Array(value.value))
+      }
+    } catch (error) {
+      await reader.cancel(error).catch(() => {})
+      throw error
+    }
+  })()
+  void file.catch(() => undefined)
+  return { writer, file }
+}
 function headerBytes(g: ExternalGeometry) {
   if (g.dimensions.some(size=>!Number.isInteger(size)||size<1||size>32767)) throw new Error('当前尺寸无法保存为 NIfTI-1 掩膜')
   const bytes=new Uint8Array(352),v=new DataView(bytes.buffer);v.setInt32(0,348,true);v.setInt16(40,3,true)
@@ -17,24 +62,53 @@ function headerBytes(g: ExternalGeometry) {
 function scalar(view:DataView,offset:number,h:Info['header']){switch(h.datatypeCode){case 2:return view.getUint8(offset);case 4:return view.getInt16(offset,h.littleEndian);case 8:return view.getInt32(offset,h.littleEndian);case 16:return view.getFloat32(offset,h.littleEndian);case 64:return view.getFloat64(offset,h.littleEndian);case 256:return view.getInt8(offset);case 512:return view.getUint16(offset,h.littleEndian);case 768:return view.getUint32(offset,h.littleEndian);default:throw new Error('掩膜像素类型不支持')}}
 async function fill(info:Info,z:number,labels:Uint8Array,legacy:boolean){
   const slope=Number.isFinite(info.header.scl_slope)&&info.header.scl_slope!==0?info.header.scl_slope:1,intercept=info.header.scl_slope&&Number.isFinite(info.header.scl_inter)?info.header.scl_inter:0,label=legacy?(info.zone==='wg'?1:info.zone==='pz'?2:3):1
-  const block=Math.max(1,Math.floor(4*1024*1024/info.bytes)),start=info.header.vox_offset+z*labels.length*info.bytes
+  const block=Math.max(1,Math.floor(READ_AHEAD_BYTES/info.bytes)),start=info.header.vox_offset+z*labels.length*info.bytes
   for(let begin=0;begin<labels.length;begin+=block){const count=Math.min(block,labels.length-begin),v=new DataView(await info.file.slice(start+begin*info.bytes,start+(begin+count)*info.bytes).arrayBuffer());if(v.byteLength!==count*info.bytes)throw new Error('掩膜像素数据不完整');for(let i=0;i<count;i++){const value=scalar(v,i*info.bytes,info.header)*slope+intercept;if(legacy?value>0:value!==0)labels[begin+i]=label}}
 }
 self.onmessage=async({data}:MessageEvent<Request>)=>{
   const keys:string[]=[],writers:FileSystemWritableFileStream[]=[],opened:string[]=[]
+  const compressed:ReturnType<typeof compressedMaskOutput>[]=[]
+  const releaseInputs = () => Promise.all(keys.splice(0).map(key => releaseNiftiFile(key, data.buffered).catch(() => {})))
   let root:FileSystemDirectoryHandle|undefined
   try{
-    const {source,geometry:g,ids,delta}=data,[nx,ny,nz]=g.dimensions,size=nx*ny,voxelCount=size*nz,legacy=!source.masks.some(mask=>mask.id)
+    const {source,geometry:g,ids,delta,buffered}=data,[nx,ny,nz]=g.dimensions,size=nx*ny,voxelCount=size*nz,legacy=!source.masks.some(mask=>mask.id)
     if(delta.some((value,a)=>!Number.isSafeInteger(value)||Math.abs(value)>g.dimensions[a]))throw new Error('平移量须为图像范围内的整数体素')
     if(size>16*1024*1024)throw new Error('单个掩膜切面过大，无法安全编辑')
     const selected=source.masks.filter(mask=>ids.includes(mask.id||mask.zone)).sort((a,b)=>legacy?['wg','pz','tz'].indexOf(a.zone)-['wg','pz','tz'].indexOf(b.zone):0),infos:Info[]=[]
     if(!selected.length)throw new Error('请选择要平移的掩膜')
     if(legacy&&(selected.length!==3||!['wg','pz','tz'].every(zone=>selected.some(mask=>mask.zone===zone))))throw new Error('前列腺三个分区必须一起平移')
-    for(const mask of selected){const key=data.stageKeys[infos.length];keys.push(key);const file=await prepareNiftiFile({file:mask.file,url:mask.url},key),bytes=new Uint8Array(await file.slice(0,544).arrayBuffer()),view=new DataView(bytes.buffer);bytes[view.getInt32(0,true)===348||view.getInt32(0,false)===348?348:540]=0;const header=nifti.readHeader(bytes.buffer),b=header.numBitsPerVoxel/8;if(header.dims.slice(1,4).some((n,a)=>n!==g.dimensions[a])||file.size<header.vox_offset+voxelCount*b)throw new Error('掩膜尺寸或数据无效');infos.push({file,header,bytes:b,id:mask.id||mask.zone,zone:mask.zone})}
+    const header=headerBytes(g)
+    const compress = buffered && !delta.some(Boolean) && typeof CompressionStream === 'function'
+    if(buffered&&!compress&&(header.byteLength+voxelCount)*selected.length>MAX_BUFFERED_MASK_BYTES)throw new Error('本次完整掩膜超过 HTTP 阅片的内存上限，请用本机地址或 HTTPS 执行整幅掩膜操作')
+    for(const mask of selected){
+      const key=data.stageKeys[infos.length]
+      if(!buffered || mask.file)keys.push(key)
+      const file=buffered?await bufferedMaskInput(mask,key,data.cacheScope):await prepareNiftiFile({file:mask.file,url:mask.url},key)
+      const bytes=new Uint8Array(await file.slice(0,544).arrayBuffer()),view=new DataView(bytes.buffer)
+      bytes[view.getInt32(0,true)===348||view.getInt32(0,false)===348?348:540]=0
+      const inputHeader=nifti.readHeader(bytes.buffer),b=inputHeader.numBitsPerVoxel/8
+      if(inputHeader.dims.slice(1,4).some((n,a)=>n!==g.dimensions[a])||file.size<inputHeader.vox_offset+voxelCount*b)throw new Error('掩膜尺寸或数据无效')
+      infos.push({file,header:inputHeader,bytes:b,id:mask.id||mask.zone,zone:mask.zone})
+    }
     const patches=new Map<string,Map<number,VoxelChange[]>>()
     for(const info of infos){const changes=legacy?data.changes:data.maskChanges[info.id]||[],bySlice=new Map<number,VoxelChange[]>();for(const change of changes){if(!Number.isSafeInteger(change.index)||change.index<0||change.index>=voxelCount||!Number.isInteger(change.label)||change.label<0||change.label>(legacy?3:1))throw new Error('掩膜修改坐标或标签无效');const z=Math.floor(change.index/size),list=bySlice.get(z)||[];list.push(change);bySlice.set(z,list)}patches.set(info.id,bySlice)}
-    root=await(await navigator.storage.getDirectory()).getDirectoryHandle(data.directory,{create:true})
-    for(const path of data.paths){const writer=await(await root.getFileHandle(path,{create:true})).createWritable();writers.push(writer);opened.push(path);await writer.write(headerBytes(g))}
+    const parts:Blob[][]=[]
+    if(compress){
+      let compressedBytes=0
+      for(const path of data.paths){
+        const output=compressedMaskOutput(path,size=>{
+          compressedBytes+=size
+          if(compressedBytes>MAX_COMPRESSED_MASK_BYTES)throw new Error('压缩后的掩膜超出 HTTP 阅片内存上限，请通过本机地址或 HTTPS 保存')
+        })
+        compressed.push(output);await output.writer.write(header)
+      }
+    }else if(buffered){
+      const emptySlice=new Blob([new Uint8Array(size)])
+      for(const _ of infos)parts.push(Array<Blob>(nz).fill(emptySlice))
+    }else{
+      root=await(await navigator.storage.getDirectory()).getDirectoryHandle(data.directory,{create:true})
+      for(const path of data.paths){const writer=await(await root.getFileHandle(path,{create:true})).createWritable();writers.push(writer);opened.push(path);await writer.write(header)}
+    }
     let movedVoxels=0,clippedVoxels=0
     // Read and write only one native mask slice at a time. Whole-volume work stays off the UI thread.
     for(let sourceZ=0;sourceZ<nz;sourceZ++){
@@ -47,14 +121,21 @@ self.onmessage=async({data}:MessageEvent<Request>)=>{
         if(legacy){const label=layers[0][from];if(!label)continue;if(!inside){clippedVoxels++;continue}const to=tx+nx*ty;for(let m=0;m<infos.length;m++)output[m][to]=infos[m].zone==='wg'?1:Number(label===(infos[m].zone==='pz'?2:3));movedVoxels++}
         else for(let m=0;m<layers.length;m++)if(layers[m][from]){if(inside){output[m][tx+nx*ty]=1;movedVoxels++}else clippedVoxels++}
       }
-      if(targetZ>=0&&targetZ<nz)for(let m=0;m<writers.length;m++){await writers[m].seek(352+targetZ*size);await writers[m].write(output[m])}
+      if(targetZ>=0&&targetZ<nz)for(let m=0;m<infos.length;m++){
+        if(compress)await compressed[m].writer.write(output[m])
+        else if(buffered)parts[m][targetZ]=new Blob([output[m]])
+        else{await writers[m].seek(352+targetZ*size);await writers[m].write(output[m])}
+      }
       if(sourceZ%8===0)self.postMessage({progress:(sourceZ+1)/nz})
     }
+    await Promise.all(compressed.map(output=>output.writer.close()))
     for(const writer of writers){await writer.truncate(352+voxelCount);await writer.close()}
     writers.length=0
-    const files=await Promise.all(data.paths.map(async(path,index)=>({id:infos[index].id,path,file:await(await root!.getFileHandle(path)).getFile()})))
-    await Promise.all(keys.splice(0).map(key=>releaseNiftiFile(key).catch(()=>{})))
+    const files=await Promise.all(data.paths.map(async(path,index)=>({id:infos[index].id,path,file:compress
+      ?await compressed[index].file:buffered
+      ?new File([header,...parts[index]],path,{type:'application/octet-stream'})
+      :await(await root!.getFileHandle(path)).getFile()})))
+    await releaseInputs()
     self.postMessage({files,movedVoxels,clippedVoxels})
-  }catch(error){for(const writer of writers)await writer.abort().catch(()=>{});if(root)for(const path of opened)await root.removeEntry(path).catch(()=>{});await Promise.all(keys.splice(0).map(key=>releaseNiftiFile(key).catch(()=>{})));self.postMessage({error:error instanceof Error?error.message:'掩膜平移失败'})}
-  finally{await Promise.all(keys.map(key=>releaseNiftiFile(key).catch(()=>{})))}
+  }catch(error){await Promise.all(compressed.map(output=>output.writer.abort(error).catch(()=>{})));for(const writer of writers)await writer.abort().catch(()=>{});if(root)for(const path of opened)await root.removeEntry(path).catch(()=>{});await releaseInputs();self.postMessage({error:error instanceof Error?error.message:'掩膜平移失败'})}
 }

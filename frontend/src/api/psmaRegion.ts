@@ -10,7 +10,7 @@ export interface PsmaNativePetMetadata {
   width: number
   height: number
   spacing: [number, number]
-  range: [number, number]
+  range?: [number, number]
   mri_to_pet_index: number[][] | null
   content_revision?: string | null
   affine_lps?: number[][] | null
@@ -97,7 +97,7 @@ async function readRegion<T>(path: string, signal: AbortSignal, read: (response:
 }
 
 export function loadPsmaRegionMetadata(examinationId: number, revision: string, signal: AbortSignal) {
-  return readRegion(regionalPath(examinationId, revision), signal, async response => {
+  return readRegion(regionalPath(examinationId, revision) + '&defer_range=true', signal, async response => {
     const metadata = await response.json() as PsmaRegionMetadata
     if (metadata.revision !== revision) throw new ApiError(409, '热力图已更新，请重新加载')
     if (typeof metadata.mri_full_fov !== 'boolean' || typeof metadata.pet_full_fov !== 'boolean') {
@@ -106,6 +106,16 @@ export function loadPsmaRegionMetadata(examinationId: number, revision: string, 
         native_pet: null, legacy_region: true }
     }
     return metadata
+  })
+}
+
+export function loadPsmaPetRange(examinationId: number, revision: string, signal: AbortSignal) {
+  return readRegion(regionalPath(examinationId, revision, 'pet-range'), signal, async response => {
+    const { range } = await response.json()
+    if (!Array.isArray(range) || range.length !== 2 || !range.every(Number.isFinite) || range[0] >= range[1]) {
+      throw new ApiError(422, '完整摄取范围不可读取，请重试')
+    }
+    return range as [number, number]
   })
 }
 
@@ -131,7 +141,7 @@ export function loadPsmaRegionFrame(examinationId: number, metadata: PsmaRegionM
   })
 }
 
-export function loadPsmaPetFrame(examinationId: number, revision: string, metadata: PsmaNativePetMetadata, slice: number, signal: AbortSignal) {
+export function loadPsmaPetFrame(examinationId: number, revision: string, metadata: PsmaNativePetMetadata, slice: number, signal: AbortSignal): Promise<PsmaPetFrame> {
   const path = regionalPath(examinationId, revision, `pet/${slice}`) + (metadata.mask_offset ? '&contour=true' : '')
   return readRegion(path, signal, async response => {
     const data = await response.arrayBuffer()

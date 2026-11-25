@@ -16,6 +16,7 @@ const props = defineProps<{
   height?: number
   aspect: number
   loading?: boolean
+  loadingText?: string
   error?: string
   unavailable?: string
   markers: { id: string; left: number; top: number }[]
@@ -56,6 +57,7 @@ const interval = computed(() => {
   return {first, last, style: { left: `${100 * first / range}%`, width: `${100 * (last-first) / range}%` }}
 })
 const layer = computed(() => psmaSliceLabel(props.slices, props.displayedSlice) ?? '—')
+const lastLayer = computed(() => psmaSliceLabel(props.slices, props.slices.at(-1)))
 const requestedLayer = computed(() => psmaSliceLabel(props.slices, props.slice))
 
 function selectPosition(index: number) {
@@ -153,7 +155,13 @@ watch(() => props.markers.find(marker => marker.id === props.selectedId), marker
           </template>
         </div>
       </div>
-      <div v-else class="plane-placeholder" role="status">{{ loading ? '正在读取影像' : unavailable || '暂无影像' }}</div>
+      <div v-else-if="error" class="plane-placeholder">
+        <div class="load-state" role="alert">
+          <span>{{ error }}</span>
+          <ElButton link type="primary" @click="emit('retry')">重新加载</ElButton>
+        </div>
+      </div>
+      <div v-else class="plane-placeholder" role="status">{{ loading ? loadingText || '正在加载切片…' : unavailable || '暂无影像' }}</div>
     </div>
     <div v-if="slices.length" class="slice-controls">
       <ElButton size="small" :disabled="position === 0" :aria-label="`${title} 上一层`" @click="selectPosition(position - 1)">‹</ElButton>
@@ -168,13 +176,9 @@ watch(() => props.markers.find(marker => marker.id === props.selectedId), marker
         @input="selectPosition(Number(($event.target as HTMLInputElement).value))"
       ></div>
       <ElButton size="small" :disabled="position >= slices.length - 1" :aria-label="`${title} 下一层`" @click="selectPosition(position + 1)">›</ElButton>
-      <span>{{ layer }}</span>
+      <span class="layer-count" :data-last-layer="lastLayer">{{ layer }}</span>
     </div>
     <button v-if="interval" class="gland-range" @click="selectPosition(Math.round((interval.first+interval.last)/2))">前列腺范围 · 第 {{ interval.first+1 }}–{{ interval.last+1 }} 层</button>
-    <div v-if="error" class="load-state" role="alert">
-      <span>{{ error }}</span>
-      <ElButton link type="primary" @click="emit('retry')">重新加载</ElButton>
-    </div>
   </section>
 </template>
 
@@ -210,8 +214,9 @@ watch(() => props.markers.find(marker => marker.id === props.selectedId), marker
 .target-marker.label-left::before { left: auto; right: 1px; }
 .slice-controls, .load-state { padding: 7px 10px; font-variant-numeric: tabular-nums; }
 .slice-controls input { flex: 1; min-width: 40px; accent-color: #245d94; }
-.slice-controls span { min-width: 72px; color: #3e536c; text-align: right; }
+.layer-count { flex: none; color: #3e536c; text-align: right; white-space: nowrap; }
+.layer-count::before { display: block; height: 0; visibility: hidden; content: attr(data-last-layer); }
 .slice-controls .el-button { min-width: 26px; margin: 0; padding: 3px 7px; font-size: 16px; }
-.load-state { color: #596a7e; }
+.load-state { flex-wrap: wrap; justify-content: center; color: #b0c1d5; }
 @media (max-width: 700px) { .plane-viewport { height: clamp(210px, 47dvh, 420px); } }
 </style>

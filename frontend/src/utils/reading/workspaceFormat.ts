@@ -1,4 +1,5 @@
 import type { ReadingSource, ReadingKind } from '../../api/reading'
+import { randomId } from '../randomId'
 
 export const WORKSPACE_MANIFEST = 'pds-workspace.json'
 export interface WorkspaceEntry { path: string; file: File }
@@ -41,5 +42,5 @@ export function parseWorkspaceManifest(text: string): WorkspaceManifest {
 }
 /** Manifest records associations, never trusted patient IDs or executable URLs. */
 export function restoredWorkspaceSource(source: WorkspaceManifest['sources'][number], image: ReadingSource['image'], masks: ReadingSource['masks']): ReadingSource {
-  return { id: `local-${crypto.randomUUID()}`, label: source.label, kind: source.kind, stage: 'original', series_id: 0, review_status: 'local', is_current: true, editable: masks.length > 0, image, masks }
+  return { id: `local-${randomId()}`, label: source.label, kind: source.kind, stage: 'original', series_id: 0, review_status: 'local', is_current: true, editable: masks.length > 0, image, masks }
 }

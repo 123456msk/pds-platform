@@ -18,6 +18,8 @@ from app.core.security import db_session, require_roles
 from app.models import AnalysisJob, Examination, ImagingSeries, ImagingStudy, ImportJob, Patient
 from app.modules.analysis.contracts import ZONE_LABELS, ZONES
 from app.modules.analysis.workflow import current_jobs
+from .diffusion import diffusion_b_values
+from .mask_extent import prostate_slice_range
 from .probe import slice_provenance
 
 MAX_REVISION_BYTES = 200 * 1024 * 1024
@@ -138,7 +140,6 @@ def reading_catalogue(examination_id: int, job_id: int | None = Query(None, gt=0
     user=Depends(clinical), db: Session = Depends(db_session)):
     exam = exam_record(db, examination_id)
     patient = db.get(Patient, exam.patient_id)
-    chain, history = current_jobs(db, exam)
     selected_ids = None
     if series_ids is not None:
         parts = series_ids.split(',')
@@ -148,11 +149,13 @@ def reading_catalogue(examination_id: int, job_id: int | None = Query(None, gt=0
     selected_kinds = set(kinds.split(',')) if kinds is not None else None
     if selected_kinds is not None and (not selected_kinds or not selected_kinds <= set(KIND_LABELS)):
         raise HTTPException(422, '请选择有效的结果模态')
+    originals_only = selected_ids is not None and job_id is None
+    chain, history = ({}, []) if originals_only else current_jobs(db, exam)
     if job_id is not None and not any(job.id == job_id for job in history):
         raise HTTPException(404, '分析任务不存在或不属于本次检查')
     current_ids = {job.id for job in chain.values()}
     active = any(job.status in {'queued', 'running'} for job in history)
-    importing = bool(db.scalar(select(func.count()).select_from(ImportJob).where(
+    importing = bool(history) and bool(db.scalar(select(func.count()).select_from(ImportJob).where(
         ImportJob.examination_id == examination_id, ImportJob.status.in_(['uploading', 'queued', 'parsing']))))
     sources, warnings = [], []
     series = db.scalars(select(ImagingSeries).join(ImagingStudy).where(
@@ -186,6 +189,10 @@ def reading_catalogue(examination_id: int, job_id: int | None = Query(None, gt=0
             image['geometry'] = metadata.get('geometry', image['geometry'])
             image['intensity'] = metadata.get('intensity') or metadata.get('dicom_intensity', {})
             image['slice_provenance'] = provenance_for(image, row)
+            if row.series_type.upper() == 'DWI':
+                values = diffusion_b_values(metadata, image['volume_count'])
+                if values is not None:
+                    image['diffusion_b_values'] = values
             sources.append({'id': f'series-{row.id}', 'label': row.series_description or row.series_type,
                 'examination_id': examination_id,
                 'kind': SERIES_KINDS.get(row.series_type.upper(), 'other'), 'stage': 'original',
@@ -222,6 +229,12 @@ def reading_catalogue(examination_id: int, job_id: int | None = Query(None, gt=0
                                      'to_reference_lps': metadata.get('to_reference_lps')}
                 image['intensity'] = {'space': metadata.get('intensity_space', 'unknown')}
                 image['slice_provenance'] = provenance_for(image, original) if original else None
+                if kind == 'dwi' and image['content_id']:
+                    snapshot = (job.input_snapshot or {}).get('series', {}).get('dwi', {})
+                    if image['content_id'] == snapshot.get('sha256') and item.get('series_id') == snapshot.get('series_id'):
+                        values = diffusion_b_values(snapshot.get('model_input_metadata') or {}, image['volume_count'])
+                        if values is not None:
+                            image['diffusion_b_values'] = values
                 masks = []
                 for zone in ZONES:
                     relative = item.get('masks', {}).get(zone)
@@ -246,9 +259,7 @@ def reading_catalogue(examination_id: int, job_id: int | None = Query(None, gt=0
         'exam_number': exam.exam_number, 'sources': sources, 'warnings': warnings, 'mask_patch_limit': MAX_MASK_PATCH_VOXELS}
 
 
-@router.get('/examinations/{examination_id}/reading/jobs/{job_id}/{kind}/{role}')
-def read_volume(examination_id: int, job_id: int, kind: str, role: Literal['image', 'wg', 'pz', 'tz'], request: Request,
-    user=Depends(clinical), db: Session = Depends(db_session)):
+def ready_job_source(db: Session, examination_id: int, job_id: int, kind: str) -> tuple[AnalysisJob, dict]:
     exam_record(db, examination_id)
     job = db.get(AnalysisJob, job_id)
     if job is None or job.examination_id != examination_id or job.status != 'succeeded':
@@ -256,6 +267,33 @@ def read_volume(examination_id: int, job_id: int, kind: str, role: Literal['imag
     source = next((value for value in job_sources(job) if value.get('kind') == kind), None)
     if source is None:
         raise HTTPException(404, '结果模态不存在')
+    return job, source
+
+
+@router.get('/examinations/{examination_id}/reading/jobs/{job_id}/{kind}/prostate-range')
+def read_prostate_slice_range(examination_id: int, job_id: int, kind: str,
+    mask_revision: str = Query('', max_length=64), user=Depends(clinical), db: Session = Depends(db_session)):
+    job, source = ready_job_source(db, examination_id, job_id, kind)
+    result = job.result or {}
+    if result.get('phase') not in {'segmentation', 'alignment'}:
+        raise HTTPException(404, '该阶段没有前列腺范围')
+    if mask_revision != (result.get('revision') or {}).get('id', ''):
+        raise HTTPException(409, '前列腺掩膜版本已变化，请重新打开阅片')
+    relative = source.get('masks', {}).get('wg')
+    if not relative:
+        return None
+    try:
+        image_path = artifact_path(job, source.get('image'))
+        mask_path = artifact_path(job, relative)
+        return prostate_slice_range(volume_info(image_path, '')['geometry'], mask_path)
+    except (OSError, ValueError, EOFError, nib.filebasedimages.ImageFileError):
+        raise HTTPException(422, '前列腺掩膜不可读取或与影像空间不一致') from None
+
+
+@router.get('/examinations/{examination_id}/reading/jobs/{job_id}/{kind}/{role}')
+def read_volume(examination_id: int, job_id: int, kind: str, role: Literal['image', 'wg', 'pz', 'tz'], request: Request,
+    user=Depends(clinical), db: Session = Depends(db_session)):
+    job, source = ready_job_source(db, examination_id, job_id, kind)
     relative = source.get('image') if role == 'image' else source.get('masks', {}).get(role)
     path = artifact_path(job, relative)
     if not path.name.lower().endswith(('.nii', '.nii.gz')):

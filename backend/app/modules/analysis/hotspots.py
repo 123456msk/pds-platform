@@ -35,10 +35,12 @@ clinical = require_roles('doctor', 'admin')
 NOTICE = '颜色表示 PET 摄取强弱。热力图叠加在 T2WI 前列腺轮廓内，供医生阅片参考。'
 
 
-def source_job(db, exam, chain=None):
+def source_job(db, exam, chain=None, *, load_inputs=False):
     from .workflow import current_jobs
-    job = (chain if chain is not None else current_jobs(db, exam)[0]).get('alignment')
-    return job if job and job.status == 'succeeded' and job.result.get('review_status') == 'confirmed' else None
+    job = (chain if chain is not None else current_jobs(db, exam, summaries=True)[0]).get('alignment')
+    if not job or job.status != 'succeeded' or job.result.get('review_status') != 'confirmed':
+        return None
+    return db.get(AnalysisJob, job.id) if load_inputs else job
 
 
 def _exam(db, eid, lock=False):
@@ -62,14 +64,18 @@ def _root(job):
     return storage.absolute_path(job.volume_id, job.output_path)
 
 
-def result_current(db, exam, require_confirmed=False, chain=None):
-    value = deepcopy((exam.workflow or {}).get('hotspots') or {})
-    job = source_job(db, exam, chain) if chain is not None else source_job(db, exam)
+def _current_result(exam, job, require_confirmed=False):
+    value = (exam.workflow or {}).get('hotspots') or {}
     if not value or not job or value.get('source_job_id') != job.id:
         return None
     if value.get('status') != 'succeeded' or (require_confirmed and not value.get('confirmed_at')):
         return None
-    return value
+    return deepcopy(value)
+
+
+def result_current(db, exam, require_confirmed=False, chain=None):
+    job = source_job(db, exam, chain) if chain is not None else source_job(db, exam)
+    return _current_result(exam, job, require_confirmed)
 
 
 def public_view(db, exam):
@@ -217,7 +223,7 @@ def run_targets(eid, revision, token):
         if (not value or value.get('revision') != revision or value.get('targets_revision') != token
                 or value.get('targets_status') not in {'pending', 'running'}):
             return
-        job = source_job(db, exam)
+        job = source_job(db, exam, load_inputs=True)
         value.update(targets_status='running')
         exam.workflow = {**exam.workflow, 'hotspots': value}; db.commit()
         try:
@@ -333,6 +339,7 @@ def _compute(job, directory, parameters):
     pet_mask = sitk.ReadImage(str(_inside(root, items['pet']['masks']['wg'])))
     mri_mask = sitk.ReadImage(str(_inside(root, items['t2w']['masks']['wg'])))
     mapped, support, metadata = map_heatmap(pet, pet_mask, mri, mri_mask, matrix)
+    del pet, pet_mask
     targets = locate_targets(mapped, support, matrix)
     directory.mkdir(parents=True, exist_ok=False)
     sitk.WriteImage(mapped, str(directory / 'heatmap.nii'))
@@ -360,13 +367,13 @@ def run_hotspots(eid, token):
     with task_runtime.session() as db:
         exam = _exam(db, eid, True)
         value = dict((exam.workflow or {}).get('hotspots', {}))
-        job = source_job(db, exam)
+        job = source_job(db, exam, load_inputs=True)
         if value.get('revision') != token or value.get('status') not in {'queued', 'running'} or not job or value.get('source_job_id') != job.id:
             return
         value.update(status='running', stage='将 PET 摄取分布映射到 T2WI Mask', started_at=now().isoformat())
         exam.workflow = {**exam.workflow, 'hotspots': value}; db.commit()
-        directory = _root(job) / '.hotspots' / token
         try:
+            directory = _root(job) / '.hotspots' / token
             with tempfile.TemporaryDirectory(prefix='pds-hotspots-') as temporary:
                 pending = Path(temporary) / 'result'
                 result = _compute(job, pending, value['parameters'])
@@ -449,10 +456,10 @@ def _original_regional_source(job, root, kind, artifacts):
 
 def _regional_volume(eid, revision, db):
     exam = _exam(db, eid)
-    value = result_current(db, exam)
+    job = source_job(db, exam, load_inputs=True)
+    value = _current_result(exam, job)
     if not value or value.get('display_mode') != 'heatmap' or value.get('revision') != revision:
         raise HTTPException(409, '热力图已更新，请重新加载')
-    job = source_job(db, exam)
     try:
         root = _root(job)
         directory = target_directory(job, value)
@@ -477,17 +484,44 @@ def _regional_volume(eid, revision, db):
 
 
 @router.get('/examinations/{eid}/hotspots/regional')
-def regional_metadata(eid: int, revision: str = Query(..., max_length=64), user=Depends(clinical), db=Depends(db_session)):
+def regional_metadata(eid: int, revision: str = Query(..., max_length=64), user=Depends(clinical), db=Depends(db_session),
+                      defer_range: bool = False):
     volume = _regional_volume(eid, revision, db)
-    return JSONResponse(volume.metadata, headers={'Cache-Control': 'private, no-store'})
+    metadata = volume.metadata
+    if not defer_range and metadata.get('native_pet') is not None:
+        # Clients that predate deferred range loading still receive the full range.
+        try:
+            full_range = volume.pet_full_range()
+        except (ImageFileError, OSError, RuntimeError, ValueError, HTTPException):
+            metadata = {**metadata, 'native_pet': None, 'pet_full_fov': False, 'pet_context': False}
+            metadata['local_volumes'] = {role: value for role, value in metadata['local_volumes'].items()
+                                         if role not in {'pet', 'pet-mask'}}
+        else:
+            metadata = {**metadata, 'native_pet': {**metadata['native_pet'], 'range': full_range}}
+    return JSONResponse(metadata, headers={'Cache-Control': 'private, no-store'})
+
+
+@router.get('/examinations/{eid}/hotspots/regional/pet-range')
+def regional_pet_range(eid: int, revision: str = Query(..., max_length=64), user=Depends(clinical), db=Depends(db_session)):
+    volume = _regional_volume(eid, revision, db)
+    try:
+        full_range = volume.pet_full_range()
+    except (ImageFileError, OSError, RuntimeError, ValueError) as error:
+        raise HTTPException(422, '原始 PET 摄取范围不可读取，请重试') from error
+    if full_range is None:
+        raise HTTPException(422, '未找到本次分析对应的完整原始 PET')
+    return JSONResponse({'range': full_range}, headers={'Cache-Control': 'private, no-store'})
 
 
 @router.get('/examinations/{eid}/hotspots/regional/volumes/{role}')
-def regional_file(eid: int, role: str, revision: str = Query(..., max_length=64), user=Depends(clinical), db=Depends(db_session)):
+def regional_file(eid: int, role: str, revision: str = Query(..., max_length=64), user=Depends(clinical), db=Depends(db_session),
+                  version: str | None = None):
     volume = _regional_volume(eid, revision, db)
     path = (volume.files or {}).get(role)
     if path is None:
         raise HTTPException(404, '缺少本次分析对应的影像')
+    if version is not None and version != volume.metadata['local_volumes'].get(role):
+        raise HTTPException(409, '影像缓存版本已变化，请重新打开')
     return FileResponse(path, media_type='application/octet-stream', headers={'Cache-Control': 'private, no-store'})
 
 
@@ -529,7 +563,7 @@ def preview(eid: int, index: int, revision: str = Query(..., max_length=64), opa
     value = result_current(db, exam)
     if not value or value['revision'] != revision:
         raise HTTPException(409, '热点已失效，请重新提取')
-    job = source_job(db, exam)
+    job = source_job(db, exam, load_inputs=True)
     directory = storage.absolute_path(job.volume_id, value['directory'])
     if not directory.is_relative_to(_root(job).resolve()):
         raise HTTPException(409, '热点文件路径无效')

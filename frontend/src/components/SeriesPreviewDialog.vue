@@ -7,6 +7,7 @@ import type { ImagingSeriesRecord } from '../types'
 import { analysisAxis, toNativeRange } from '../utils/analysisRanges'
 import type { ReadingProbe } from '../utils/reading/types'
 import { originalDicomSlice } from '../utils/reading/probeMetadata'
+import DwiFrameControl from './reading/DwiFrameControl.vue'
 
 const props = defineProps<{ examinationId: number }>()
 const emit = defineEmits<{ range: [value: { seriesId: number; start: number; end: number; gridId: string }] }>()
@@ -14,6 +15,7 @@ const Viewport = defineAsyncComponent(() => import('./reading/ReadingViewport.vu
 const route = useRoute(), router = useRouter()
 const visible = ref(false), rows = ref<ImagingSeriesRecord[]>([]), selected = ref<number>()
 const index = ref(1), count = ref(0), loading = ref(false), error = ref('')
+const frameIndex = ref<number>()
 const source = ref<ReadingSource | null>(null), viewport = ref<InstanceType<typeof Viewport>>()
 const probe = ref<ReadingProbe | null>(null)
 const originalSlice = computed(() => originalDicomSlice(source.value, probe.value))
@@ -29,7 +31,10 @@ const PNG_CACHE_BYTES = 12 * 1024 * 1024
 let pngCacheBytes = 0
 async function readPreview(url: string, signal: AbortSignal) {
   const cached = pngCache.get(url)
-  if (cached) return cached
+  if (cached) {
+    pngCache.delete(url); pngCache.set(url, cached)
+    return cached
+  }
   const response = await fetch(url, { credentials: 'same-origin', cache: 'no-store', signal })
   if (response.status === 401) window.dispatchEvent(new CustomEvent('pds:session-expired', { detail: 'expired' }))
   if (!response.ok) throw new Error('切片加载失败')
@@ -44,7 +49,16 @@ async function readPreview(url: string, signal: AbortSignal) {
   }
   return blob
 }
-watch(visible, shown => { if (!shown) { pngCache.clear(); pngCacheBytes = 0 } })
+let version = 0, initialPosition = false
+watch(visible, shown => {
+  if (!shown) {
+    version++
+    source.value = null
+    loading.value = false
+    pngCache.clear()
+    pngCacheBytes = 0
+  }
+}, { flush: 'sync' })
 watch(() => visible.value && fallback.value, async (url, _, onCleanup) => {
   fallbackImage.value = ''
   if (!url || !current.value) return
@@ -64,16 +78,16 @@ watch(() => visible.value && fallback.value, async (url, _, onCleanup) => {
     if (!controller.signal.aborted) error.value = '切片加载失败'
   }
 }, { flush: 'post' })
-let version = 0, initialPosition = false
+watch(() => props.examinationId, () => { visible.value = false })
 async function load() {
   const token = ++version, row = current.value
-  source.value = null; probe.value = null; count.value = 0; index.value = 1; error.value = ''; loading.value = true; initialPosition = false
+  source.value = null; probe.value = null; count.value = 0; index.value = 1; frameIndex.value = undefined; error.value = ''; loading.value = true; initialPosition = false
   if (!row) { loading.value = false; return }
   try {
     if (row.conversion_status === 'ready') {
       const catalog = await readingApi.catalog(props.examinationId, undefined, [row.id])
       if (token !== version || !visible.value) return
-      source.value = catalog.sources[0] || null
+      source.value = catalog.sources.find(item => item.stage === 'original' && item.series_id === row.id) || null
       if (!source.value) throw new Error(catalog.warnings[0] || '影像暂不可用')
       count.value = analysisAxis(source.value.image.geometry)?.count || source.value.image.shape[2] || 1
       if (choosingRange.value && !analysisAxis(source.value.image.geometry)) throw new Error('该影像空间信息尚未确认，不能选择模型范围')
@@ -91,8 +105,9 @@ async function load() {
     }
   } catch (cause) { if (token === version) { error.value = (cause as Error).message; loading.value = false } }
 }
-function ready(value: { index: number; slices: number }) {
+function ready(value: { index: number; slices: number; frameIndex: number }) {
   count.value = value.slices; position(value.index); loading.value = false
+  frameIndex.value = value.frameIndex
   if (!initialPosition) {
     initialPosition = true
     if (choosingRange.value && rangeAvailable.value && source.value?.image.geometry) {
@@ -116,7 +131,7 @@ function openWorkspace() {
   visible.value = false
   const patientId = Number(route.params.patientId)
   const path = patientId ? '/patients/' + patientId + '/examinations/' + props.examinationId + '/reading' : '/reading'
-  void router.push({ path, query: { mode: 'view', returnTo: route.fullPath, examinationId: String(props.examinationId), seriesIds: String(current.value.id), source: 'series-' + current.value.id } })
+  void router.push({ path, query: { mode: 'view', layout: 'axial', returnTo: route.fullPath, examinationId: String(props.examinationId), seriesIds: String(current.value.id), source: 'series-' + current.value.id } })
 }
 function open(series: ImagingSeriesRecord[], range?: { start: number; end: number }) {
   rows.value = series; visible.value = true; choosingRange.value = !!range
@@ -132,11 +147,11 @@ defineExpose({ open })
 </script>
 
 <template>
-  <ElDialog v-model="visible" :title="choosingRange ? '选择对齐范围' : '查看影像'" width="min(1000px, 95vw)" top="4vh" append-to-body destroy-on-close @closed="version++; source = null; loading = false">
+  <ElDialog v-model="visible" :title="choosingRange ? '选择对齐范围' : '查看影像'" width="min(1000px, 95vw)" top="4vh" append-to-body destroy-on-close>
     <div class="preview-heading">
       <ElSelect v-if="rows.length > 1" v-model="selected" aria-label="查看序列"><ElOption v-for="row in rows" :key="row.id" :value="row.id" :label="row.series_description || row.series_type" /></ElSelect>
       <strong v-else>{{ current?.series_description || current?.series_type || '暂无可查看影像' }}</strong>
-      <div class="preview-position"><span v-if="source && count">从头到脚层序 {{ index }} / {{ count }}</span><span v-if="originalSlice">原始层号 {{ originalSlice.instance }}<template v-if="originalSlice.frame"> · 帧 {{ originalSlice.frame }}</template></span></div>
+      <div class="preview-position"><DwiFrameControl :source="source" :frame-index="frameIndex" :disabled="loading || frameIndex === undefined" @select="viewport?.setFrame($event)" /><span v-if="source && count">从头到脚层序 {{ index }} / {{ count }}</span><span v-if="originalSlice">原始层号 {{ originalSlice.instance }}<template v-if="originalSlice.frame"> · 帧 {{ originalSlice.frame }}</template></span></div>
     </div>
     <ElAlert v-if="error" :title="error" type="warning" :closable="false" />
     <div class="preview-canvas">

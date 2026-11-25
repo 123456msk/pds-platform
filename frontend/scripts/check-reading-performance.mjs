@@ -160,6 +160,66 @@ console.log('PASS: cross-session slice reuse, exact geometry and revision isolat
   staged.dispose()
 }
 
+// The staged reader falls back to server planes when neither browser store is available.
+// Reopening a recent slice still reuses it, and a new file version reloads.
+{
+  const { createStagedReadingSession, setReadingCacheScope } = loaderContext.loaderModule
+  setReadingCacheScope('synthetic-login')
+  const originalCrypto = loaderContext.crypto, originalStorage = loaderContext.navigator.storage
+  loaderContext.navigator.storage = undefined
+  loaderContext.crypto = { getRandomValues: originalCrypto.getRandomValues.bind(originalCrypto) }
+  // Ordinary LAN HTTP does not expose Web Locks or crypto.randomUUID.
+  const source = (id, version) => ({
+    image: { url: `/api/examinations/99/imaging/series/${id}/model-input?v=${version}`,
+      streamable: true, content_id: id.toString().repeat(64) },
+    masks: [],
+  })
+  const before = loaderCalls.length
+  for (const [id, version, sliceIndex] of [[1, 'first', 4], [2, 'first', 6], [1, 'first', 4], [1, 'second', 4]]) {
+    const session = createStagedReadingSession(source(id, version))
+    const plane = await session.load({ mode: 'slice', sliceIndex }, new AbortController().signal)
+    assert.equal(plane.sliceIndex, sliceIndex)
+    session.dispose()
+  }
+  const calls = loaderCalls.slice(before)
+  assert.equal(calls.length, 3, 'a return to CT reuses its plane, a changed CT version reloads')
+  assert.deepEqual(calls.map(call => new URL(call.request.image.url).searchParams.get('v')), ['first', 'first', 'second'])
+  assert.ok(calls.every(call => call.request.image.streamable))
+  loaderContext.crypto = originalCrypto
+  loaderContext.navigator.storage = originalStorage
+  setReadingCacheScope('')
+}
+
+// HTTP result viewers must stage the versioned image and all three Mask layers.
+{
+  const { createStagedReadingSession, setReadingCacheScope } = loaderContext.loaderModule
+  loaderContext.navigator.storage = undefined
+  loaderContext.indexedDB = { open() { throw new Error('Worker storage is mocked in this routing test') } }
+  setReadingCacheScope('alignment-login')
+  const image = { url: '/api/analysis-jobs/76/artifacts/pet', content_id: 'a'.repeat(64), streamable: true }
+  const masks = ['wg', 'pz', 'tz'].map((zone, index) => ({ zone, streamable: true, content_id: String(index).repeat(64),
+    url: `/api/examinations/99/reading/jobs/76/pet/${zone}` }))
+  const original = { examination_id: 99, image, masks }
+  const revised = { ...original, masks: masks.map(mask => mask.zone === 'wg' ? { ...mask, content_id: 'b'.repeat(64) } : mask) }
+  async function open(source, sliceIndex) {
+    const session = createStagedReadingSession(source)
+    assert.equal(session.readsRemotePlanes, false)
+    await session.load({ mode: 'slice', sliceIndex }, new AbortController().signal)
+    session.dispose()
+    return loaderCalls.at(-1).request
+  }
+  const first = await open(original, 7), returned = await open(original, 8), edited = await open(revised, 9)
+  assert.ok([first.image, ...first.masks].every(file => file.indexedStaging && file.streamable), 'whole staging retains server fallback capability')
+  assert.equal(first.image.cacheKey, returned.image.cacheKey)
+  assert.equal(first.image.cacheKey, edited.image.cacheKey)
+  assert.equal(first.masks[0].cacheKey, returned.masks[0].cacheKey)
+  assert.notEqual(first.masks[0].cacheKey, edited.masks[0].cacheKey)
+  assert.equal(first.masks[1].cacheKey, edited.masks[1].cacheKey)
+  setReadingCacheScope('')
+  delete loaderContext.indexedDB
+  console.log('PASS: HTTP alignment stages a versioned image with three masks; changing one mask invalidates only that entry.')
+}
+
 const missing = () => new DOMException('Not found', 'NotFoundError')
 class MemoryFileHandle {
   kind = 'file'; bytes = new Uint8Array()
@@ -380,6 +440,83 @@ async function remoteDecode(image,axis,slice,frame,masks=[]){
   storage.getDirectory = undefined
 }
 console.log('PASS: full gzip image and mask staging reports aggregate MB and subsequent native slices use no HTTP.')
+
+// Run a fresh real worker for every reader so a repeat read can only come from
+// the shared staged file, not a worker's previous image or its decoded slice.
+{
+  const root = new MemoryDirectory()
+  const navigator = { storage: { getDirectory: async () => root },
+    locks: { request: async (_name, _options, action) => action({}) } }
+  const inputs = []
+  class StagedWorker {
+    constructor() {
+      this.sandbox = vm.createContext({
+        File, Blob, DOMException, AbortController, TextEncoder, TextDecoder, URL, crypto,
+        setTimeout, clearTimeout, console, ReadableStream, DecompressionStream, navigator,
+        location: context.location, fetch: context.fetch,
+        self: { postMessage: data => queueMicrotask(() => { if (!this.stopped) this.onmessage({ data }) }) },
+      })
+      vm.runInContext(workerCode, this.sandbox)
+    }
+    postMessage(data) {
+      if (data.request) inputs.push(data.request.image)
+      this.sandbox.self.onmessage({ data })
+    }
+    terminate() { this.stopped = true }
+  }
+  const viewers = vm.createContext({
+    window: { location: context.location, setTimeout, clearTimeout }, navigator, crypto, Worker: StagedWorker,
+    DOMException, DecompressionStream, TextEncoder, TextDecoder,
+    URL: class extends URL { constructor(value, base = 'https://localhost/') { super(value, base) } },
+  })
+  vm.runInContext(loaderBundle.outputFiles[0].text, viewers)
+  const { createStagedReadingSession, setReadingCacheScope } = viewers.loaderModule
+  setReadingCacheScope('synthetic-login')
+  function makeSource(id, version) {
+    return { image: {
+      url: '/api/examinations/99/imaging/series/' + id + '/model-input?v=' + version,
+      content_id: String(id).repeat(64), streamable: true,
+    }, masks: [] }
+  }
+  const ct = makeSource(1, 'first'), pet = makeSource(2, 'first'), editedCt = makeSource(1, 'second')
+  const fixtures = [makeNifti(specifications[1], true, [7,9,11], 1),
+    makeNifti(specifications[4], true, [7,9,11], 1, 2, 30)]
+  for (const [source, fixture] of [[ct, fixtures[0]], [pet, fixtures[1]]]) {
+    const bytes = await fixture.file.arrayBuffer()
+    remoteFiles.set(new URL(source.image.url, context.location.origin).pathname,
+      { bytes, gzip: gzipSync(new Uint8Array(bytes)) })
+  }
+
+  const before = requests.length
+  // Preview CT, switch to PET, then return to a different CT slice in a
+  // separate workstation session. Different slice indices bypass the memory LRU.
+  for (const [source, fixture, sliceIndex, expectsDownload] of [
+    [ct, fixtures[0], 1, true],
+    [pet, fixtures[1], 2, true],
+    [{ ...ct, image: { ...ct.image } }, fixtures[0], 8, false],
+  ]) {
+    const session = createStagedReadingSession(source)
+    const progress = []
+    const plane = await session.load({ mode: 'slice', sliceAxis: 2, sliceIndex },
+      new AbortController().signal, event => progress.push(event))
+    assert.equal(plane.pixels[1], fixture.at(1, 0, sliceIndex, 0))
+    assert.equal(progress.length > 0, expectsDownload, 'staged cache hits do not report download progress')
+    session.dispose()
+    await Promise.resolve()
+  }
+  assert.deepEqual(requests.slice(before).map(({ mode }) => mode), ['download', 'download'])
+  assert.equal(inputs.length, 3, 'the reopened CT uses a new worker to read a slice')
+  assert.equal(inputs[0].cacheKey, inputs[2].cacheKey, 'preview and workstation use the same staged CT file')
+  assert.notEqual(inputs[0].cacheKey, inputs[1].cacheKey)
+  assert.ok(inputs.every(({ streamable }) => !streamable))
+
+  const replacement = createStagedReadingSession(editedCt)
+  await replacement.load({ mode: 'slice', sliceAxis: 2, sliceIndex: 8 }, new AbortController().signal)
+  replacement.dispose()
+  assert.notEqual(inputs[0].cacheKey, inputs.at(-1).cacheKey)
+  assert.deepEqual(requests.slice(before).map(({ mode }) => mode), ['download', 'download', 'download'])
+  console.log('PASS: CT -> PET -> CT uses one complete download per version and shares the staged volume across viewers.')
+}
 
 let remoteChecks=0
 for(const spec of specifications)for(const little of [true,false]){

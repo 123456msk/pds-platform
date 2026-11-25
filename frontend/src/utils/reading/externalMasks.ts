@@ -1,5 +1,6 @@
 import * as nifti from 'nifti-reader-js'
 import type { ReadingKind, ReadingSource, VoxelChange } from '../../api/reading'
+import { randomId } from '../randomId'
 import type { ReadingVolume, Vec3 } from './types'
 import { dicomGeometry, readDicomHeader, readPrefix } from './externalHeaders'
 import { voxelAffine } from './niftiGeometry'
@@ -113,7 +114,7 @@ export async function applyExternalImportPlan(rows: ExternalImportRow[], existin
       mask.direction.some((value, axis) => Math.abs(value - image.direction[axis]) > .001)) {
       throw new Error(`${row.source.image.name} 与 ${target.label} 的尺寸或空间坐标不一致，不能直接叠加`)
     }
-    const id = `mask-${crypto.randomUUID()}`
+    const id = `mask-${randomId()}`
     target.masks.push({ ...row.source.image, id, zone: id, label: row.source.label, color: maskPalette[target.masks.length % maskPalette.length] })
     target.editable = true
   }

@@ -51,9 +51,10 @@ export interface ReadingVolume {
 export interface VolumeRequest {
   image: ReadingFile
   masks: (ReadingFile & { zone: string; id?: string })[]
+  examination_id?: number
 }
 
-export interface ReadingFile { streamable?: boolean; url?: string; content_id?: string; file?: File; dicomFiles?: File[]; cacheKey?: string }
+export interface ReadingFile { streamable?: boolean; indexedStaging?: boolean; url?: string; content_id?: string; file?: File; dicomFiles?: File[]; cacheKey?: string; cacheScope?: string }
 export interface ReadingLoadOptions {
   previewSlice?: boolean
   mode?: 'volume' | 'slice'

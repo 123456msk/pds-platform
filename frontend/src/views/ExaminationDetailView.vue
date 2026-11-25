@@ -23,15 +23,19 @@ const confirming = ref(false)
 const reviewIssues = ref<Record<number, string>>({})
 const preview = ref<InstanceType<typeof SeriesPreviewDialog>>()
 const previewLoading = ref('')
+let previewRequest = 0
 async function viewGroup(group: ModalityGroup) {
+  const request = ++previewRequest
+  const exam = examinationId.value
   previewLoading.value = group.key
   try {
-    const { items } = await imagingApi.series(examinationId.value)
+    const { items } = await imagingApi.series(exam)
+    if (request !== previewRequest || exam !== examinationId.value) return
     const matches = items.filter(row => row.modality === group.modality && row.series_type === group.seriesType)
     if (matches.length) preview.value?.open(matches)
     else ElMessage.info('影像正在上传或处理中，就绪后即可查看')
-  } catch (e) { ElMessage.error((e as Error).message) }
-  finally { previewLoading.value = '' }
+  } catch (e) { if (request === previewRequest && exam === examinationId.value) ElMessage.error((e as Error).message) }
+  finally { if (request === previewRequest) previewLoading.value = '' }
 }
 async function refreshReview() { reviewIssues.value = {}; await Promise.all([load(true), workflowHeader.value?.refresh()]) }
 async function confirmAll() {

@@ -10,6 +10,7 @@ export interface DicomFrameInfo {
   spacing: number[]
   frame: number
   temporal: string
+  bValue?: number
 }
 export interface DicomHeader {
   uid: string
@@ -35,7 +36,8 @@ const first = (...values: (string | undefined)[]) => values.find(Boolean)
 const scalar = (ds: DataSet | undefined, tag: string) => {
   if (!ds?.elements[tag]) return undefined
   const vr = ds.elements[tag]!.vr
-  const value = vr === 'FD' ? ds.double(tag) : vr === 'FL' ? ds.float(tag) : vr === 'UL' ? ds.uint32(tag) : vr === 'US' ? ds.uint16(tag) : ds.string(tag)
+  const implicitBValue = !vr && tag === 'x00189087' && ds.elements[tag]!.length === 8
+  const value = vr === 'FD' || implicitBValue ? ds.double(tag) : vr === 'FL' ? ds.float(tag) : vr === 'UL' ? ds.uint32(tag) : vr === 'US' ? ds.uint16(tag) : ds.string(tag)
   return value === undefined ? undefined : String(value)
 }
 export function inferKind(text: string): ReadingKind {
@@ -111,10 +113,11 @@ function parseHeader(bytes: Uint8Array): DicomHeader | undefined {
     const position = numbers(get(per, 'x00209113', 'x00200032'))
     const orientation = numbers(get(per, 'x00209116', 'x00200037'))
     const spacing = numbers(get(per, 'x00289110', 'x00280030'))
-    const temporal = [first(scalar(item(per, 'x00209111'), 'x00209128'), ds!.string('x00200100')) || '',
-      first(scalar(item(per, 'x00189117'), 'x00189087'), scalar(item(shared, 'x00189117'), 'x00189087'), scalar(ds, 'x00189087')) || ''].join(':')
+    const rawBValue = first(scalar(item(per, 'x00189117'), 'x00189087'), scalar(item(shared, 'x00189117'), 'x00189087'), scalar(ds, 'x00189087'))
+    const bValue = Number(rawBValue)
+    const temporal = [first(scalar(item(per, 'x00209111'), 'x00209128'), ds!.string('x00200100')) || '', rawBValue || ''].join(':')
     if (frameCount > 1 && !perFrame) throw new Error('多帧 DICOM 缺少逐帧空间位置，暂不能可靠重建三维体积')
-    return { position, orientation, spacing, frame, temporal }
+    return { position, orientation, spacing, frame, temporal, bValue: Number.isFinite(bValue) && bValue >= 0 ? bValue : undefined }
   })
   const charset = ds.string('x00080005') || ''
   const raw = ds.elements.x0008103e
@@ -191,11 +194,22 @@ export function dicomSliceProvenance(headers: DicomHeader[], geometry: ReturnTyp
   }) }
 }
 
+export function dicomDiffusionValues(geometry: ReturnType<typeof dicomGeometry>) {
+  const values = geometry.volumes.map(volume => {
+    const value = volume[0]?.bValue
+    return value === undefined || volume.some(slice => slice.bValue !== value) ? null : value
+  })
+  return values.some(value => value !== null) ? values : undefined
+}
+
 export async function dicomReadingGeometry(headers: DicomHeader[], geometry: ReturnType<typeof dicomGeometry>): Promise<ReadingGeometry> {
   const {dimensions,spacing,origin,direction,spatial}=geometry
   const affine_lps=[0,1,2].map(row=>[...([0,1,2].map(column=>direction[column*3+row]*spacing[column])),origin[row]])
   affine_lps.push([0,0,0,1])
-  const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify([dimensions,affine_lps])))
+  const grid = JSON.stringify([dimensions, affine_lps])
+  const gridId = typeof crypto.subtle?.digest === 'function'
+    ? Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(grid))), byte => byte.toString(16).padStart(2, '0')).join('')
+    : grid
   const uid=headers[0]?.frameOfReferenceUID||'',same=!!uid&&headers.every(header=>header.frameOfReferenceUID===uid)
-  return{grid_id:[...new Uint8Array(digest)].map(value=>value.toString(16).padStart(2,'0')).join(''),affine_lps,shape:[...dimensions],spacing_mm:[...spacing],origin_lps:[...origin],direction_lps:[...direction],spatial_verified:spatial,reference_id:spatial&&same?`dicom:${uid}`:undefined,frame_of_reference_uid:same?uid:undefined}
+  return{grid_id:gridId,affine_lps,shape:[...dimensions],spacing_mm:[...spacing],origin_lps:[...origin],direction_lps:[...direction],spatial_verified:spatial,reference_id:spatial&&same?`dicom:${uid}`:undefined,frame_of_reference_uid:same?uid:undefined}
 }

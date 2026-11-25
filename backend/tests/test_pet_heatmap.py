@@ -87,7 +87,9 @@ class HeatmapMappingTests(unittest.TestCase):
     def test_masked_linear_interpolation_excludes_bright_neighbors_and_nan(self):
         pixels = np.full((4, 5, 8), 1e9, dtype=np.float64)
         pixels[:, :, 2:5] = 20.
+        pixels[2, 2, 2] = np.inf
         pixels[2, 2, 3] = np.nan
+        pixels[2, 2, 4] = -np.inf
         region = np.zeros_like(pixels, dtype=np.uint8)
         region[:, :, 2:5] = 1
         matrix = np.eye(4)
@@ -102,6 +104,7 @@ class HeatmapMappingTests(unittest.TestCase):
         np.testing.assert_allclose(values[valid], 20., rtol=0, atol=1e-9)
         self.assertTrue(valid[1, 2, 4])  # .75 of this sample is inside the PET mask.
         self.assertEqual(values[1, 2, 4], 20.)  # Not dimmed to 15 or mixed with 1e9.
+        self.assertFalse(valid[2, 2, 2:5].any())
         np.testing.assert_array_equal(values[region == 0], 0)
 
     def test_global_scale_is_finite_for_constant_or_zero_uptake(self):

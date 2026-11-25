@@ -1,7 +1,8 @@
 import type { HotspotResult } from '../../api/hotspots'
 import { loadPsmaRegionFrame, type PsmaPetFrame, type PsmaRegionFrame, type PsmaRegionMetadata } from '../../api/psmaRegion'
 import { readingApi, type ReadingSource } from '../../api/reading'
-import { createReadingSession, type ReadingSession } from './loadVolume'
+import { createReadingSession, createStagedReadingSession, type ReadingSession } from './loadVolume'
+import { supportsPsmaStaging } from './psmaLocal'
 import { validAffine } from './psmaPresentation'
 import { sourceGeometry, voxelToWorld, worldToVoxel } from './spatialNavigation'
 import type { Vec3 } from './types'
@@ -87,11 +88,33 @@ export interface LegacyPsmaReader {
 export async function prepareLegacyPsmaReader(examinationId: number, old: PsmaRegionMetadata, result: LegacyPsmaSource,
   signal: AbortSignal): Promise<LegacyPsmaReader> {
   const jobId = result.source_job_id
-  const sessions: ReadingSession[] = []
-  const dispose = () => sessions.splice(0).forEach(session => session.dispose())
+  const sessions = new Set<ReadingSession>()
+  const dispose = () => {
+    for (const session of sessions) session.dispose({ finishStaging: false })
+    sessions.clear()
+  }
+  const canStage = await supportsPsmaStaging()
+  async function originalSession(source: ReadingSource, firstIndex: number) {
+    const request = { image: source.image, masks: [] }
+    if (canStage) {
+      const session = createStagedReadingSession(request)
+      sessions.add(session)
+      try {
+        return { session, first: await nativePlane(session, source, firstIndex, signal) }
+      } catch {
+        session.dispose({ finishStaging: false })
+        sessions.delete(session)
+        signal.throwIfAborted()
+      }
+    }
+    const session = createReadingSession(request)
+    sessions.add(session)
+    return { session }
+  }
   const reader: LegacyPsmaReader = { metadata: old, dispose }
   if (!jobId) return reader
   try {
+    signal.throwIfAborted()
     const alignment = await readingApi.catalog(examinationId, jobId, undefined, ['t2w', 'pet'])
     if (signal.aborted) return reader
     const sources = alignment.sources.filter(source => source.job_id === jobId && source.stage === 'alignment')
@@ -124,11 +147,10 @@ export async function prepareLegacyPsmaReader(examinationId: number, old: PsmaRe
         ? [...row.slice(0, 3), displayedMri!.origin[axis]] : row) }
     }
     if (offset && originalMri && originalMriGrid) {
-      const session = createReadingSession({ image: originalMri.image, masks: [] })
-      sessions.push(session)
       const [width, height, depth] = originalMriGrid.geometry.dimensions
       const firstSlice = old.default_slice + offset[2]
-      const firstMri = await nativePlane(session, originalMri, firstSlice, signal).catch(() => undefined)
+      const { session, first } = await originalSession(originalMri, firstSlice)
+      const firstMri = first ?? await nativePlane(session, originalMri, firstSlice, signal).catch(() => undefined)
       if (signal.aborted) return reader
       if (firstMri) {
         displayedMri = originalMriGrid.geometry
@@ -148,19 +170,22 @@ export async function prepareLegacyPsmaReader(examinationId: number, old: PsmaRe
       }
     }
     if (originalPet) {
-      const session = createReadingSession({ image: originalPet.image, masks: [] })
-      sessions.push(session)
       const [width, height, depth] = originalPet.image.shape
+      const defaultSlice = Math.floor(depth / 2)
+      const { session, first } = await originalSession(originalPet, defaultSlice)
+      signal.throwIfAborted()
       const transform = result.mri_to_pet_lps
       const link = displayedMri && originalPetGrid && savedPetGrid && matchingHash(savedPet) && validAffine(transform)
         && exactPsmaGridOffset(savedPetGrid.geometry, originalPetGrid.geometry)
         ? linkedMatrix(displayedMri, originalPetGrid.geometry, transform) : null
       reader.metadata = { ...reader.metadata, pet_full_fov: true,
         native_pet: { width, height, spacing: [originalPet.image.spacing[0], originalPet.image.spacing[1]],
-          slices: Array.from({ length: depth }, (_, index) => index), default_slice: Math.floor(depth / 2),
+          slices: Array.from({ length: depth }, (_, index) => index), default_slice: defaultSlice,
           range: old.pet_full_range, inferred_range: true, affine_lps: originalPetGrid?.affine, mri_to_pet_index: link,
           content_revision: originalPet.image.content_id || originalPet.image.url } }
-      reader.pet = async (slice, requestSignal) => ({ slice, pixels: await nativePlane(session, originalPet, slice, requestSignal) })
+      reader.pet = async (slice, requestSignal) => ({
+        slice, pixels: slice === defaultSlice && first ? first : await nativePlane(session, originalPet, slice, requestSignal),
+      })
     }
   } catch {
     // A legacy local result remains readable when the catalogue/original streams are unavailable.

@@ -50,6 +50,8 @@ export interface ReadingImage {
   shape: number[]
   spacing: number[]
   volume_count: number
+  /** DWI b-value in s/mm² for each native volume index; null means unknown. */
+  diffusion_b_values?: (number | null)[]
   byte_size: number
   decoded_byte_size?: number
   geometry?: ReadingGeometry
@@ -60,6 +62,12 @@ export interface ReadingMask extends ReadingImage {
   id?: string
   color?: string
   label: string
+}
+export interface ProstateSliceRange {
+  axis: 0 | 1 | 2
+  count: number
+  /** Inclusive native voxel indices. */
+  range: { start: number; end: number } | null
 }
 export interface ReadingSource {
   id: string
@@ -111,6 +119,10 @@ function acceptSavedRevision(id: number, result: MaskSaveResult) {
   return result
 }
 export const readingApi = {
+  prostateRange: (id: number, jobId: number, kind: ReadingKind, maskRevision: string) => {
+    const query = new URLSearchParams({ mask_revision: maskRevision })
+    return request<ProstateSliceRange | null>(`/examinations/${id}/reading/jobs/${jobId}/${kind}/prostate-range?${query}`, {}, 120000)
+  },
   catalog: (id: number, jobId?: number, seriesIds?: number[], kinds?: string[]) => {
     const query = new URLSearchParams()
     if (jobId) query.set('job_id', String(jobId))
@@ -140,6 +152,10 @@ export const readingApi = {
     body.set('base_grid_id', base.base_grid_id); body.set('base_image_content_id', base.base_image_content_id)
     body.set('base_mask_revision', base.base_mask_revision || 'initial')
     for (const { zone, file } of masks) {
+      if (file.name.endsWith('.nii.gz')) {
+        body.append('mask_files', file, `${zone}.nii.gz`)
+        continue
+      }
       if (file.size >= 1024 * 1024 && typeof CompressionStream !== 'undefined') {
         const compressed = await new Response(file.stream().pipeThrough(new CompressionStream('gzip'))).blob()
         if (compressed.size < file.size) {

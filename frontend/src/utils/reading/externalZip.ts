@@ -1,7 +1,10 @@
 /** Seek the ZIP directory and inflate one selected member at a time in the import worker. */
 import { WORKSPACE_MANIFEST, parseWorkspaceManifest } from './workspaceFormat'
+import { randomId } from '../randomId'
 const MAX_ENTRY = 1024 * 1024 * 1024
 const MAX_EXTRACTED = 2 * 1024 * 1024 * 1024
+const BUFFERED_ENTRY_BYTES = 32 * 1024 * 1024
+const BUFFERED_ARCHIVE_BYTES = 64 * 1024 * 1024
 export const EXTERNAL_CACHE_NAMESPACE = 'pds-external-reading'
 const crcTable = new Uint32Array(256)
 for (let n = 0; n < 256; n++) {
@@ -15,7 +18,7 @@ const read = async (blob: Blob, start: number, size: number) => {
   if (start < 0 || start + size > blob.size) throw new Error('ZIP 目录或条目已损坏')
   return new Uint8Array(await blob.slice(start, start + size).arrayBuffer())
 }
-export async function* externalZipFiles(file: File, cacheDirectory: string) {
+export async function* externalZipFiles(file: File, cacheDirectory: string, cacheScope?: string) {
   const tailLength = Math.min(file.size, 65557), tail = await read(file, file.size - tailLength, tailLength), tailView = view(tail)
   let end = -1
   for (let p = tail.length - 22; p >= 0; p--) if (tailView.getUint32(p, true) === 0x06054b50 && p + 22 + tailView.getUint16(p + 20, true) === tail.length) { end = p; break }
@@ -30,7 +33,7 @@ export async function* externalZipFiles(file: File, cacheDirectory: string) {
     count = safe(large.getBigUint64(32, true)); offset = safe(large.getBigUint64(48, true))
   }
   if (count > 100000) throw new Error('ZIP 文件数量超过 10 万个，请拆分导入')
-  let extracted = 0, workspace = false
+  let extracted = 0, buffered = 0, workspace = false
   for (let index = 0; index < count; index++) {
     const entry = view(await read(file, offset, 46))
     if (entry.getUint32(0, true) !== 0x02014b50) throw new Error('ZIP 条目无效')
@@ -66,31 +69,50 @@ export async function* externalZipFiles(file: File, cacheDirectory: string) {
     if (start + packed > file.size) throw new Error('ZIP 文件不完整')
     const content = file.slice(start, start + packed)
     let blob: Blob = content, cachePath: string | undefined
-    {
+    const shouldStage = method === 8 && (size > BUFFERED_ENTRY_BYTES || buffered + size > BUFFERED_ARCHIVE_BYTES)
+    let writer: FileSystemWritableFileStream | undefined, cached: FileSystemFileHandle | undefined
+    if (shouldStage && typeof navigator.storage?.getDirectory === 'function') {
+      try {
+        const opfs = await navigator.storage.getDirectory()
+        const namespace = await opfs.getDirectoryHandle(EXTERNAL_CACHE_NAMESPACE, { create: true })
+        const directory = await namespace.getDirectoryHandle(cacheDirectory, { create: true })
+        const key = randomId()
+        cached = await directory.getFileHandle(key, { create: true }); writer = await cached.createWritable()
+        cachePath = `${cacheDirectory}/${key}`
+      } catch { /* IndexedDB can stage the entry when OPFS is unavailable. */ }
+    }
+    const useIndexed = shouldStage && !writer
+    if (useIndexed && typeof indexedDB === 'undefined') {
+      throw new Error('大 ZIP 条目需要浏览器本地缓存空间，请检查磁盘空间或解压后直接导入影像')
+    }
+    const stream = method === 8 ? content.stream().pipeThrough(new DecompressionStream('deflate-raw')) : content.stream()
+    let bytes = 0, crc = 0xffffffff
+    const inspect = (part: Uint8Array) => {
+      bytes += part.length
+      if (bytes > size || bytes > maxEntry) throw new Error('ZIP 展开数据超过声明大小')
+      for (const byte of part) crc = crcTable[(crc ^ byte) & 255]! ^ (crc >>> 8)
+    }
+    const validate = () => {
+      if (bytes !== size) throw new Error('ZIP 解压数据长度不一致')
+      if (((crc ^ 0xffffffff) >>> 0) !== entry.getUint32(16, true)) throw new Error('ZIP 文件校验失败，内容已损坏')
+    }
+    if (useIndexed) {
+      const { prepareTransientIndexedBlob } = await import('./indexedNiftiStore')
+      const verified = stream.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+        transform(part, controller) { inspect(part); controller.enqueue(part) },
+      }))
+      try { blob = await prepareTransientIndexedBlob(cacheDirectory, cacheScope, verified, size, validate) }
+      finally { await verified.cancel().catch(() => undefined) }
+    } else {
       const parts: BlobPart[] = []
-      let writer: FileSystemWritableFileStream | undefined, cached: FileSystemFileHandle | undefined
-      if (method === 8 && size > 32 * 1024 * 1024) {
-        try {
-          const opfs = await navigator.storage.getDirectory()
-          const namespace = await opfs.getDirectoryHandle(EXTERNAL_CACHE_NAMESPACE, { create: true })
-          const directory = await namespace.getDirectoryHandle(cacheDirectory, { create: true })
-          const key = crypto.randomUUID()
-          cached = await directory.getFileHandle(key, { create: true }); writer = await cached.createWritable()
-          cachePath = `${cacheDirectory}/${key}`
-        } catch { throw new Error('大 ZIP 条目需要浏览器本地缓存空间，请检查磁盘空间或解压后直接导入影像') }
-      }
-      const stream = method === 8 ? content.stream().pipeThrough(new DecompressionStream('deflate-raw')) : content.stream()
       const reader = stream.getReader()
-      let bytes = 0, crc = 0xffffffff
       const staging = writer ? new Uint8Array(4 * 1024 * 1024) : undefined
       let staged = 0
       try {
         for (;;) {
           const part = await reader.read()
           if (part.done) break
-          bytes += part.value.length
-          if (bytes > size || bytes > maxEntry) throw new Error('ZIP 展开数据超过声明大小')
-          for (const byte of part.value) crc = crcTable[(crc ^ byte) & 255]! ^ (crc >>> 8)
+          inspect(part.value)
           if (writer && staging) {
             for (let offset = 0; offset < part.value.length;) {
               const length = Math.min(staging.length - staged, part.value.length - offset)
@@ -100,13 +122,12 @@ export async function* externalZipFiles(file: File, cacheDirectory: string) {
           }
           else if (method === 8) parts.push(part.value as Uint8Array<ArrayBuffer>)
         }
-        if (bytes !== size) throw new Error('ZIP 解压数据长度不一致')
-        if (((crc ^ 0xffffffff) >>> 0) !== entry.getUint32(16, true)) throw new Error('ZIP 文件校验失败，内容已损坏')
+        validate()
         if (writer) {
           if (staged) await writer.write(staging!.subarray(0, staged))
           await writer.close(); writer = undefined; blob = await cached!.getFile()
         }
-        else if (method === 8) blob = new Blob(parts)
+        else if (method === 8) { blob = new Blob(parts); buffered += size }
       } finally { await writer?.abort().catch(() => {}); await reader.cancel().catch(() => {}); reader.releaseLock() }
     }
     extracted += size

@@ -1,4 +1,5 @@
 import type { ReadingSource } from '../../api/reading'
+import { randomId } from '../randomId'
 import { bakeEditedMaskFiles } from './maskTranslation'
 import { releaseMaskWorkFiles } from './maskFiles'
 import { WORKSPACE_MANIFEST, workspaceName, workspacePath, type WorkspaceEntry, type WorkspaceManifest } from './workspaceFormat'
@@ -12,7 +13,7 @@ type Pickers = Window & {
 let directory: WritableDirectory | undefined
 let saving = false
 const copiedOriginals = new Map<File, string>()
-const exportDirectory = `pds-workspace-exports-${Date.now()}-${crypto.randomUUID()}`
+const exportDirectory = `pds-workspace-exports-${Date.now()}-${randomId()}`
 const check = (signal?:AbortSignal) => { if(signal?.aborted)throw new DOMException('保存已取消','AbortError') }
 export function resetLocalWorkspaceDestination(){directory=undefined;copiedOriginals.clear()}
 export function localWorkspaceDestination(){return directory?.name}
@@ -28,7 +29,7 @@ async function cleanupStaleExports(){
 async function snapshot(sources:ReadingSource[], displayStates:Record<string,unknown>, options:WorkspaceOptions) {
   if(!sources.length)throw new Error('请先打开影像')
   if(sources.some(source=>!source.image.file&&!source.image.dicomFiles?.length))throw new Error('本地工作区只能保存本地导入的影像')
-  const version=crypto.randomUUID(), entries:WorkspaceEntry[]=[], leases:File[]=[]
+  const version=randomId(), entries:WorkspaceEntry[]=[], leases:File[]=[]
   const manifest:WorkspaceManifest={format:'pds-reading-workspace',version:1,createdAt:new Date().toISOString(),sources:[],displayStates:JSON.parse(JSON.stringify(displayStates))}
   try{
     for(let i=0;i<sources.length;i++){
@@ -41,7 +42,8 @@ async function snapshot(sources:ReadingSource[], displayStates:Record<string,unk
       const masks=await bakeEditedMaskFiles(source);leases.push(...masks.map(mask=>mask.file));check(options.signal)
       for(let m=0;m<masks.length;m++){
         const value=masks[m],metadata=source.masks.find(mask=>(mask.id||mask.zone)===value.id)!
-        const path=`masks/${version}/${id}/${String(m+1).padStart(3,'0')}_${workspaceName(metadata.name).replace(/\.nii(?:\.gz)?$/i,'')}.nii`
+        const extension=value.file.name.endsWith('.nii.gz')?'.nii.gz':'.nii'
+        const path=`masks/${version}/${id}/${String(m+1).padStart(3,'0')}_${workspaceName(metadata.name).replace(/\.nii(?:\.gz)?$/i,'')}${extension}`
         entries.push({path,file:value.file});record.masks.push({path,size:value.file.size,id:value.id,zone:metadata.zone,label:metadata.label,color:metadata.color})
       }
       manifest.sources.push(record)
@@ -106,7 +108,7 @@ export async function exportLocalWorkspace(sources:ReadingSource[],displayStates
       options.signal?.addEventListener('abort',abort,{once:true})
       worker.onmessage=({data})=>{if(data.progress){options.onProgress?.({completed:data.progress.bytes,total:data.progress.totalBytes,message:'正在导出完整工作区'});return}stop();if(cancelled)reject(new DOMException('导出已取消','AbortError'));else if(data.error)reject(new Error(data.error));else resolve(data.file)}
       worker.onerror=event=>{stop();reject(new Error(event.message||'工作区导出失败'))}
-      worker.postMessage({entries,target:handle,directory:exportDirectory,name:crypto.randomUUID()+'.zip'})
+      worker.postMessage({entries,target:handle,directory:exportDirectory,name:randomId()+'.zip'})
     })
     if(output){
       const url=URL.createObjectURL(output),link=document.createElement('a');link.href=url;link.download=name;link.click()

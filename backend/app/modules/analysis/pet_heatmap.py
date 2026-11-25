@@ -16,26 +16,40 @@ def map_heatmap(pet, pet_wg, mri, mri_wg, mri_to_pet):
     transform = sitk.AffineTransform(3)
     transform.SetMatrix(matrix[:3, :3].ravel().tolist())
     transform.SetTranslation(matrix[:3, 3].tolist())
-    pixels = sitk.GetArrayFromImage(pet)
-    source_mask = sitk.GetArrayFromImage(pet_wg) > 0
-    target_mask = sitk.GetArrayFromImage(mri_wg) > 0
-    if not source_mask.any() or not target_mask.any():
+    pixels = sitk.GetArrayViewFromImage(pet)
+    valid = sitk.GetArrayViewFromImage(pet_wg) > 0
+    target_mask = sitk.GetArrayViewFromImage(mri_wg) > 0
+    if not valid.any() or not target_mask.any():
         raise ValueError('前列腺 Mask 为空，无法生成热力图')
-    valid = source_mask & np.isfinite(pixels)
+    np.isfinite(pixels, out=valid, where=valid)
     if not valid.any():
         raise ValueError('PET Mask 内没有有效的摄取数据')
 
     # MRI->PET is the pull transform: for every MRI voxel, sample its PET point.
     # Normalize by interpolated support so bright pixels outside the PET mask
     # never bleed into the gland and padding zeros do not darken the boundary.
-    source = sitk.GetImageFromArray(np.where(valid, pixels, 0).astype(np.float64))
+    masked = np.zeros(pixels.shape, dtype=np.float64)
+    np.copyto(masked, pixels, where=valid, casting='unsafe')
+    source = sitk.GetImageFromArray(masked)
+    del masked
     source.CopyInformation(pet)
-    valid_image = sitk.GetImageFromArray(valid.astype(np.uint8))
+    valid_image = sitk.GetImageFromArray(valid.view(np.uint8))
     valid_image.CopyInformation(pet)
-    mapped = sitk.Resample(source, mri, transform, sitk.sitkLinear, 0, sitk.sitkFloat64)
-    weight_image = sitk.Resample(sitk.Cast(valid_image, sitk.sitkFloat64), mri,
-                                transform, sitk.sitkLinear, 0, sitk.sitkFloat64)
-    nearest = sitk.Resample(valid_image, mri, transform, sitk.sitkNearestNeighbor, 0, sitk.sitkUInt8)
+    resample = sitk.ResampleImageFilter()
+    resample.SetReferenceImage(mri)
+    resample.SetTransform(transform)
+    # The API, viewer and local inference can share this machine.
+    resample.SetNumberOfWorkUnits(min(resample.GetNumberOfThreads(), 4))
+    resample.SetInterpolator(sitk.sitkLinear)
+    resample.SetOutputPixelType(sitk.sitkFloat64)
+    mapped = resample.Execute(source)
+    del source
+    # ITK interpolates the uint8 validity samples in floating point. A
+    # full-size float64 copy of the binary mask is unnecessary.
+    weight_image = resample.Execute(valid_image)
+    resample.SetInterpolator(sitk.sitkNearestNeighbor)
+    resample.SetOutputPixelType(sitk.sitkUInt8)
+    nearest = resample.Execute(valid_image)
     weights = sitk.GetArrayViewFromImage(weight_image)
     support = target_mask & (sitk.GetArrayViewFromImage(nearest) > 0) & (weights > 1e-8)
     if not support.any():

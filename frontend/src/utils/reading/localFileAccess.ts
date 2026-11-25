@@ -48,6 +48,9 @@ export function pickLocalDirectory(): Promise<File[]> | undefined {
   const picker = (window as Pickers).showDirectoryPicker
   return picker?.call(window, { id: 'pds-open-images', mode: 'readwrite' }).then(handle => handleFiles([handle]))
 }
+export function supportsLocalMaskSourceSave(): boolean {
+  return typeof (window as Pickers).showSaveFilePicker === 'function'
+}
 export function droppedLocalFiles(transfer: DataTransfer): Promise<File[]> | undefined {
   const items = Array.from(transfer.items).filter(item => item.kind === 'file') as (DataTransferItem & { getAsFileSystemHandle?: () => Promise<FileSystemHandle | null> })[]
   if (!items.length || items.some(item => !item.getAsFileSystemHandle)) return

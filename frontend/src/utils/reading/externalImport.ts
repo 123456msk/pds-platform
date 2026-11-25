@@ -1,6 +1,8 @@
 import type { ReadingSource } from '../../api/reading'
+import { randomId } from '../randomId'
 import { EXTERNAL_CACHE_NAMESPACE } from './externalZip'
 import { inheritLocalFileAccess } from './localFileAccess'
+import { getReadingCacheScope } from './loadVolume'
 
 export interface ExternalImportProgress { completed: number; total: number; message: string }
 export interface ExternalImportOptions {
@@ -14,9 +16,15 @@ let expiredCleanup: Promise<void> | undefined
 async function cacheRoot() { return (await navigator.storage.getDirectory()).getDirectoryHandle(EXTERNAL_CACHE_NAMESPACE, { create: true }) }
 async function removeDirectory(name: string) {
   if (!/^\d+-[\da-f-]+$/i.test(name)) return
+  if (typeof indexedDB !== 'undefined') {
+    const { clearTransientIndexedBlobs } = await import('./indexedNiftiStore')
+    await clearTransientIndexedBlobs(name).catch(() => undefined)
+  }
+  if (typeof navigator.storage?.getDirectory !== 'function') return
   try { await (await cacheRoot()).removeEntry(name, { recursive: true }) } catch { /* Already removed, or OPFS unavailable. */ }
 }
 async function cleanupExpired() {
+  if (typeof navigator.storage?.getDirectory !== 'function') return
   try {
     const root = await cacheRoot()
     const entries = (root as unknown as { entries(): AsyncIterableIterator<[string, FileSystemHandle]> }).entries()
@@ -24,12 +32,13 @@ async function cleanupExpired() {
   } catch { /* Raw local files do not require OPFS. */ }
 }
 async function cleanupUnused(directory: string, paths: Set<string>) {
+  if (typeof navigator.storage?.getDirectory !== 'function') { currentDirectories.delete(directory); return }
   try {
     const root = await cacheRoot(), child = await root.getDirectoryHandle(directory)
     const entries = (child as unknown as { entries(): AsyncIterableIterator<[string, FileSystemHandle]> }).entries()
     for await (const [name, handle] of entries) if (handle.kind === 'file' && !paths.has(`${directory}/${name}`)) await child.removeEntry(name)
     if (!paths.size) { await root.removeEntry(directory); currentDirectories.delete(directory) }
-  } catch { /* No archive data was cached, or it was already removed. */ }
+  } catch { if (!paths.size) currentDirectories.delete(directory) }
 }
 export async function disposeExternalImages(sources: ReadingSource[]) {
   for (const source of sources) for (const file of [source.image.file, ...(source.image.dicomFiles || []), ...source.masks.map(mask => mask.file)]) {
@@ -45,19 +54,21 @@ export async function disposeExternalImages(sources: ReadingSource[]) {
     } catch { /* Already removed. */ }
   }
 }
-export async function clearExternalImportCache() {
+export async function clearExternalImportCache(after: Promise<unknown>) {
   const names = [...currentDirectories]; currentDirectories.clear()
+  await after
   await Promise.all(names.map(removeDirectory))
 }
 
 /** Local-only catalogue: File references are retained in memory, never uploaded. */
 export async function prepareExternalImages(files: File[], options: ExternalImportOptions = {}): Promise<ExternalImportResult> {
+  const cacheScope = getReadingCacheScope() || undefined
   expiredCleanup ||= cleanupExpired()
   await expiredCleanup
   return new Promise((resolve, reject) => {
     if (!files.length) { resolve({ sources: [], warnings: [] }); return }
     const worker = new Worker(new URL('./externalImport.worker.ts', import.meta.url), { type: 'module' })
-    const cacheDirectory = `${Date.now()}-${crypto.randomUUID()}`
+    const cacheDirectory = `${Date.now()}-${randomId()}`
     currentDirectories.add(cacheDirectory)
     const dispose = () => { worker.terminate(); options.signal?.removeEventListener('abort', abort) }
     const abort = () => { dispose(); void removeDirectory(cacheDirectory); currentDirectories.delete(cacheDirectory); reject(new DOMException('Cancelled', 'AbortError')) }
@@ -90,6 +101,6 @@ export async function prepareExternalImages(files: File[], options: ExternalImpo
       }
     }
     worker.onerror = event => { dispose(); void removeDirectory(cacheDirectory); currentDirectories.delete(cacheDirectory); reject(new Error(event.message || '本地影像扫描启动失败')) }
-    try { worker.postMessage({ files, cacheDirectory }) } catch (error) { dispose(); void removeDirectory(cacheDirectory); currentDirectories.delete(cacheDirectory); reject(error) }
+    try { worker.postMessage({ files, cacheDirectory, cacheScope }) } catch (error) { dispose(); void removeDirectory(cacheDirectory); currentDirectories.delete(cacheDirectory); reject(error) }
   })
 }

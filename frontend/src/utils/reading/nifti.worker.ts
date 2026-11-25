@@ -2,7 +2,9 @@ import * as nifti from 'nifti-reader-js'
 import { openRemoteNifti, type NiftiReader } from './remoteNifti'
 import type { ReadingFile, ReadingLoadOptions, ReadingPixels, ReadingVolume, Vec3, VolumeRequest } from './types'
 import { voxelAffine } from './niftiGeometry'
-import { prepareNiftiFile, readNiftiOrthogonalPlane } from './niftiCache'
+import { prepareIndexedReadingFile, prepareNiftiFile, readNiftiOrthogonalPlane } from './niftiCache'
+import { IndexedNiftiUnavailable } from './indexedNiftiStore'
+import { MAX_INDEXED_ORTHOGONAL_FRAME_BYTES, readIndexedOrthogonalPlane } from './orthogonalCache'
 import { DEFAULT_PIXEL_BUDGET, DEFAULT_TEXTURE_DIMENSION, intensityRange, planSampling } from './volumeBudget'
 
 type Header = nifti.NIFTI1 | nifti.NIFTI2
@@ -14,6 +16,7 @@ const rawPixelTypes: Record<number, typeof Uint8Array | typeof Int8Array | typeo
   256: Int8Array, 512: Uint16Array, 768: Uint32Array,
 }
 const inspections = new Map<string, Promise<Awaited<ReturnType<typeof readFile>>>>()
+const remoteOrthogonalReaders = new Map<string, Promise<NiftiReader>>()
 const cancelledRequests = new Set<number>()
 let currentRequest = -1
 let networkController: AbortController | undefined
@@ -42,9 +45,21 @@ function inspectFile(descriptor: ReadingFile) {
   return pending
 }
 async function readFile(descriptor: ReadingFile) {
-  const file: NiftiReader = descriptor.streamable && descriptor.url && !descriptor.file
-    ? await openRemoteNifti(descriptor.url, () => networkController?.signal)
-    : await prepareNiftiFile(descriptor, descriptor.cacheKey!, progress => self.postMessage({ progress, cacheKey: descriptor.cacheKey }))
+  const progress = (value: { loaded: number; total?: number }) => self.postMessage({ progress: value, cacheKey: descriptor.cacheKey })
+  const remote = descriptor.streamable && descriptor.url && !descriptor.file ? descriptor.url : undefined
+  const openRemote = () => openRemoteNifti(remote!, () => networkController?.signal)
+  let file: NiftiReader
+  if (descriptor.indexedStaging) {
+    try { file = await prepareIndexedReadingFile(descriptor, descriptor.cacheKey!, progress) }
+    catch (error) {
+      if (!(error instanceof IndexedNiftiUnavailable) || !remote) throw error
+      ensureCurrent()
+      self.postMessage({ remoteFallback: true })
+      file = await openRemote()
+    }
+  } else {
+    file = remote ? await openRemote() : await prepareNiftiFile(descriptor, descriptor.cacheKey!, progress)
+  }
   self.postMessage({ prepared: { cacheKey: descriptor.cacheKey, size: file.plane || file === descriptor.file ? 0 : file.size } })
   const prefix = new Uint8Array(await file.slice(0, 544).arrayBuffer())
   if (prefix.byteLength < 352 || !nifti.isNIFTI(prefix.buffer)) throw new Error('文件不是有效的 NIfTI 影像')
@@ -78,7 +93,21 @@ async function readFile(descriptor: ReadingFile) {
     const dot = [0, 1, 2].reduce((sum, i) => sum + direction[a * 3 + i] * direction[b * 3 + i], 0)
     if (Math.abs(dot) > 0.001) throw new Error('影像含剪切空间矩阵，请先重采样为正交体数据')
   }
-  return { key: descriptor.cacheKey!, file, header, dimensions, volumeCount, voxelCount, bytesPerVoxel, origin, spacing, direction: direction as ReadingVolume['direction'] }
+  return { key: descriptor.cacheKey!, scope: descriptor.cacheScope, indexedStaging: descriptor.indexedStaging && !file.plane && file !== descriptor.file, remote,
+    file, header, dimensions, volumeCount, voxelCount, bytesPerVoxel, origin, spacing, direction: direction as ReadingVolume['direction'] }
+}
+
+async function serverOrthogonalReader(key: string, url: string) {
+  let pending = remoteOrthogonalReaders.get(key)
+  if (!pending) {
+    self.postMessage({ remoteFallback: true })
+    pending = openRemoteNifti(url, () => networkController?.signal).catch(error => {
+      remoteOrthogonalReaders.delete(key)
+      throw error
+    })
+    remoteOrthogonalReaders.set(key, pending)
+  }
+  return pending
 }
 
 function pixelType(header: Header): PixelConstructor {
@@ -105,7 +134,7 @@ function readValue(view: DataView, offset: number, header: Header) {
   }
 }
 
-async function decodeSelection(info: Awaited<ReturnType<typeof inspectFile>>, options: ReadingLoadOptions, forcedStrides?: Vec3, maskBytes = 0): Promise<ReadingVolume> {
+async function decodeSelection(info: Awaited<ReturnType<typeof inspectFile>>, options: ReadingLoadOptions, forcedStrides?: Vec3, maskBytes = 0): Promise<Omit<ReadingVolume, 'min' | 'max' | 'windowLow' | 'windowHigh'>> {
   ensureCurrent()
   const { file, header, dimensions: originalDimensions, spacing, origin, direction, volumeCount, voxelCount, bytesPerVoxel } = info
   const mode = options.mode ?? 'volume'
@@ -149,12 +178,26 @@ async function decodeSelection(info: Awaited<ReturnType<typeof inspectFile>>, op
   // three copies in MPR; orthogonal planes use the bounded disk-backed brick cache.
   const nativeSteps = [1, 1, 1]
   axes.forEach((axis, i) => { nativeSteps[axis] = strides[i] })
-  const remotePlane = mode === 'slice' && !!file.plane
-  const indexed = mode === 'slice' && file.plane
-    ? { bytes: await file.plane(sliceAxis, sliceIndex, frameIndex, nativeSteps), size: 0 }
-    : mode === 'slice' && sliceAxis !== 2 && strides.every(value => value === 1) && count * bytesPerVoxel <= Math.min(options.maxPixelBytes ?? DEFAULT_PIXEL_BUDGET, 16 * 1024 * 1024)
-    ? await readNiftiOrthogonalPlane(info.key, { file: file as File, offset: header.vox_offset, dimensions: originalDimensions, bytesPerVoxel, frameIndex }, sliceAxis, sliceIndex,
-      size => self.postMessage({ indexed: { cacheKey: info.key, size } })) : undefined
+  let remotePlane = mode === 'slice' && !!file.plane
+  let indexed: { bytes: ArrayBuffer; size: number } | undefined
+  if (mode === 'slice' && file.plane) {
+    indexed = { bytes: await file.plane(sliceAxis, sliceIndex, frameIndex, nativeSteps), size: 0 }
+  } else if (mode === 'slice' && sliceAxis !== 2 && strides.every(value => value === 1) && count * bytesPerVoxel <= Math.min(options.maxPixelBytes ?? DEFAULT_PIXEL_BUDGET, 16 * 1024 * 1024)) {
+    const frame = { file, offset: header.vox_offset, dimensions: originalDimensions, bytesPerVoxel, frameIndex }
+    if (info.indexedStaging) {
+      if (voxelCount * bytesPerVoxel <= MAX_INDEXED_ORTHOGONAL_FRAME_BYTES) {
+        indexed = await readIndexedOrthogonalPlane(info.key, frame, sliceAxis, sliceIndex, info.scope)
+      }
+    } else {
+      indexed = await readNiftiOrthogonalPlane(info.key, frame, sliceAxis, sliceIndex, size => self.postMessage({ indexed: { cacheKey: info.key, size } }))
+    }
+  }
+  // Large orthogonal brick stores and wide random reads can exhaust the renderer.
+  if (!indexed && mode === 'slice' && sliceAxis !== 2 && info.indexedStaging && info.remote) {
+    const reader = await serverOrthogonalReader(info.key, info.remote)
+    indexed = { bytes: await reader.plane!(sliceAxis, sliceIndex, frameIndex, nativeSteps), size: 0 }
+    remotePlane = true
+  }
   if (indexed) self.postMessage({ indexed: { cacheKey: info.key, size: indexed.size } })
   ensureCurrent()
   if (indexed) {
@@ -269,7 +312,7 @@ async function decodeSelection(info: Awaited<ReturnType<typeof inspectFile>>, op
     reason: mode === 'slice' ? '低带宽只读预览，原始清晰度正在加载' : '三维表面采样预览；切片显示保留原始像素',
   } : undefined
   return { dimensions, originalDimensions, spacing: planeSpacing.map((value, axis) => value * strides[axis]) as Vec3, origin: displayOrigin, direction: planeDirection,
-    pixels, mode, frameIndex, sliceIndex: mode === 'slice' ? sliceIndex : undefined, sliceAxis: mode === 'slice' ? sliceAxis : undefined, preview, volumeCount, spatialVerified: (info.header.qform_code > 0 || info.header.sform_code > 0) && [1,2,3].includes(info.header.xyzt_units & 7), ...intensityRange(pixels) }
+    pixels, mode, frameIndex, sliceIndex: mode === 'slice' ? sliceIndex : undefined, sliceAxis: mode === 'slice' ? sliceAxis : undefined, preview, volumeCount, spatialVerified: (info.header.qform_code > 0 || info.header.sform_code > 0) && [1,2,3].includes(info.header.xyzt_units & 7) }
 }
 
 async function decode(request: VolumeRequest, options: ReadingLoadOptions) {
@@ -277,6 +320,7 @@ async function decode(request: VolumeRequest, options: ReadingLoadOptions) {
     ensureCurrent()
     const hasPatientLabels = request.masks.some(mask => !mask.id && ['wg', 'pz', 'tz'].includes(mask.zone))
     const result = await decodeSelection(info, options, undefined, request.masks.length + (hasPatientLabels ? 1 : 0))
+    const range = intensityRange(result.pixels)
     let labels: Uint8Array | undefined
     const maskLayers: { id: string; pixels: Uint8Array }[] = []
     if (request.masks.length) {
@@ -295,8 +339,10 @@ async function decode(request: VolumeRequest, options: ReadingLoadOptions) {
         const mask = maskInfo === info && result.frameIndex === 0 ? result : await decodeSelection(maskInfo, { ...options, mode: result.mode, sliceIndex: result.sliceIndex, frameIndex: 0, nativeSliceIfPreview: false }, result.preview?.strides ?? [1, 1, 1])
         const pixels = new Uint8Array(result.pixels.length)
         const patientZone = !descriptor.id && ['wg', 'pz', 'tz'].includes(zone)
-        for (let index = 0; index < pixels.length; index++) if (patientZone ? mask.pixels[index] > 0 : mask.pixels[index] !== 0) {
-          pixels[index] = 1
+        // Overlays are binary, so they need no display-window percentile pass.
+        for (let index = 0; index < pixels.length; index++) {
+          const value = mask.pixels[index]
+          if ((patientZone ? value > 0 : value !== 0) && Number.isFinite(value)) pixels[index] = 1
         }
         return { descriptor, pixels }
       }
@@ -312,7 +358,7 @@ async function decode(request: VolumeRequest, options: ReadingLoadOptions) {
         maskLayers.push({ id: descriptor.id || zone, pixels })
       }
     }
-    return { ...result, labels, maskLayers: maskLayers.length ? maskLayers : undefined }
+    return { ...result, ...range, labels, maskLayers: maskLayers.length ? maskLayers : undefined }
 }
 type Job = { id: number; request: VolumeRequest; options: ReadingLoadOptions }
 const queue: Job[] = []
@@ -334,7 +380,7 @@ async function drain() {
       self.postMessage({ id: job.id, volume }, { transfer })
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') self.postMessage({ id: job.id, cancelled: true })
-      else self.postMessage({ id: job.id, error: error instanceof Error ? error.message : '影像解码失败' })
+      else self.postMessage({ id: job.id, error: error instanceof Error ? error.message : '影像解码失败', indexedUnavailable: error instanceof IndexedNiftiUnavailable })
     } finally { cancelledRequests.delete(job.id) }
   }
   currentRequest = -1; running = false

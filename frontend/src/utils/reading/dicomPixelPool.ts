@@ -1,4 +1,5 @@
 import type { DicomPixelRequest, DicomPixelResponse, DicomPixels } from './dicomPixelTypes'
+import { randomId } from '../randomId'
 
 type Task = { file: File; frame: number; syntax: string; signal: AbortSignal; resolve: (result: DicomPixels) => void; reject: (error: unknown) => void; abort: () => void; done: boolean }
 type Slot = { worker: Worker; source?: File; current?: Task; id?: number }
@@ -28,7 +29,7 @@ function pump() {
     const task = queue.shift()!
     if (task.done || task.signal.aborted) continue
     slot.current = task; slot.id = ++nextId
-    if (!sourceIds.has(task.file)) sourceIds.set(task.file, crypto.randomUUID())
+    if (!sourceIds.has(task.file)) sourceIds.set(task.file, randomId())
     const request: DicomPixelRequest = { id: slot.id, source: sourceIds.get(task.file)!, frame: task.frame, syntax: task.syntax,
       file: slot.source === task.file ? undefined : task.file }
     slot.source = task.file

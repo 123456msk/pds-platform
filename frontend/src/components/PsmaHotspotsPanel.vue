@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ArrowRight, MoreFilled } from '@element-plus/icons-vue'
 import { useRoute } from 'vue-router'
+import { ApiError } from '../api/client'
 import { hotspotsApi, type HotspotResult } from '../api/hotspots'
 import type { AnalysisJob } from '../api/workflow'
 import { recordEditingState } from '../utils/recordEditing'
@@ -35,7 +36,10 @@ const targetsRunning = computed(() => result.value?.targets_status === 'running'
 const editable = computed(() => !recordEditingState.readonly.value && !!result.value?.can_generate)
 const canGenerate = computed(() => editable.value && !running.value && !busy.value && !targetsBusy.value)
 const imageRevision = computed(() => ready.value ? result.value?.revision : undefined)
-const source = computed(() => ({ examinationId: props.examinationId, revision: imageRevision.value, legacy: () => result.value }))
+const source = computed(() => ({
+  examinationId: props.examinationId, revision: imageRevision.value, legacy: () => result.value,
+  initialTarget: () => targets.value.find(target => target.id === route.query.target),
+}))
 const originalReading = computed(() => {
   const mri = props.originalSeries?.t2w, pet = props.originalSeries?.pet
   return { path: route.path.replace(/\/analysis\/?$/, '/reading'), query: {
@@ -43,8 +47,8 @@ const originalReading = computed(() => {
     ...(mri && pet ? { seriesIds: `${mri},${pet}`, source: `series-${mri}`, layout: 'compare' } : {}),
   } }
 })
-const { metadata, preparing, preparationStage, preparedBytes, frame, requestedSlice, busy: imageBusy, error: imageError, errorStatus, setSlice, retry,
-  petFrame, requestedPetSlice, petBusy, petError, setPetSlice, retryPet } = usePsmaRegion(
+const { metadata, preparingVolumes, volumesReady, frame, requestedSlice, busy: imageBusy, error: imageError, errorStatus, setSlice, retry,
+  petFrame, requestedPetSlice, petBusy, petError, setPetSlice, retryPet, rangeLoading, rangeError, requestFullRange } = usePsmaRegion(
   () => source.value, () => readerOpen.value,
 )
 
@@ -87,12 +91,21 @@ async function load() {
 async function generate(force = false) {
   if (!canGenerate.value || !result.value?.alignment_job_id) return
   const current = context, eid = props.examinationId, job = result.value.alignment_job_id
+  const previousRevision = result.value.revision
   busy.value = true; error.value = ''; clearPoll(); ++loadGeneration
   try {
     const value = await hotspotsApi.generate(eid, job, force)
     if (disposed || current !== context) return
     accept(value); poll(); void ensureTargets()
-  } catch (e) { if (!disposed && current === context) error.value = (e as Error).message }
+  } catch (e) {
+    if (disposed || current !== context) return
+    if (e instanceof ApiError && e.status === 0) {
+      // The connection can drop after the server has accepted the job.
+      await load()
+      if (disposed || current !== context || running.value || result.value?.revision !== previousRevision) return
+    }
+    error.value = (e as Error).message
+  }
   finally { if (!disposed && current === context) busy.value = false }
 }
 function ensureTargets() {
@@ -141,7 +154,8 @@ onBeforeUnmount(() => {
     <div class="psma-summary">
       <div>
         <h2>PSMA 摄取与靶点</h2>
-        <p v-if="ready">查看完整 MRI、PET 及前列腺内的摄取热力图<span v-if="targetsReady"> · {{ targets.length }} 个靶点</span></p>
+        <p v-if="busy" role="status">正在提交热力图任务…</p>
+        <p v-else-if="ready">查看完整 MRI、PET 及前列腺内的摄取热力图<span v-if="targetsReady"> · {{ targets.length }} 个靶点</span></p>
         <p v-else-if="running" role="status">{{ result?.stage || '正在生成热力图' }}</p>
         <p v-else-if="result?.status === 'stale'">对齐或前列腺轮廓已更新，请重新生成。</p>
         <p v-else-if="legacy">当前结果为旧版热点，请生成连续热力图。</p>
@@ -178,17 +192,18 @@ onBeforeUnmount(() => {
     <PsmaRegionViewer
       v-if="readerOpen && source.revision"
       :key="source.revision"
-      :preparing="preparing"
-      :preparation-stage="preparationStage"
-      :prepared-bytes="preparedBytes"
       :initial-target="String(route.query.target || '')"
       :metadata="metadata"
+      :preparing-volumes="preparingVolumes"
+      :volumes-ready="volumesReady"
       :frame="frame"
       :slice="requestedSlice"
       :pet-frame="petFrame"
       :pet-slice="requestedPetSlice"
       :pet-loading="petBusy"
       :pet-error="petError"
+      :range-loading="rangeLoading"
+      :range-error="rangeError"
       :targets="targets"
       :loading="imageBusy"
       :error="imageError"
@@ -201,6 +216,7 @@ onBeforeUnmount(() => {
       @pet-slice="setPetSlice"
       @retry="retryReader"
       @retry-pet="retryPet"
+      @full-range="requestFullRange"
       @retry-targets="requestTargets"
       @back="readerOpen = false"
     />

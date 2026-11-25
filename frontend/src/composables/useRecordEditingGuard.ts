@@ -12,8 +12,15 @@ export function useRecordEditingGuard() {
     const path = (event as CustomEvent<unknown>).detail
     if (typeof path === 'string' && detailResource(path)) void router.push(path).catch(() => undefined)
   }
+  function restore(event: PageTransitionEvent) {
+    if (event.persisted && recordEditingState.status.value === 'lost') window.location.reload()
+  }
   window.addEventListener(OPEN_DETAIL_EVENT, navigate)
-  onBeforeUnmount(() => { stop(); window.removeEventListener(OPEN_DETAIL_EVENT, navigate); activateRecordEditing(null) })
+  window.addEventListener('pageshow', restore)
+  onBeforeUnmount(() => {
+    stop(); window.removeEventListener(OPEN_DETAIL_EVENT, navigate); window.removeEventListener('pageshow', restore)
+    activateRecordEditing(null)
+  })
   return {
     ...recordEditingState,
     focusOwner: focusRecordEditingOwner,

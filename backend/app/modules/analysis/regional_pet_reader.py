@@ -2,6 +2,7 @@
 from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from threading import RLock
 
@@ -20,6 +21,15 @@ MAX_CACHE_ENTRIES = 8
 IMAGE_ERRORS = (HTTPException, nib.filebasedimages.ImageFileError, OSError, RuntimeError, TypeError, ValueError)
 
 
+@contextmanager
+def _open_verified_volume(path, revision):
+    with reading_volume(revision):
+        raw = raw_path(path, revision)
+        yield nib.load(str(raw), mmap=True)
+    if version(path) != revision:
+        raise ValueError('Native image changed while reading its pixels')
+
+
 @dataclass(slots=True)
 class NativeVolume:
     path: Path
@@ -29,16 +39,8 @@ class NativeVolume:
     spacing: list[float]
     anatomical_axes: dict | None
 
-    @contextmanager
-    def open(self):
-        with reading_volume(self.revision):
-            path = raw_path(self.path, self.revision)
-            yield nib.load(str(path), mmap=True)
-        if version(self.path) != self.revision:
-            raise ValueError('Native image changed while reading its pixels')
-
     def plane(self, index):
-        with self.open() as image:
+        with _open_verified_volume(self.path, self.revision) as image:
             loc = (slice(None), slice(None), index)
             if image.ndim == 4:
                 loc = (*loc, 0)
@@ -81,6 +83,14 @@ class RegionalVolume:
             mask, pet, support = (np.pad(plane, padding) for plane in (mask, pet, support))
         return b''.join((pixels, pet.tobytes(), mask.tobytes(), support.tobytes()))
 
+    def pet_full_range(self):
+        source = self.native_pet
+        if source is None:
+            return None
+        key = (source.path, source.revision)
+        with _range_locks[hash(key) % len(_range_locks)]:
+            return list(_native_pet_range(*key))
+
     def pet_plane(self, index, contour=False):
         if self.native_pet is None or not 0 <= index < self.native_pet.shape[2]:
             return None
@@ -101,6 +111,7 @@ class RegionalVolume:
 _cache: OrderedDict[tuple, RegionalVolume] = OrderedDict()
 _cache_lock = RLock()
 _load_locks = [RLock() for _ in range(16)]
+_range_locks = [RLock() for _ in range(16)]
 
 
 def _range(minimum, maximum):
@@ -148,8 +159,21 @@ def _native_pet_info(source, matrix, mri_affine, mri_shape, mri_slice):
         mri_center = [(mri_shape[0] - 1) / 2, (mri_shape[1] - 1) / 2, mri_slice, 1]
         default_slice = int(np.clip(round(float(link[2] @ mri_center)), 0, depth - 1))
 
+    return {
+        'width': width, 'height': height, 'spacing': source.spacing[:2],
+        'slices': list(range(depth)), 'default_slice': default_slice,
+        'affine_lps': source.affine.tolist() if source.affine is not None else None,
+        'anatomical_axes': source.anatomical_axes,
+        'mri_to_pet_index': link.tolist() if link is not None else None, 'content_revision': source.revision,
+    }
+
+
+@lru_cache(maxsize=MAX_CACHE_ENTRIES * 2)
+def _native_pet_range(path, revision):
+    """Scan only when exact full-volume PET extrema are needed."""
     low, high = np.inf, -np.inf
-    with source.open() as image:
+    with _open_verified_volume(path, revision) as image:
+        depth = image.shape[2]
         for first in range(0, depth, 16):
             loc = (slice(None), slice(None), slice(first, first + 16))
             if image.ndim == 4:
@@ -161,13 +185,7 @@ def _native_pet_info(source, matrix, mri_affine, mri_shape, mri_slice):
                 high = max(high, np.max(pixels, where=finite, initial=-np.inf))
             else:
                 low, high = min(low, pixels.min()), max(high, pixels.max())
-    return {
-        'width': width, 'height': height, 'spacing': source.spacing[:2],
-        'slices': list(range(depth)), 'default_slice': default_slice, 'range': _range(low, high),
-        'affine_lps': source.affine.tolist() if source.affine is not None else None,
-        'anatomical_axes': source.anatomical_axes,
-        'mri_to_pet_index': link.tolist() if link is not None else None, 'content_revision': source.revision,
-    }
+    return tuple(_range(low, high))
 
 
 def _exact_overlay_offset(source, saved_affine, saved_shape):

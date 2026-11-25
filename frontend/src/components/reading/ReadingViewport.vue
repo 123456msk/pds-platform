@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, ref, shallowRef, watch } from 'vue'
-import type { ReadingSource } from '../../api/reading'
+import type { ProstateSliceRange, ReadingSource } from '../../api/reading'
 import type { ReadingPreview, ReadingProbe, VoxelChange } from '../../utils/reading/types'
 import type { ReadingCrosshair } from '../../utils/reading/readingViewState'
 import { anatomicalAxes, sourceGeometry, type AnatomicalAxes } from '../../utils/reading/spatialNavigation'
-const props=defineProps<{source:ReadingSource|null;layout:'axial'|'mpr';tool:'navigate'|'pan'|'zoom'|'window'|'brush'|'erase'|'mask-move';zone:1|2|3;brushSize:number;opacity:number;visibleZones:string[];selectedMaskId?:string;visibleMaskIds?:string[];maskColors?:Record<string,string>;showGrid?:boolean;colorMap?:'grayscale'|'pet-hot';sliceAxis?:0|1|2;active?:boolean}>()
+const props=defineProps<{source:ReadingSource|null;prostateRange?:ProstateSliceRange|null;layout:'axial'|'mpr';tool:'navigate'|'pan'|'zoom'|'window'|'brush'|'erase'|'mask-move';zone:1|2|3;brushSize:number;opacity:number;visibleZones:string[];selectedMaskId?:string;visibleMaskIds?:string[];maskColors?:Record<string,string>;showGrid?:boolean;colorMap?:'grayscale'|'pet-hot';sliceAxis?:0|1|2;active?:boolean}>()
 type Ready={slices:number;index:number;min:number;max:number;volumeCount:number;frameIndex:number;windowCenter:number;windowWidth:number;planeTitle:string;preview?:ReadingPreview;editableAvailable:boolean;mode:'volume'|'slice'}
 type Display={windowCenter:number;windowWidth:number;planeTitle:string}
 const emit=defineEmits<{ready:[value:Ready];display:[value:Display];position:[index:number];changed:[dirty:boolean];error:[message:string];notice:[message:string];loading:[busy:boolean];probe:[value:ReadingProbe];active:[value:{id:'axial'|'coronal'|'sagittal'|'surface';axis?:0|1|2}]}>()

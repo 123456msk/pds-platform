@@ -4,14 +4,18 @@ import { readingApi, type ReadingSource } from '../api/reading'
 import { analysisAxis } from '../utils/analysisRanges'
 import type { ReadingProbe } from '../utils/reading/types'
 import { originalDicomSlice } from '../utils/reading/probeMetadata'
+import { useProstateRange } from '../utils/reading/prostateRange'
+import DwiFrameControl from './reading/DwiFrameControl.vue'
 
 const props = defineProps<{ examinationId: number; jobId: number }>()
 const Viewport = defineAsyncComponent(() => import('./reading/ReadingViewport.vue'))
 const viewport = ref<InstanceType<typeof Viewport>>()
 const sources = ref<ReadingSource[]>([]), kind = ref(''), index = ref(1), total = ref(1)
 const opacity = ref(.4), zones = ref(['wg', 'pz', 'tz']), error = ref(''), loading = ref(false), ready = ref(false)
+const frameIndex = ref<number>(), imageBusy = ref(false)
 const labels: Record<string, string> = { t2w: 'T2WI', dwi: 'DWI', adc: 'ADC', ct: 'CT', pet: 'PET', other: '其他影像' }
 const source = computed(() => sources.value.find(item => item.kind === kind.value) || null)
+const prostateRange = useProstateRange(() => source.value, () => ready.value)
 const probe = ref<ReadingProbe | null>(null)
 const originalSlice = computed(() => originalDicomSlice(source.value, probe.value))
 const visibleMasks = computed(() => source.value?.masks.filter(mask => zones.value.includes(mask.zone)).map(mask => mask.id || mask.zone) || [])
@@ -29,15 +33,15 @@ watch(() => [props.examinationId, props.jobId], async () => {
   finally { if (token === version) loading.value = false }
 }, { immediate: true })
 watch(source, current => {
-  ready.value = false; error.value = ''; index.value = 1; probe.value = null
+  ready.value = false; error.value = ''; index.value = 1; frameIndex.value = undefined; probe.value = null
   total.value = analysisAxis(current?.image.geometry)?.count || current?.image.shape[2] || 1
 })
 function position(native: number) {
   const axis = analysisAxis(source.value?.image.geometry)
   index.value = axis?.reverse ? axis.count - native : native + 1
 }
-function loaded(value: { index: number; slices: number }) {
-  total.value = value.slices; position(value.index); error.value = ''; ready.value = true
+function loaded(value: { index: number; slices: number; frameIndex: number }) {
+  total.value = value.slices; position(value.index); frameIndex.value = value.frameIndex; error.value = ''; ready.value = true
 }
 function jump(value: number | undefined) {
   if (!ready.value || value === undefined || !Number.isInteger(value) || value < 1 || value > total.value) return
@@ -51,11 +55,12 @@ onBeforeUnmount(() => { version++ })
   <div class="result-viewer">
     <div class="controls">
       <ElRadioGroup v-model="kind"><ElRadioButton v-for="view in sources" :key="view.id" :value="view.kind">{{ labels[view.kind] }}</ElRadioButton></ElRadioGroup>
+      <DwiFrameControl :source="source" :frame-index="frameIndex" :disabled="!ready || imageBusy" @select="viewport?.setFrame($event)" />
       <ElCheckboxGroup v-model="zones"><ElCheckbox value="wg">完整前列腺</ElCheckbox><ElCheckbox value="pz">外周带</ElCheckbox><ElCheckbox value="tz">移行带</ElCheckbox></ElCheckboxGroup>
     </div>
     <ElAlert v-if="error" :title="error" type="error" :closable="false" />
     <div class="canvas" v-loading="loading">
-      <Viewport v-if="source" ref="viewport" :source="source" layout="axial" tool="navigate" :zone="1" :brush-size="5" :opacity="opacity" :visible-zones="zones" :visible-mask-ids="visibleMasks" :show-grid="false" :color-map="source.kind === 'pet' ? 'pet-hot' : 'grayscale'" @ready="loaded" @position="position" @probe="probe = $event" @error="error = $event; ready = false" />
+      <Viewport v-if="source" ref="viewport" :source="source" :prostate-range="prostateRange" layout="axial" tool="navigate" :zone="1" :brush-size="5" :opacity="opacity" :visible-zones="zones" :visible-mask-ids="visibleMasks" :show-grid="false" :color-map="source.kind === 'pet' ? 'pet-hot' : 'grayscale'" @ready="loaded" @position="position" @probe="probe = $event" @loading="imageBusy = $event" @error="error = $event; ready = false" />
     </div>
     <div class="sliders">
       <div class="slice-number"><label>从头到脚层序</label><ElInputNumber v-if="ready" :model-value="index" :min="1" :max="total" :controls="false" @update:model-value="jump" /><span v-else>—</span><span>/ {{ total }}</span><span v-if="originalSlice">原始层号 {{ originalSlice.instance }}</span></div>

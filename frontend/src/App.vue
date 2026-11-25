@@ -5,6 +5,7 @@ import { useAuthStore } from './stores/auth'
 import { useReadingSessionStore } from './stores/readingSession'
 import { request } from './api/client'
 import { createSessionActivity } from './utils/sessionActivity'
+import { maintainReadingCache, setReadingCacheExamination } from './utils/reading/loadVolume'
 
 const auth = useAuthStore()
 const readingSession = useReadingSessionStore()
@@ -12,6 +13,12 @@ const router = useRouter()
 let activitySession: ReturnType<typeof createSessionActivity> | undefined
 let timer = 0
 let lastIdentityCheck = 0
+watch(() => {
+  const route = router.currentRoute.value
+  return route.params.examinationId ?? route.query.examinationId
+}, examination => {
+  setReadingCacheExamination(typeof examination === 'string' ? examination : undefined)
+}, { immediate: true })
 
 function expire(event?: Event) {
   if (!auth.user) return
@@ -20,7 +27,7 @@ function expire(event?: Event) {
   void router.replace({ name: 'login', query: { reason } })
 }
 function syncTabs(event: StorageEvent) {
-  if (event.key === 'pds:auth-change' && event.newValue) { auth.clear(); window.location.reload() }
+  if (event.key === 'pds:auth-change' && event.newValue) void auth.clear().finally(() => window.location.reload())
 }
 watch(() => [auth.user?.id, auth.sessionExpiresAt, auth.idleMinutes], () => {
   activitySession?.stop(); activitySession = undefined; window.clearInterval(timer); lastIdentityCheck = 0
@@ -35,6 +42,7 @@ function warnLocalEdits(event: BeforeUnloadEvent) {
   if (auth.user && readingSession.unexported.size) { event.preventDefault(); event.returnValue = '' }
 }
 async function check() {
+  if (document.visibilityState === 'visible') maintainReadingCache()
   if (!auth.user || !activitySession) return
   if (Date.now() - activitySession.sync() > auth.idleMinutes * 60000) { expire(); return }
   void activitySession.maybeHeartbeat()
@@ -47,6 +55,7 @@ async function check() {
 }
 onMounted(() => {
   void auth.loadConfig()
+  maintainReadingCache()
   window.addEventListener('pds:session-expired', expire)
   window.addEventListener('storage', syncTabs)
   window.addEventListener('pointerdown', activity, { passive: true })

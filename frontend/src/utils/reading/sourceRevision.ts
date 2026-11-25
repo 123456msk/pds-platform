@@ -12,7 +12,8 @@ const stale = reactive(new Set<string>())
 /** Geometry and bytes both identify a volume; equal dimensions alone are insufficient. */
 export function imageRevision(image: ReadingImage): string {
   const geometry = image.geometry
-  return JSON.stringify([image.content_id || image.url, image.shape, image.spacing,
+  const originalVersion = image.url?.includes('/model-input?') ? image.url : undefined
+  return JSON.stringify([image.content_id || image.url, originalVersion, image.shape, image.spacing,
     geometry?.grid_id, geometry?.affine_lps, geometry?.spatial_verified, geometry?.contract_version, geometry?.canonical_orientation])
 }
 

@@ -5,6 +5,13 @@ import fs from 'node:fs/promises'
 import vm from 'node:vm'
 import ts from 'typescript'
 
+const contextCode = await fs.readFile(new URL('../src/utils/reading/readingContext.ts', import.meta.url), 'utf8')
+const routing = vm.createContext({ exports: {} })
+vm.runInContext(ts.transpileModule(contextCode, {
+  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+}).outputText, routing)
+const { usesServerPlanes } = routing.exports
+
 const component = await fs.readFile(new URL('../src/components/reading/CpuSliceViewport.vue', import.meta.url), 'utf8')
 const script = component.match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1]
 const ast = ts.createSourceFile('viewport.ts', script, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
@@ -35,13 +42,13 @@ function harness(remote = true) {
   let timerId = 0
   const source = { id: 'synthetic', editable: true, image: remote ? { streamable: true, url: '/api/test.nii' } : { file: {} }, masks: [] }
   const context = vm.createContext({
-    AbortController, DOMException, Error, computed,
+    AbortController, DOMException, Error, computed, usesServerPlanes,
     props: { source, sliceAxis: 2, tool: 'brush' }, volume: ref(null), busy: ref(false),
     message: ref(''), currentFrame: ref(0), sliceIndex: ref(0), windowCenter: ref(0), windowWidth: ref(1),
     fileState: ref({ revision: ref(0), busy: ref(false) }), generic: ref(false), maskId: ref('legacy'),
     geometry: ref({ title: 'axial' }), controller: null, session: null, generation: 0, sliceTimer: 0,
     loadingSelection: null, requestedSlice: ref(0), reversed: ref(false), requestedFrame: 0, usedDicomDecoder: false,
-    sliceCache: new Map(), MAX_SLICE_CACHE_BYTES: 32 * 1024 * 1024,
+    sliceCache: new Map(), dwiWindows: new Map(), MAX_SLICE_CACHE_BYTES: 32 * 1024 * 1024,
     lastSourceId: source.id, zoom: 1, pan: [0, 0], loadedFileRevision: 0, rasterDirty: false,
     LEGACY_MASK_ID: 'legacy', draftValues: [],
     nativeToDisplay: (index, count, reversed) => reversed ? count - 1 - index : index,
@@ -52,7 +59,7 @@ function harness(remote = true) {
     window: { clearTimeout(id) { timers.delete(id) }, setTimeout(callback) { const id = ++timerId; timers.set(id, callback); return id } },
   })
   context.getMaskDraft = () => ({ history: { valuesForPlane: () => context.draftValues } })
-  context.session = { load(options, signal, progress) { return new Promise((resolve, reject) => calls.push({ options, signal, progress, resolve, reject })) } }
+  context.session = { readsRemotePlanes: remote, load(options, signal, progress) { return new Promise((resolve, reject) => calls.push({ options, signal, progress, resolve, reject })) } }
   vm.runInContext(code, context)
   return { context, calls, events, timers,
     run: text => vm.runInContext(text, context),
@@ -79,6 +86,26 @@ for (const remote of [false, true]) {
   assert.equal(h.context.sliceCache.size, 1)
   await h.run('loadDisplay(0, 2)')
   assert.equal(h.calls.length, 1, 'returning to a decoded slice uses the cache')
+}
+
+// Original CT and PET use the staged reader for both entry points.
+// Other remote originals keep reading by server plane.
+{
+  const original = { stage: 'original', editable: false, image: { streamable: true, url: '/api/model-input?v=one' } }
+  for (const kind of ['t2w', 'dwi', 'adc', 'other']) assert.ok(usesServerPlanes({ ...original, kind }))
+  for (const kind of ['ct', 'pet']) assert.equal(usesServerPlanes({ ...original, kind }), false)
+  assert.equal(usesServerPlanes({ ...original, editable: true }), false)
+  for (const stage of ['segmentation', 'alignment', 'prediction']) {
+    assert.equal(usesServerPlanes({ ...original, stage }), false)
+  }
+  assert.equal(usesServerPlanes({ ...original, image: { ...original.image, file: {} } }), false)
+  assert.equal(usesServerPlanes({ ...original, image: { ...original.image, streamable: false } }), false)
+  const h = harness()
+  h.context.props.source = { ...h.context.props.source, ...original, kind: 't2w' }
+  const task = h.run('loadDisplay(0, 1, true)')
+  assert.equal(h.context.message.value, '正在加载所选切片…')
+  h.calls[0].resolve(slice(1))
+  await task
 }
 
 // An initial failure presents no image and never enables editing.
@@ -116,6 +143,27 @@ for (const remote of [false, true]) {
   assert.equal(h.context.busy.value, false)
 }
 
+// Fast local input must keep presenting planes while skipping queued work.
+// Only the latest pending position is read after the current plane finishes.
+{
+  const h = harness(false)
+  h.context.volume.value = slice(0)
+  h.run('setSlice(1); setSlice(2); setSlice(3)')
+  assert.equal(h.timers.size, 0)
+  assert.deepEqual(h.calls.map(call => call.options.sliceIndex), [1])
+  assert.equal(h.calls[0].signal.aborted, false)
+  h.calls[0].resolve(slice(1)); await tick()
+  assert.equal(h.context.volume.value.sliceIndex, 1)
+  assert.deepEqual(h.calls.map(call => call.options.sliceIndex), [1, 3])
+  h.run('setSlice(4)')
+  h.calls[1].resolve(slice(3)); await tick()
+  assert.equal(h.context.volume.value.sliceIndex, 3)
+  assert.deepEqual(h.calls.map(call => call.options.sliceIndex), [1, 3, 4])
+  h.calls[2].resolve(slice(4)); await tick()
+  assert.equal(h.context.volume.value.sliceIndex, 4)
+  assert.equal(h.context.busy.value, false)
+}
+
 // A native range control advances from its requested thumb position while a previous
 // frame is decoding. Incoming pixels must never move that thumb backwards.
 for (const reversed of [false, true]) {
@@ -139,6 +187,26 @@ for (const reversed of [false, true]) {
   }
   assert.equal(h.context.requestedSlice.value, reversed ? 299 : 339)
   assert.equal(h.context.sliceIndex.value, reversed ? 299 : 339)
+}
+
+// A DWI group has its own intensity distribution and keeps the same anatomy.
+{
+  const h = harness()
+  h.context.props.source.kind = 'dwi'
+  const start = h.run('loadDisplay(0, 2, true)')
+  h.calls[0].resolve(slice(2)); await start
+  h.context.windowCenter.value = 72
+  h.context.windowWidth.value = 24
+  h.context.requestedFrame = 1
+  const highB = h.run('loadDisplay(1, 2)')
+  h.calls[1].resolve({ ...slice(2, false, 1), windowLow: 3, windowHigh: 15 }); await highB
+  assert.equal(h.context.sliceIndex.value, 2)
+  assert.equal(h.context.windowCenter.value, 9)
+  assert.equal(h.context.windowWidth.value, 12)
+  h.context.requestedFrame = 0
+  await h.run('loadDisplay(0, 2)')
+  assert.equal(h.context.windowCenter.value, 72)
+  assert.equal(h.context.windowWidth.value, 24)
 }
 
 // Returning to an already displayed native slice cancels a pending request
@@ -174,13 +242,15 @@ for (const axis of [0, 1, 2]) {
 
 const mpr = await fs.readFile(new URL('../src/components/reading/SoftwareMprViewport.vue', import.meta.url), 'utf8')
 const mprAst = ts.createSourceFile('mpr.ts', mpr.match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1], ts.ScriptTarget.Latest, true)
-const mprFunctions = new Set(['onReady', 'presentWhenReady', 'onLoading', 'onSurfaceSettled', 'onProgress', 'onError'])
+const mprFunctions = new Set(['onReady', 'setFrame', 'onLoading'])
 const mprCode = ts.transpileModule(mprAst.statements.filter(node => ts.isFunctionDeclaration(node) && mprFunctions.has(node.name.text))
   .map(node => node.getText(mprAst)).join('\n'), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
 const events = []
 const windows = []
+const switches = []
 const mprContext = vm.createContext({ presented: ref(false), primary: undefined, syncing: false,
-  planes: [null, { setWindow: (...value) => windows.push(value) }, null],
+  props: { source: null }, dwiFrame: undefined, dwiPlaneFrames: [],
+  planes: [null, { setWindow: (...value) => windows.push(value), setFrame: value => switches.push(value) }, null],
   emit: (...event) => events.push(event), data: { windowCenter: 50, windowWidth: 100 } })
 vm.runInContext(mprCode, mprContext)
 const mprAction = action => vm.runInContext(action, mprContext)
@@ -191,4 +261,11 @@ mprAction('onReady(data,1);onLoading(false,1)')
 assert.deepEqual(windows, [[50, 100]])
 assert.equal(events.length, 3, 'other planes and the surface do not gate primary interaction')
 assert.doesNotMatch(mpr, /is-preparing|presentWhenReady/)
-console.log('PASS: independent MPR presentation, native cache, stale response rejection, and sampled geometry.')
+
+mprContext.props.source = { kind: 'dwi' }
+mprAction('setFrame(1);onReady({...data,frameIndex:0},1)')
+assert.deepEqual(switches, [1, 1], 'late orthogonal pane loads the active DWI group')
+assert.deepEqual(windows, [[50, 100]], 'a superseded DWI frame does not inherit the new window')
+mprAction('onReady({windowCenter:9,windowWidth:12,frameIndex:1},0);onReady({...data,frameIndex:1},1)')
+assert.deepEqual(windows, [[50, 100], [9, 12]])
+console.log('PASS: native cache, continuous local scrolling, remote stale response rejection, sampled geometry, and independent MPR/DWI presentation.')

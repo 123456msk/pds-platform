@@ -1,12 +1,11 @@
 <script setup lang="ts">
-import { computed, ref, watch, watchEffect } from 'vue'
+import { computed, ref, watch } from 'vue'
 import type { RouteLocationRaw } from 'vue-router'
 import type { HeatmapTarget } from '../api/hotspots'
 import { toNativePetIndex, type PsmaPetFrame, type PsmaRegionFrame, type PsmaRegionMetadata } from '../api/psmaRegion'
 import { psmaLpsPosition, psmaPlaneOrientation, psmaSliceLabel, resolvePsmaFrames } from '../utils/reading/psmaPresentation'
 import { PET_HEAT_COLORS } from '../utils/reading/colorMaps'
 import PsmaSlicePanel from './PsmaSlicePanel.vue'
-import PsmaLoadingPanel from './PsmaLoadingPanel.vue'
 
 const props = defineProps<{
   metadata?: PsmaRegionMetadata | null
@@ -15,11 +14,12 @@ const props = defineProps<{
   petFrame?: PsmaPetFrame | null
   petSlice?: number | null
   petLoading?: boolean
+  preparingVolumes?: boolean
+  volumesReady?: boolean
   petError?: string
   targets: HeatmapTarget[]
-  preparing?: boolean
-  preparationStage?: 'metadata' | 'images' | 'slices'
-  preparedBytes?: number
+  rangeLoading?: boolean
+  rangeError?: string
   initialTarget?: string
   loading?: boolean
   error?: string
@@ -34,6 +34,7 @@ const emit = defineEmits<{
   petSlice: [value: number]
   retry: []
   retryPet: []
+  fullRange: []
   back: []
   retryTargets: []
 }>()
@@ -50,7 +51,6 @@ const showHeatmap = ref(true)
 const showContour = ref(true)
 const showTargets = ref(true)
 const followMri = ref(true)
-const initialPairSettled = ref(false)
 const opacity = ref(50)
 const rangeMode = ref<'enhanced' | 'full'>('enhanced')
 const palette = [[32, 16, 60], [94, 46, 120], [165, 73, 122], [236, 130, 72], [255, 233, 148]]
@@ -65,15 +65,24 @@ const hasPetTransform = computed(() => !!nativePet.value?.mri_to_pet_index)
 const hasMriOverlay = computed(() => !!props.metadata?.mri_overlay_available)
 const mriSlices = computed(() => props.metadata?.slices ?? [])
 const petSlices = computed(() => nativePet.value?.slices ?? (mappedPetOnly.value ? mriSlices.value : []))
-const fullRange = computed(() => nativePet.value?.range ?? props.metadata?.pet_full_range)
+const fullRange = computed(() => nativePet.value ? nativePet.value.range : props.metadata?.pet_full_range)
 const enhancedRange = computed(() => hasMriOverlay.value && !props.metadata?.empty_signal ? props.metadata?.pet_range : undefined)
-const activeRange = computed(() => rangeMode.value === 'full' ? fullRange.value : enhancedRange.value ?? fullRange.value)
+const activeRange = computed(() => {
+  const fallback = props.petFrame?.window ?? props.metadata?.pet_full_range
+  return rangeMode.value === 'full' ? fullRange.value ?? enhancedRange.value ?? fallback
+    : enhancedRange.value ?? fullRange.value ?? fallback
+})
+const needsFullRange = computed(() => !!nativePet.value && !fullRange.value)
+function selectRange(mode: 'enhanced' | 'full') {
+  rangeMode.value = mode
+  if (mode === 'full' && needsFullRange.value) emit('fullRange')
+}
 const mriAspect = computed(() => frameAspect(props.metadata))
 const petAspect = computed(() => frameAspect(nativePet.value ?? (mappedPetOnly.value ? props.metadata : undefined)))
 const mriOrientation = computed(() => psmaPlaneOrientation(props.metadata?.mri_affine_lps))
 const petOrientation = computed(() => mappedPetOnly.value ? mriOrientation.value : psmaPlaneOrientation(nativePet.value?.affine_lps))
-const lowerClipped = computed(() => !originalPet.value && rangeMode.value === 'enhanced' && activeRange.value && fullRange.value && activeRange.value[0] > fullRange.value[0])
-const upperClipped = computed(() => !originalPet.value && rangeMode.value === 'enhanced' && activeRange.value && fullRange.value && activeRange.value[1] < fullRange.value[1])
+const lowerClipped = computed(() => !originalPet.value && rangeMode.value === 'enhanced' && activeRange.value && (!fullRange.value || activeRange.value[0] > fullRange.value[0]))
+const upperClipped = computed(() => !originalPet.value && rangeMode.value === 'enhanced' && activeRange.value && (!fullRange.value || activeRange.value[1] < fullRange.value[1]))
 const visibleTargets = computed(() => props.targets.filter(target => target.included !== false))
 const selectedTarget = computed(() => visibleTargets.value.find(target => target.id === selectedId.value))
 const currentMriPoint = computed(() => props.slice != null ? mriIndexAt(props.slice, selectedTarget.value) : undefined)
@@ -81,19 +90,24 @@ const mappedPetPoint = computed(() => currentMriPoint.value && nativePet.value
   ? toNativePetIndex(nativePet.value, currentMriPoint.value) : undefined)
 const outsideLinkedRange = computed(() => hasPetTransform.value && followMri.value && props.slice != null
   && linkedPetSlice(props.slice, selectedTarget.value) === undefined)
-const latest = computed(() => resolvePsmaFrames(
+const currentFrames = computed(() => resolvePsmaFrames(
   { frame: props.frame, slice: props.slice, failed: !!props.error },
   { frame: props.petFrame, slice: props.petSlice, failed: !!props.petError },
-  !!nativePet.value && (!initialPairSettled.value || (hasPetTransform.value && followMri.value && !outsideLinkedRange.value)),
 ))
-const displayed = computed<ReturnType<typeof resolvePsmaFrames<PsmaRegionFrame, PsmaPetFrame>>>((previous) => {
-  if (!props.metadata || props.error || props.petError || !previous) return latest.value
-  return {mri: latest.value.mri ?? previous.mri, pet: latest.value.pet ?? previous.pet, waiting: latest.value.waiting}
+const displayed = computed<typeof currentFrames.value>(previous => {
+  const current = currentFrames.value
+  if (!props.volumesReady || !props.metadata || !previous) return current
+  // Keep the last canvas in place while the next local plane is read.
+  return {
+    mri: current.mri ?? (props.loading && !props.error ? previous.mri : undefined),
+    pet: current.pet ?? (props.petLoading && !props.petError ? previous.pet : undefined),
+  }
 })
+const loadingText = computed(() => props.preparingVolumes ? '正在准备整套影像…' : '正在加载切片…')
 const displayedPet = computed(() => mappedPetOnly.value ? displayed.value.mri : displayed.value.pet)
 // Both images use one transfer function. The MRI keeps the mapped PET values.
 const displayRange = computed(() => originalPet.value
-  ? displayed.value.pet?.window ?? nativePet.value?.range
+  ? props.petFrame?.window ?? nativePet.value?.range ?? activeRange.value
   : activeRange.value)
 const mriCrosshair = computed(() => {
   const meta = props.metadata, point = currentMriPoint.value
@@ -248,16 +262,6 @@ function setFollowMri(value: boolean) {
 watch(visibleTargets, targets => {
   if (selectedId.value && !targets.some(target => target.id === selectedId.value)) selectedId.value = ''
 })
-watchEffect(() => {
-  if (!nativePet.value) {
-    initialPairSettled.value = false
-    return
-  }
-  const mriSettled = props.error || (props.frame && props.frame.slice === props.slice)
-  const petSettled = props.petError || (props.petFrame && props.petFrame.slice === props.petSlice)
-  if (mriSettled && petSettled) initialPairSettled.value = true
-})
-
 function canvasPixels(canvas: HTMLCanvasElement, width: number, height: number, transparent = false) {
   if (canvas.width !== width) canvas.width = width
   if (canvas.height !== height) canvas.height = height
@@ -374,21 +378,25 @@ watch([petCanvas, displayedPet, nativePet, () => props.metadata, displayRange, o
       <div class="layer-tools" aria-label="阅片叠加设置">
         <ElRadioGroup v-model="localView" size="small" aria-label="视野"><ElRadioButton :value="false">完整视野</ElRadioButton><ElRadioButton :value="true" :disabled="!metadata?.mri_bounds && !nativePet?.bounds">前列腺局部</ElRadioButton></ElRadioGroup>
         <ElRadioGroup v-model="originalPet" size="small" aria-label="PET 显示"><ElRadioButton :value="false">摄取伪彩</ElRadioButton><ElRadioButton :value="true" :disabled="!nativePet">原始 PET</ElRadioButton></ElRadioGroup>
-        <ElCheckbox v-model="showHeatmap" :disabled="!hasMriOverlay">摄取热力图</ElCheckbox>
-        <label class="opacity-control">
-          <span>不透明度 {{ opacity }}%</span>
-          <input v-model.number="opacity" type="range" min="0" max="100" :disabled="!hasMriOverlay || !showHeatmap" aria-label="热力图不透明度">
-        </label>
-        <ElCheckbox v-model="showContour" :disabled="!hasMriOverlay && !nativePet?.bounds">前列腺轮廓</ElCheckbox>
         <ElCheckbox v-model="showTargets">靶点标记</ElCheckbox>
-        <ElCheckbox v-if="hasPetTransform" :model-value="followMri" @update:model-value="setFollowMri(Boolean($event))">PET 随 MRI 切层</ElCheckbox>
+        <ElPopover placement="bottom-end" trigger="click" :width="220">
+          <template #reference><ElButton size="small">叠加设置</ElButton></template>
+          <div class="overlay-settings">
+            <ElCheckbox v-model="showHeatmap" :disabled="!hasMriOverlay">摄取热力图</ElCheckbox>
+            <label class="opacity-control">
+              <span>不透明度 {{ opacity }}%</span>
+              <input v-model.number="opacity" type="range" min="0" max="100" :disabled="!hasMriOverlay || !showHeatmap" aria-label="热力图不透明度">
+            </label>
+            <ElCheckbox v-model="showContour" :disabled="!hasMriOverlay && !nativePet?.bounds">前列腺轮廓</ElCheckbox>
+            <ElCheckbox v-if="hasPetTransform" :model-value="followMri" @update:model-value="setFollowMri(Boolean($event))">PET 随 MRI 切层</ElCheckbox>
+          </div>
+        </ElPopover>
       </div>
     </header>
 
-    <PsmaLoadingPanel v-if="preparing" :bytes="preparedBytes" :stage="preparationStage" />
-    <div v-else class="region-planes">
+    <div class="region-planes">
       <PsmaSlicePanel title="MRI · T2WI" :description="metadata ? (localView && metadata.mri_bounds ? '前列腺局部' : metadata.mri_full_fov ? '完整原始序列' : '已保存的 MRI 区域') : ''" :slices="mriSlices" :slice="slice"
-        :displayed-slice="displayed.mri?.slice" :bounds="metadata?.mri_bounds" :local="localView" :width="metadata?.width" :height="metadata?.height" :aspect="mriAspect" :loading="!metadata?.local_volumes && (loading || (displayed.waiting && !error))" :error="error"
+        :displayed-slice="displayed.mri?.slice" :bounds="metadata?.mri_bounds" :local="localView" :width="metadata?.width" :height="metadata?.height" :aspect="mriAspect" :loading="loading" :loading-text="loadingText" :error="error"
         :markers="mriMarkers" :selected-id="selectedId" :orientation="mriOrientation" :crosshair="mriCrosshair"
         @slice="selectMriSlice" @retry="emit('retry')" @image-point="selectMriPoint">
         <canvas ref="mriCanvas" aria-hidden="true" />
@@ -397,23 +405,25 @@ watch([petCanvas, displayedPet, nativePet, () => props.metadata, displayRange, o
       </PsmaSlicePanel>
       <PsmaSlicePanel title="PSMA PET" :description="nativePet ? (localView && nativePet.bounds ? '前列腺局部' : '完整原始序列') : mappedPetOnly ? 'MRI 空间的区域映射' : ''"
         :slices="petSlices" :slice="mappedPetOnly ? slice : petSlice" :displayed-slice="displayedPet?.slice"
-        :bounds="nativePet?.bounds" :local="localView" :width="nativePet?.width" :height="nativePet?.height" :aspect="petAspect" :loading="metadata?.local_volumes ? false : nativePet ? (petLoading || (displayed.waiting && !petError)) : (mappedPetOnly ? loading : (!metadata && loading))" :error="petError"
+        :bounds="nativePet?.bounds" :local="localView" :width="nativePet?.width" :height="nativePet?.height" :aspect="petAspect" :loading="nativePet ? petLoading : (mappedPetOnly || !metadata) && loading" :loading-text="loadingText" :error="mappedPetOnly ? error : petError"
         :unavailable="metadata && !nativePet && !mappedPetOnly ? '原始 PET 序列当前不可读取' : undefined"
         :markers="petMarkers" :selected-id="selectedId" :orientation="petOrientation" :crosshair="petCrosshair"
-        @slice="selectPetSlice" @retry="emit('retryPet')">
+        @slice="selectPetSlice" @retry="mappedPetOnly ? emit('retry') : emit('retryPet')">
         <canvas ref="petCanvas" aria-hidden="true" />
         <canvas v-show="showContour && nativePet?.bounds" ref="petContour" aria-hidden="true" />
       </PsmaSlicePanel>
     </div>
 
-    <div v-if="displayRange && (nativePet || enhancedRange || mappedPetOnly)" class="legend">
+    <div v-if="displayRange && (displayed.mri || displayedPet) && (nativePet || enhancedRange || mappedPetOnly)" class="legend">
       <div class="legend-label">
         <div class="legend-title"><strong>PET 摄取强度</strong><small>{{ metadata?.intensity_label || '源 PET 摄取值' }}</small></div>
-        <div v-if="enhancedRange && !originalPet" class="range-modes" role="group" aria-label="PET 色阶范围">
-          <button type="button" :aria-pressed="rangeMode === 'enhanced'" @click="rangeMode = 'enhanced'">增强对比</button>
-          <button type="button" :aria-pressed="rangeMode === 'full'" @click="rangeMode = 'full'">{{ nativePet?.inferred_range || mappedPetOnly ? '区域范围' : '完整范围' }}</button>
+        <div v-if="(enhancedRange || nativePet) && !originalPet" class="range-modes" role="group" aria-label="PET 色阶范围">
+          <button type="button" :aria-pressed="rangeMode === 'enhanced'" @click="selectRange('enhanced')">{{ enhancedRange ? '增强对比' : '切片窗宽' }}</button>
+          <button type="button" :aria-pressed="rangeMode === 'full' && !needsFullRange" :disabled="rangeLoading" @click="selectRange('full')">{{ nativePet?.inferred_range || !nativePet ? '区域范围' : '完整范围' }}</button>
         </div>
       </div>
+      <p v-if="rangeMode === 'full' && !originalPet && rangeLoading" class="reader-notice" role="status">正在读取完整摄取范围…</p>
+      <p v-else-if="rangeMode === 'full' && !originalPet && rangeError" class="reader-notice" role="alert">{{ rangeError }}</p>
       <div class="color-scale" :style="{ background: ramp }" />
       <div class="legend-ticks">
         <span>{{ lowerClipped ? '≤ ' : '' }}{{ formatValue(displayRange[0]) }}</span>
@@ -467,7 +477,8 @@ watch([petCanvas, displayedPet, nativePet, () => props.metadata, displayRange, o
 .region-toolbar, .layer-tools, .legend-label { flex-wrap: wrap; }
 .region-toolbar { margin-bottom: 12px; }
 .toolbar-title h3, .targets-heading h4 { margin: 0; font-size: 16px; font-weight: 600; }
-.layer-tools .el-checkbox { margin: 0; }
+.layer-tools .el-checkbox, .overlay-settings .el-checkbox { margin: 0; }
+.overlay-settings { display: grid; gap: 4px; }
 .opacity-control { display: flex; align-items: center; gap: 5px; color: #465d77; }
 .opacity-control input { width: 70px; margin: 0; accent-color: #245d94; }
 .region-planes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 12px; }

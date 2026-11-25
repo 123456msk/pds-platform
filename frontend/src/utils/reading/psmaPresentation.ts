@@ -12,13 +12,14 @@ export function psmaSliceLabel(slices: readonly number[], slice?: number | null)
 }
 
 export function resolvePsmaFrames<Mri extends SliceFrame, Pet extends SliceFrame>(
-  mri: SliceRequest<Mri>, pet: SliceRequest<Pet>, linked: boolean,
+  mri: SliceRequest<Mri>, pet: SliceRequest<Pet>,
 ) {
-  const currentMri = mri.frame?.slice === mri.slice ? mri.frame : undefined
-  const currentPet = pet.frame?.slice === pet.slice ? pet.frame : undefined
-  const waiting = linked && ((!currentMri && !mri.failed) || (!currentPet && !pet.failed))
-  return { mri: waiting ? undefined : currentMri, pet: waiting ? undefined : currentPet, waiting }
+  return {
+    mri: !mri.failed && mri.frame?.slice === mri.slice ? mri.frame : undefined,
+    pet: !pet.failed && pet.frame?.slice === pet.slice ? pet.frame : undefined,
+  }
 }
+
 import { anatomicalAxes } from './anatomicalAxes'
 
 

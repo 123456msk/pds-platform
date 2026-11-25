@@ -4,20 +4,30 @@
       @contextmenu.prevent @pointerdown="pointerDown" @pointermove="pointerMove" @pointerup="pointerUp"
       @pointercancel="pointerCancel" @lostpointercapture="pointerCancel" @pointerleave="pointerLeave" @wheel.prevent="wheel" />
     <template v-if="volume && geometry">
-      <div class="plane-title"><span class="plane-name">{{ geometry.title }}</span><input class="plane-position" type="range" min="0" :max="volume.originalDimensions[sliceAxis] - 1" :value="requestedDisplaySlice" :aria-label="`${geometry.title}位置`" :aria-valuetext="`目标切片 ${requestedDisplaySlice + 1}`" @input="setDisplaySlice(Number(($event.target as HTMLInputElement).value))" /><span class="position-value">{{ positionText }}</span><button v-if="canMaximize" type="button" class="maximize-window" :aria-label="maximized ? '还原四窗口' : '放大当前窗口'" :title="maximized ? '还原四窗口' : '放大当前窗口'" @click="emit('toggleMaximize')">{{ maximized ? '⊡' : '⛶' }}</button></div>
+      <div class="plane-title">
+        <span class="plane-name">{{ geometry.title }}</span>
+        <div class="plane-position-track">
+          <input class="plane-position" type="range" min="0" :max="volume.originalDimensions[sliceAxis] - 1" :value="requestedDisplaySlice" :aria-label="`${geometry.title}位置`" :aria-valuetext="targetSliceLabel" @input="setDisplaySlice(Number(($event.target as HTMLInputElement).value))" />
+          <div v-if="prostateRangeDisplay?.style" class="prostate-range-track" aria-hidden="true"><i :style="prostateRangeDisplay.style" /></div>
+        </div>
+        <span v-if="showProstateRangeSlot" class="prostate-range-label" :title="prostateRangeDisplay?.title">{{ prostateRangeDisplay?.label }}</span>
+        <span class="position-value" :title="positionText">{{ positionText }}</span>
+        <button v-if="canMaximize" type="button" class="maximize-window" :aria-label="maximized ? '还原四窗口' : '放大当前窗口'" :title="maximized ? '还原四窗口' : '放大当前窗口'" @click="emit('toggleMaximize')">{{ maximized ? '⊡' : '⛶' }}</button>
+      </div>
       <span class="direction direction-top">{{ geometry.top }}</span><span class="direction direction-bottom">{{ geometry.bottom }}</span>
       <span class="direction direction-left">{{ geometry.left }}</span><span class="direction direction-right">{{ geometry.right }}</span>
     </template>
     <div v-if="!volume" class="canvas-message"><span v-if="busy" class="loading-ring" />{{ message }}</div>
-    <div v-else-if="busy" class="slice-quality" role="status">正在加载所选切片…</div>
+    <div v-else-if="busy && readsRemotePlanes()" class="slice-quality" role="status">正在加载所选切片…</div>
     <div v-else-if="volume.preview" class="slice-quality" role="status">只读影像预览</div>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
-import type { ReadingSource } from '../../api/reading'
-import { remoteViewKey, createStagedReadingSession, type ReadingSession } from '../../utils/reading/loadVolume'
+import type { ProstateSliceRange, ReadingSource } from '../../api/reading'
+import { remoteViewKey, createReadingSession, createStagedReadingSession, type ReadingSession } from '../../utils/reading/loadVolume'
+import { usesServerPlanes } from '../../utils/reading/readingContext'
 import { rasterizeSlice, sliceGeometry } from '../../utils/reading/cpuSliceRenderer'
 import { getMaskDraft, LEGACY_MASK_ID, markSourceMasksSaved, sourceMaskChanges, sourceMaskDirty } from '../../utils/reading/maskDrafts'
 import { applyExternalEdits } from '../../utils/reading/externalMasks'
@@ -30,6 +40,7 @@ import { headToFootAxis, headToFootSlice, sliceHeadToFootAxis } from '../../util
 
 const props = withDefaults(defineProps<{
   source: ReadingSource | null
+  prostateRange?: ProstateSliceRange | null
   layout: 'axial' | 'mpr'
   tool: 'navigate' | 'pan' | 'zoom' | 'window' | 'brush' | 'erase' | 'mask-move'
   zone: 1 | 2 | 3
@@ -84,8 +95,37 @@ const requestedDisplaySlice = computed(() => nativeToDisplay(requestedSlice.valu
 const positionText = computed(() => physicalPosition.value ? `${physicalPosition.value.positionLabel}: ${physicalPosition.value.positionMm.toFixed(3)} mm` : `IJK: ${sliceIndex.value}`)
 const headToFootOrder = computed(() => props.orientationVerified && volume.value
   ? props.source?.image.geometry ? headToFootAxis(props.source.image.geometry) : sliceHeadToFootAxis(volume.value, props.sliceAxis) : undefined)
+// Reserve the label before the separate prostate-range request finishes.
+const showProstateRangeSlot = computed(() => {
+  const source = props.source
+  return Boolean(source?.examination_id && source.job_id && headToFootOrder.value?.axis === props.sliceAxis
+    && (source.stage === 'segmentation' || source.stage === 'alignment') && source.masks.some(mask => mask.zone === 'wg'))
+})
+const prostateRangeDisplay = computed(() => {
+  const extent = props.prostateRange, order = headToFootOrder.value
+  const count = volume.value?.originalDimensions[props.sliceAxis]
+  if (!extent || !order || count !== order.count || extent.count !== count || extent.axis !== order.axis || extent.axis !== props.sliceAxis) return null
+  if (!extent.range) return { label: '前列腺掩膜为空', title: '保存的全腺掩膜没有非空层面' }
+  const { start, end } = extent.range
+  if (start > end) return null
+  const first = headToFootSlice(start, order), last = headToFootSlice(end, order)
+  if (!first || !last) return null
+  const from = Math.min(first.index, last.index), to = Math.max(first.index, last.index)
+  const label = `前列腺范围 · 第 ${from === to ? from : `${from}–${to}`} 层`
+  const left = nativeToDisplay(reversed.value ? end : start, count, reversed.value)
+  return {
+    label,
+    title: `${label}（已保存掩膜，从头到脚）`,
+    style: { left: `${100 * left / count}%`, width: `${100 * (end - start + 1) / count}%` },
+  }
+})
+const targetSliceLabel = computed(() => {
+  const ordinal = props.sliceAxis === headToFootOrder.value?.axis && headToFootSlice(requestedSlice.value, headToFootOrder.value)
+  return ordinal ? `目标切片第 ${ordinal.index} 层（从头到脚）` : `目标切片 ${requestedDisplaySlice.value + 1}`
+})
 const windowCenter = ref(0), windowWidth = ref(1)
 let session: ReadingSession | null = null, controller: AbortController | null = null
+const readsRemotePlanes = () => session?.readsRemotePlanes === true
 let mounted = false, generation = 0, renderRequest = 0, sliceTimer = 0
 let probeRequest = 0, hoverPoint: [number, number] | null = null
 let usedDicomDecoder = false, currentSourceIsDicom = false
@@ -100,6 +140,7 @@ let zoom = 1, pan: [number, number] = [0, 0]
 let dragging: { pointerId: number; x: number; y: number; mode: typeof props.tool; start?: [number,number]; history?: ReturnType<typeof getMaskDraft>['history'] } | null = null
 let previewSession:ReadingSession|null=null,previewData:ReadingVolume|null=null,previewLoading=false,previewQueued=false,previewVersion=0,loadedFileRevision=0,previewSessionKey=''
 const sliceCache = new Map<string, ReadingVolume>()
+const dwiWindows = new Map<number, { center: number; width: number }>()
 const MAX_SLICE_CACHE_BYTES = 32 * 1024 * 1024
 
 function publishProbe() {
@@ -256,7 +297,7 @@ async function loadDisplay(frame = 0, slice?: number, initial = false) {
   const currentController = controller, currentSession = session, source = props.source
   loadingSelection = { frame, slice }
   busy.value = true; emit('loading', true)
-  message.value = initial ? '正在准备本地切片索引…' : '正在加载所选切片…'
+  message.value = initial && !usesServerPlanes(source) ? '正在准备本地影像…' : '正在加载所选切片…'
   pointerCancel()
   try {
     usedDicomDecoder ||= Boolean(source.image.dicomFiles?.length)
@@ -272,9 +313,15 @@ async function loadDisplay(frame = 0, slice?: number, initial = false) {
     applyExternalEdits(source, data)
     applyDrafts(data)
     if (!volume.value || initial) {
+      if (source.kind === 'dwi') dwiWindows.clear()
       const saved = getSliceViewState(lastSourceId, props.sliceAxis)
       windowCenter.value = saved?.center ?? (data.windowLow + data.windowHigh) / 2; windowWidth.value = saved?.width ?? Math.max(1, data.windowHigh - data.windowLow)
       zoom = saved?.zoom ?? 1; pan = saved?.pan ? [...saved.pan] : [0, 0]
+    } else if (source.kind === 'dwi' && data.frameIndex !== currentFrame.value) {
+      dwiWindows.set(currentFrame.value, { center: windowCenter.value, width: windowWidth.value })
+      const saved = dwiWindows.get(data.frameIndex)
+      windowCenter.value = saved?.center ?? (data.windowLow + data.windowHigh) / 2
+      windowWidth.value = saved?.width ?? Math.max(1, data.windowHigh - data.windowLow)
     }
     volume.value = data; currentFrame.value = data.frameIndex; sliceIndex.value = data.sliceIndex ?? 0; loadedFileRevision = fileState.value?.revision.value ?? 0
     if (initial) {
@@ -321,7 +368,8 @@ async function loadSource() {
   if (!props.source) { busy.value = false; emit('loading', false); message.value = '请选择影像序列'; return }
   try {
     const saved = getSliceViewState(lastSourceId, props.sliceAxis), size = props.source.image.shape[props.sliceAxis]
-    session = createStagedReadingSession(maskWorkingSource(props.source))
+    const input = maskWorkingSource(props.source)
+    session = usesServerPlanes(props.source) ? createReadingSession(input) : createStagedReadingSession(input)
     await loadDisplay(saved?.frame ?? 0, crosshair.value?.[props.sliceAxis] ?? saved?.index ?? (size > 0 ? Math.floor(size / 2) : undefined), true)
   }
   catch (error) { busy.value = false; emit('loading', false); message.value = error instanceof Error ? error.message : '影像加载失败'; emit('error', message.value) }
@@ -340,13 +388,17 @@ function updateCrosshairAxis(index: number) {
 function getCrosshair(): ReadingCrosshair | null { return crosshair.value ? [...crosshair.value] : null }
 function setCrosshair(point: ReadingCrosshair) { if (props.source && volume.value) { ensureReadingCrosshair(props.source.id, volume.value.originalDimensions); setReadingCrosshair(props.source.id, point) } }
 function scheduleSelection() {
+  if (!session) return
+  const remote = session.readsRemotePlanes
   if (busy.value && loadingSelection && (requestedFrame !== loadingSelection.frame || requestedSlice.value !== loadingSelection.slice)) {
-    // Abort the old network response immediately; stale layers never replace the
-    // user's latest selection, even if a server finishes after cancellation.
+    // Finish a local plane while the user scrolls, then read the latest target.
+    // Cancel old network requests and superseded diffusion/time frames.
+    if (!remote && requestedFrame === loadingSelection.frame) return
     controller?.abort(); generation++; loadingSelection = null; busy.value = false; emit('loading', false)
   }
   if (busy.value || sliceTimer) return
   if (requestedFrame === currentFrame.value && requestedSlice.value === sliceIndex.value) return
+  if (!remote) { void loadDisplay(requestedFrame, requestedSlice.value); return }
   sliceTimer = window.setTimeout(() => { sliceTimer = 0; if (!busy.value && (requestedFrame !== currentFrame.value || requestedSlice.value !== sliceIndex.value)) void loadDisplay(requestedFrame, requestedSlice.value) }, 16)
 }
 function scrollSlice(delta: number) { setSlice(requestedSlice.value + delta * (reversed.value ? -1 : 1)) }
@@ -517,9 +569,14 @@ function rememberViewState() {
 }
 watch(() => props.source, () => { if (mounted) void loadSource() })
 watch(() => [props.opacity, props.colorMap, ...props.visibleZones, ...(props.visibleMaskIds ?? []), JSON.stringify(props.maskColors)], () => requestRender(true))
-watch(crosshair, point => {
+watch(crosshair, (point, previous) => {
   if (!point || !volume.value || props.source?.id !== lastSourceId) return
-  requestedSlice.value = point[props.sliceAxis]; scheduleSelection(); requestRender()
+  requestedSlice.value = point[props.sliceAxis]; scheduleSelection()
+  // The drawn slice publishes its probe when it is ready. Normal-axis changes
+  // alone leave the probe on the displayed image unchanged while loading.
+  if (!point.some((coordinate, axis) => axis !== props.sliceAxis && coordinate !== previous?.[axis])) return
+  if (props.showGrid) requestRender()
+  else requestProbe()
 })
 watch(() => draft.value?.revision.value, () => { if (volume.value) { if((fileState.value?.revision.value??0)===loadedFileRevision){applyDrafts(volume.value);requestRender(true)}emit('changed', props.source ? sourceMaskDirty(props.source.id) : false) } })
 watch(()=>fileState.value?.revision.value,()=>{if(mounted)reloadMaskFiles();emit('changed',props.source?sourceMaskDirty(props.source.id):false)})
@@ -560,7 +617,30 @@ defineExpose({ setSlice, scrollSlice, getCrosshair, setCrosshair, setWindow, res
 .viewport-surface { display:block;position:absolute;top:28px;left:0;width:100%;height:calc(100% - 28px);touch-action:none;outline:none; }
 .plane-title, .direction { text-shadow:0 1px 2px #000,1px 0 2px #000; }
 .plane-title { position:absolute;top:0;left:0;right:0;height:28px;display:flex;align-items:center;gap:8px;padding:0 8px;background:#302027;color:#b7727d;font-weight:600;font-size:11px; }
-.plane-name{white-space:nowrap;flex-shrink:0}.plane-position{flex:1;min-width:24px;height:4px;margin:0;accent-color:#d86974;cursor:pointer}.position-value{white-space:nowrap;font-variant-numeric:tabular-nums;font-weight:400;color:#c2b2b5}
+.plane-name{white-space:nowrap;flex-shrink:0}.plane-position-track{position:relative;display:flex;align-items:center;flex:1;min-width:24px;height:100%}.plane-position{display:block;width:100%;min-width:0;height:4px;margin:0;accent-color:#d86974;cursor:pointer}
+.position-value {
+  flex: 0 0 min(16ch, 30%);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: right;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  font-weight: 400;
+  color: #c2b2b5;
+}
+.prostate-range-track{position:absolute;inset:auto 5px 4px;height:3px;pointer-events:none}
+.prostate-range-track i{position:absolute;height:100%;min-width:2px;border-radius:2px;background:#62d5c5}
+.prostate-range-label {
+  flex: 0 1 min(14em, 42%);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #8ce3d6;
+  font-variant-numeric: tabular-nums;
+  font-weight: 400;
+}
 .maximize-window{pointer-events:auto;flex-shrink:0;width:24px;height:22px;border:1px solid #ffffff3a;border-radius:3px;color:inherit;background:#0002;font-size:16px;line-height:1;cursor:pointer}.maximize-window:hover{background:#ffffff20}
 .direction { pointer-events: none; position: absolute; color: #7fa4c5; font: 11px monospace; }
 .direction-top { left:50%;top:36px }.direction-bottom { left:50%;bottom:8px }

@@ -1,5 +1,7 @@
+import { ApiError } from '../../api/client'
 import type { PsmaPetFrame, PsmaRegionFrame, PsmaRegionMetadata } from '../../api/psmaRegion'
-import { createStagedReadingSession } from './loadVolume'
+import { createStagedReadingSession, type ReadingSession } from './loadVolume'
+import { supportsIndexedNiftiCache } from './niftiCache'
 import type { ReadingPixels } from './types'
 
 /** Place a verified same-axes crop onto its original grid, preserving native voxel indices. */
@@ -11,19 +13,41 @@ function embed<T extends Uint8Array | Float64Array>(out: T, width: number, value
   return out
 }
 
-export async function stagePsmaVolumes(eid: number, meta: PsmaRegionMetadata, signal: AbortSignal, progress: (bytes: number) => void) {
-  const loaded = new Map<string, number>()
-  const sources = Object.fromEntries(Object.entries(meta.local_volumes!).map(([role, content_id]) => {
-    const url = `/api/examinations/${eid}/hotspots/regional/volumes/${role}?revision=${encodeURIComponent(meta.revision)}`
-    return [role, createStagedReadingSession({ image: { url, content_id }, masks: [] }, { cacheDecoded: false })]
-  }))
-  const dispose = () => Object.values(sources).forEach(session => session.dispose({ finishStaging: false }))
+export async function supportsPsmaStaging() {
+  if (supportsIndexedNiftiCache()) return true
+  if (typeof navigator.storage?.getDirectory !== 'function' || typeof DecompressionStream !== 'function'
+    || typeof crypto.subtle?.digest !== 'function') return false
+  try { await navigator.storage.getDirectory(); return true }
+  catch { return false }
+}
+
+function requiredRoles(meta: PsmaRegionMetadata) {
+  const roles = ['mri']
+  if (meta.mri_overlay_available) roles.push('mapped', 'mask', 'support')
+  if (meta.pet_full_fov && meta.native_pet) {
+    roles.push('pet')
+    if (meta.native_pet.mask_offset) roles.push('pet-mask')
+  }
+  return roles
+}
+
+export function hasLocalPsmaVolumes(meta: PsmaRegionMetadata) {
+  return (!meta.mri_overlay_available || !!meta.overlay_shape)
+    && requiredRoles(meta).every(role => !!meta.local_volumes?.[role])
+}
+
+export async function stagePsmaVolumes(eid: number, meta: PsmaRegionMetadata, signal: AbortSignal) {
+  const versions = meta.local_volumes!
+  const roles = requiredRoles(meta)
+  const sources = new Map<string, ReadingSession>()
+  const keepStaging = supportsIndexedNiftiCache()
+  const dispose = () => {
+    for (const session of sources.values()) session.dispose({ finishStaging: keepStaging })
+    sources.clear()
+  }
   async function plane(role: string, slice: number, abort: AbortSignal) {
-    const result = await sources[role].load({ mode: 'slice', sliceAxis: 2, sliceIndex: slice, frameIndex: 0,
-      maxTextureDimension: 16384, maxPixelBytes: 512 * 1024 * 1024 }, abort, value => {
-      loaded.set(role, value.loaded)
-      progress([...loaded.values()].reduce((sum, n) => sum + n, 0))
-    })
+    const result = await sources.get(role)!.load({ mode: 'slice', sliceAxis: 2, sliceIndex: slice, frameIndex: 0,
+      maxTextureDimension: 16384, maxPixelBytes: 512 * 1024 * 1024 }, abort)
     if (result.preview || result.sliceIndex !== slice) throw new Error('无法读取原始分辨率切片')
     return result
   }
@@ -31,15 +55,20 @@ export async function stagePsmaVolumes(eid: number, meta: PsmaRegionMetadata, si
   try {
     // Every file has been fully staged by its first native axial read, including
     // cropped masks that do not intersect the initially displayed slice.
+    signal.throwIfAborted()
+    for (const role of roles) {
+      const query = new URLSearchParams({ revision: meta.revision, version: versions[role] })
+      const url = `/api/examinations/${eid}/hotspots/regional/volumes/${role}?${query}`
+      sources.set(role, createStagedReadingSession({ image: { url, content_id: versions[role] }, masks: [] }, { cacheDecoded: false }))
+    }
     let petWindow: [number, number] | undefined
-    const roles = Object.keys(sources)
     const prepare = async (role: string) => {
       const middle = role === 'pet' && meta.native_pet ? Math.floor(meta.native_pet.slices.length / 2) : 0
       const first = await plane(role, middle, signal)
       if (role === 'pet') {
-        const center = (first.windowLow + first.windowHigh) / 2
-        const width = Math.max(1, first.windowHigh - first.windowLow)
-        petWindow = [center - width / 2, center + width / 2]
+        const center = first.windowLow / 2 + first.windowHigh / 2
+        const halfWidth = Math.max(1, first.windowHigh - first.windowLow) / 2
+        petWindow = [center - halfWidth, center + halfWidth]
       }
     }
     // Avoid six simultaneous file writers and decode buffers on complete PET studies.
@@ -70,7 +99,7 @@ export async function stagePsmaVolumes(eid: number, meta: PsmaRegionMetadata, si
         }
         return { slice, mri: doubles(image.pixels), pet, mask, support }
       },
-      async pet(slice: number, abort: AbortSignal): Promise<PsmaPetFrame> {
+      pet: !sources.has('pet') ? undefined : async (slice: number, abort: AbortSignal): Promise<PsmaPetFrame> => {
         const { width, height, mask_shape: shape, mask_offset: offset } = meta.native_pet!
         const z = slice - (offset?.[2] ?? 0)
         const [image, crop] = await Promise.all([plane('pet', slice, abort),
@@ -79,5 +108,11 @@ export async function stagePsmaVolumes(eid: number, meta: PsmaRegionMetadata, si
         return { slice, pixels: doubles(image.pixels), mask, window: petWindow }
       },
     }
-  } catch (error) { dispose(); throw error }
+  } catch (error) {
+    dispose()
+    if (error instanceof Error && error.message === '影像读取失败（409）') {
+      throw new ApiError(409, '影像缓存版本已变化，请重新打开')
+    }
+    throw error
+  }
 }

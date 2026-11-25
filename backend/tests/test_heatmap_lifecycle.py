@@ -46,6 +46,24 @@ class HeatmapLifecycleTests(unittest.TestCase):
         self.assertNotEqual(result['revision'], 'map-r')
         self.assertEqual(result['status'], 'queued')
 
+    def test_expired_generation_can_retry_without_duplicate_submission(self):
+        self.exam.workflow['hotspots'].update(status='running', lease_until=(now()-timedelta(seconds=1)).isoformat())
+        self.assertTrue(api.public_view(self.db, self.exam)['retry_available'])
+        with patch.object(api.run_hotspots, 'apply_async') as queued:
+            first = api.generate_hotspots(1, api.Generate(source_job_id=7), None, self.user, self.db)
+            second = api.generate_hotspots(1, api.Generate(source_job_id=7), None, self.user, self.db)
+        queued.assert_called_once()
+        self.assertEqual(first['revision'], second['revision'])
+        self.assertFalse(second['retry_available'])
+
+    def test_superseded_alignment_marks_saved_map_stale(self):
+        self.job.id = 8
+        value = api.public_view(self.db, self.exam)
+        self.assertEqual(value['status'], 'stale')
+        self.assertEqual(value['source_job_id'], 7)
+        self.assertEqual(value['alignment_job_id'], 8)
+        self.assertTrue(value['can_generate'])
+
     def test_target_enqueue_is_idempotent_and_keeps_map_review(self):
         with patch.object(api.run_targets, 'apply_async') as queued:
             first = api.prepare_targets(1, api.LocateTargets(revision='map-r'), None, self.user, self.db)

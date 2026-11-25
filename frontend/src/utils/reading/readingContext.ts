@@ -1,5 +1,13 @@
 import type { MaskSaveResult, ReadingSource } from '../../api/reading'
 
+export function usesServerPlanes(source: ReadingSource): boolean {
+  const image = source.image
+  // CT and PET are read repeatedly during one session. Stage them once so
+  // scrolling is independent of network latency.
+  return source.stage === 'original' && source.kind !== 'ct' && source.kind !== 'pet'
+    && !source.editable && image.streamable === true && !!image.url && !image.file && !image.dicomFiles?.length
+}
+
 export type ReadingEntryMode = 'local' | 'view' | 'review' | 'history'
 export function readingJobId(value: unknown): number | undefined {
   if (typeof value !== 'string' || !/^[1-9]\d*$/.test(value)) return undefined

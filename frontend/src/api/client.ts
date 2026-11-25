@@ -10,15 +10,17 @@ export const apiSessionGeneration = () => sessionGeneration
 export function setCsrfToken(token: string) { csrfToken = token; sessionGeneration++; if (!token) clearRecordEditingSession() }
 
 export async function request<T>(path: string, options: RequestInit = {}, timeoutMs = 15000): Promise<T> {
-  try { return await withMutationPermission(path, options.method || 'GET', () => performRequest<T>(path, options, timeoutMs)) }
+  try { return await withMutationPermission(path, options.method || 'GET', lock => performRequest<T>(path, options, timeoutMs, lock)) }
   catch (error) {
     if (error instanceof RecordEditingError) throw new ApiError(409, error.message)
     throw error
   }
 }
 
-async function performRequest<T>(path: string, options: RequestInit, timeoutMs: number): Promise<T> {
+async function performRequest<T>(path: string, options: RequestInit, timeoutMs: number, lock?: AbortSignal): Promise<T> {
   const controller = new AbortController()
+  const relatedSignals = [options.signal, lock].filter((signal): signal is AbortSignal => signal != null)
+  const signal = relatedSignals.length ? AbortSignal.any([controller.signal, ...relatedSignals]) : controller.signal
   const timer = window.setTimeout(() => controller.abort(), timeoutMs)
   const requestToken = csrfToken
   const requestGeneration = sessionGeneration
@@ -27,7 +29,7 @@ async function performRequest<T>(path: string, options: RequestInit, timeoutMs: 
     const response = await fetch(`/api${path}`, {
       ...options,
       credentials: 'same-origin',
-      signal: controller.signal,
+      signal,
       headers: isForm
         ? { ...(csrfToken ? { 'X-CSRF-Token': csrfToken } : {}), ...options.headers }
         : { 'Content-Type': 'application/json', ...(csrfToken ? { 'X-CSRF-Token': csrfToken } : {}), ...options.headers },
@@ -43,6 +45,7 @@ async function performRequest<T>(path: string, options: RequestInit, timeoutMs: 
     return data
   } catch (error) {
     if (error instanceof ApiError) throw error
+    if (lock?.aborted || options.signal?.aborted) throw new ApiError(409, '编辑保护已中断，请刷新页面后再操作')
     throw new ApiError(0, '无法连接服务，请检查院内网络后重试')
   } finally {
     window.clearTimeout(timer)

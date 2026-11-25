@@ -146,6 +146,10 @@ class RegionalPetReaderTests(unittest.TestCase):
         asset = api.regional_file(1, 'pet-mask', 'saved-r', None, None)
         self.assertEqual(Path(asset.path), path)
         self.assertEqual(asset.headers['cache-control'], 'private, no-store')
+        self.assertEqual(Path(api.regional_file(1, 'pet-mask', 'saved-r', None, None, version=checksum).path), path)
+        with self.assertRaises(HTTPException) as stale_version:
+            api.regional_file(1, 'pet-mask', 'saved-r', None, None, version='old-content')
+        self.assertEqual(stale_version.exception.status_code, 409)
         count = self.pet.shape[1] * self.pet.shape[2]
         for index in [1, 3]:
             payload = api.regional_pet_plane(1, index, 'saved-r', None, None, contour=True).body
@@ -199,6 +203,21 @@ class RegionalPetReaderTests(unittest.TestCase):
         np.testing.assert_array_equal(plane, self.pet[6])
         self.assertEqual(metadata['mri_anatomical_axes']['axial'], {'axis': 2, 'reverse': True, 'count': 5})
         self.assertEqual(native['anatomical_axes']['axial'], {'axis': 2, 'reverse': True, 'count': 7})
+
+    def test_deferred_metadata_and_first_planes_skip_the_pet_range_scan(self):
+        with patch.object(regional_pet_reader, '_native_pet_range',
+                          side_effect=AssertionError('the viewer must request the PET range explicitly')):
+            metadata = json.loads(api.regional_metadata(1, 'saved-r', None, None, defer_range=True).body)
+            self.assertNotIn('range', metadata['native_pet'])
+            mri, _, _, _ = self.decode(3, metadata)
+            np.testing.assert_array_equal(mri, self.mri[3])
+            plane = api.regional_pet_plane(1, 3, 'saved-r', None, None)
+            np.testing.assert_array_equal(np.frombuffer(plane.body, '<f8').reshape(38, 50), self.pet[3])
+        response = api.regional_pet_range(1, 'saved-r', None, None)
+        self.assertEqual(json.loads(response.body)['range'], [np.nanmin(self.pet), np.nanmax(self.pet)])
+        with patch.object(regional_pet_reader, '_open_verified_volume',
+                          side_effect=AssertionError('the exact range is cached by image version')):
+            self.assertEqual(api.regional_pet_range(1, 'saved-r', None, None).body, response.body)
 
     def test_orientation_and_position_are_derived_from_both_original_grids(self):
         pet = sitk.ReadImage(str(self.pet_path))
