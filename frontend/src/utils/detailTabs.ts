@@ -6,7 +6,7 @@ export type DetailResource = {
   path: string
 }
 
-/** A patient and each examination have their own reusable browser tab. */
+/** Identify the patient or examination whose edit lock belongs to this page. */
 export function detailResource(path: string): DetailResource | null {
   const url = new URL(path, window.location.origin)
   if (url.origin !== window.location.origin) return null
@@ -20,30 +20,3 @@ export function detailResource(path: string): DetailResource | null {
 }
 
 export const detailTabName = (resource: Pick<DetailResource, 'key'>) => `pds-detail-${resource.key.replace(':', '-')}`
-export const OPEN_DETAIL_EVENT = 'pds:open-detail'
-
-export function openDetailPage(path: string, navigateExisting = false): boolean {
-  const resource = detailResource(path)
-  if (!resource) return false
-  // Opening an empty named target returns the existing window without navigating it.
-  // Repeated clicks must not reload an analysis step or destroy a mask draft.
-  const target = window.open('', detailTabName(resource))
-  if (!target) return false
-  try {
-    if (target.location.href === 'about:blank') target.location.replace(resource.path)
-    else if (target.location.origin === window.location.origin && (detailResource(target.location.href)?.key !== resource.key || (navigateExisting && target.location.pathname + target.location.search + target.location.hash !== resource.path))) {
-      // A background upload may still own this window's name after route changes.
-      // Navigate through its SPA router so active requests and leave guards survive.
-      target.dispatchEvent(new CustomEvent(OPEN_DETAIL_EVENT, { detail: resource.path }))
-    }
-    target.focus()
-    return true
-  } catch {
-    // A target navigated outside this platform must not be repurposed silently.
-    return false
-  }
-}
-
-export const openPatientPage = (patientId: number) => openDetailPage(`/patients/${patientId}`)
-export const openExaminationPage = (patientId: number, examinationId: number, suffix = '') =>
-  openDetailPage(`/patients/${patientId}/examinations/${examinationId}${suffix ? `/${suffix.replace(/^\//, '')}` : ''}`, Boolean(suffix))

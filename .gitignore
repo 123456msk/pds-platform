@@ -20,6 +20,7 @@ logs/
 # Runtime data, model weights and local secrets are managed outside Git.
 backend/artifacts/
 .env.*
+/backend/application.yml
 *.key
 *.pem
 *.nii

@@ -4,7 +4,7 @@ import type { ReadingSource } from '../api/reading'
 import { clearExternalImportCache, disposeExternalImages } from '../utils/reading/externalImport'
 import { clearExternalEdits } from '../utils/reading/externalMasks'
 import { clearReadingDataCache, releaseReadingSources } from '../utils/reading/loadVolume'
-import { clearMaskDrafts, clearSourceMaskDrafts } from '../utils/reading/maskDrafts'
+import { clearMaskDrafts, clearSourceMaskDrafts, sourceMaskDirty } from '../utils/reading/maskDrafts'
 import { clearReadingViewStates, clearSourceViewStates } from '../utils/reading/readingViewState'
 import { clearDisplayPreferences, clearSourceDisplayPreferences } from '../utils/reading/displayPreferences'
 import { resetLocalWorkspaceDestination } from '../utils/reading/workspacePersistence'
@@ -17,6 +17,9 @@ export const useReadingSessionStore = defineStore('readingSession', () => {
   const displayStates=reactive<Record<string,unknown>>({})
   const selectedId = ref('')
   const unexported = reactive(new Set<string>())
+  function hasUnsavedChanges() {
+    return unexported.size > 0 || sources.value.some(source => sourceMaskDirty(source.id))
+  }
   function append(items: ReadingSource[], notices: string[]) {
     sources.value = [...sources.value, ...items]
     warnings.value = [...new Set([...warnings.value, ...notices])]
@@ -44,5 +47,5 @@ export const useReadingSessionStore = defineStore('readingSession', () => {
     const unmounted = nextTick()
     return Promise.all([unmounted.then(() => clearReadingDataCache(endedScope)), clearExternalImportCache(unmounted)])
   }
-  return { sources, displayStates, warnings, selectedId, unexported, append, setSources, remove, reset }
+  return { sources, displayStates, warnings, selectedId, unexported, hasUnsavedChanges, append, setSources, remove, reset }
 })

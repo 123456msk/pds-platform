@@ -25,8 +25,7 @@ def create_app(settings: Settings | None = None):
 
     @asynccontextmanager
     async def lifespan(app):
-        # All deployments use Alembic migrations; API startup never creates,
-        # backfills or switches databases according to a development flag.
+        # The database schema and accounts come from the operator's SQL import.
         yield
         engine.dispose()
 
@@ -83,34 +82,50 @@ def create_app(settings: Settings | None = None):
 app = create_app()
 
 
-if __name__ == "__main__":
+def run():
     import os
+    import signal
     import subprocess
     import sys
     import uvicorn
+    from .core.processes import stop_process
 
     # 直接运行本文件时，自动拉起 Celery Worker 子进程，后端只需这一条命令。
     # 用 `python -m uvicorn app.main:app` 启动时不会拉起，Worker 仍需单独运行。
     workers = []
-    if os.getenv("PDS_SKIP_WORKER", "").lower() not in {"1", "true"}:
-        for queue in ["imaging", "analysis"]:
-            args = [sys.executable, "-B", "-m", "celery", "-A", "app.celery_app", "worker", "--loglevel=info", f"--queues={queue}", f"--hostname={queue}@%h", "--concurrency=1"]
-            if os.name == "nt":
-                args += ["--pool=solo"]
-            worker = subprocess.Popen(args, cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
-            workers.append(worker)
-            print(f"[启动] {queue} Worker PID {worker.pid}，与 API 使用同一 Python 环境。")
-
     try:
-        uvicorn.run("app.main:app", host="127.0.0.1", port=8200, reload=False)
+        if os.getenv("PDS_SKIP_WORKER", "").lower() not in {"1", "true"}:
+            for queue in ["imaging", "analysis"]:
+                args = [sys.executable, "-B", "-m", "celery", "-A", "app.celery_app", "worker", "--loglevel=info", f"--queues={queue}", f"--hostname={queue}@%h", "--concurrency=1"]
+                if os.name == "nt":
+                    args += ["--pool=solo"]
+                worker = subprocess.Popen(args, cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
+                    start_new_session=os.name != 'nt')
+                workers.append(worker)
+                print(f"[启动] {queue} Worker PID {worker.pid}，与 API 使用同一 Python 环境。")
+        uvicorn.run(app, host="127.0.0.1", port=8200, reload=False)
+    except KeyboardInterrupt:
+        pass
     finally:
-        for worker in workers:
-            if worker.poll() is None:
-                worker.terminate()
+        # A second Ctrl+C must not interrupt cleanup between the two workers.
+        previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        failed = []
+        try:
+            for worker in reversed(workers):
                 try:
-                    worker.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    worker.kill()
+                    stop_process(worker)
+                    print(f"[停止] Worker PID {worker.pid} 及其子进程已结束。")
+                except Exception as error:
+                    failed.append(worker.pid)
+                    print(f"[停止失败] Worker PID {worker.pid}：{error}", file=sys.stderr)
+        finally:
+            signal.signal(signal.SIGINT, previous)
+        if failed:
+            raise RuntimeError(f"部分后台进程未能停止，PID：{failed}")
+
+
+if __name__ == "__main__":
+    run()
 
 

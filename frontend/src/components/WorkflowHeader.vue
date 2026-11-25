@@ -3,8 +3,6 @@ import { ref,onMounted,onBeforeUnmount,computed } from 'vue'
 import { useRoute,useRouter } from 'vue-router'
 import { workflowApi,canEnterAnalysis,type Workflow } from '../api/workflow'
 import { useImagingImportsStore } from '../stores/imagingImports'
-import { openPatientPage } from '../utils/detailTabs'
-import { openWorkspacePage } from '../utils/workspaceTabs'
 import { ElMessage } from 'element-plus'
 const props=defineProps<{current:string}>(),emit=defineEmits<{loaded:[data:Workflow]}>()
 const route=useRoute(),router=useRouter(),imports=useImagingImportsStore(),state=ref<Workflow>(),error=ref('')
@@ -47,8 +45,8 @@ async function poll(){
   if(!stopped)timer=setTimeout(poll,active?1000:4000)
 }
 function go(key:string){router.push(base+({images:'',analysis:'/analysis',report:'/report',archive:'/archive'}[key]||''))}
-function backToPatient(){if(!openPatientPage(Number(route.params.patientId)))ElMessage.warning('浏览器阻止了新页面，请允许本站打开新标签页后重试')}
-function backToCases(){if(!openWorkspacePage('/patients'))ElMessage.warning('未能打开病例中心，请允许本站打开新标签页后重试')}
+function backToPatient(){void router.push(`/patients/${route.params.patientId}`).catch(()=>ElMessage.error('页面切换失败，请重试'))}
+function backToCases(){void router.push('/patients').catch(()=>ElMessage.error('页面切换失败，请重试'))}
 onMounted(()=>{if(state.value)emit('loaded',state.value);void poll()});onBeforeUnmount(()=>{stopped=true;if(timer)clearTimeout(timer)})
 defineExpose({refresh})
 </script>

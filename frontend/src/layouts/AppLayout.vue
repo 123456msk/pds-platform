@@ -1,17 +1,20 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ElMessage, type MenuInstance } from 'element-plus'
+import { ElMessage, ElMessageBox, type MenuInstance } from 'element-plus'
 import { ArrowDown, ArrowLeft, ArrowRight, DataAnalysis, FolderOpened, Lock, Monitor, Setting, SwitchButton, User } from '@element-plus/icons-vue'
 import { useAuthStore } from '../stores/auth'
+import { useReadingSessionStore } from '../stores/readingSession'
 import BrandMark from '../components/BrandMark.vue'
 import { useRecordEditingGuard } from '../composables/useRecordEditingGuard'
 import { retainPsmaRegionForExamination } from '../utils/reading/psmaRegion'
 import { OPEN_WORKSPACE_EVENT, openWorkspacePage, registerWorkspaceTab, releaseWorkspaceTab, workspaceResource } from '../utils/workspaceTabs'
 
 const auth = useAuthStore()
+const readingSession = useReadingSessionStore()
 const route = useRoute()
 const router = useRouter()
+const activePage = ref<{ confirmExit?: () => Promise<boolean> }>()
 const readingWorkspace = computed(() => route.meta.readingWorkspace === true)
 const editingGuard = useRecordEditingGuard()
 const recordReadonly = editingGuard.readonly
@@ -28,6 +31,10 @@ function openWorkspace(path: string) {
   void nextTick(() => navigationMenu.value?.updateActiveIndex(activeMenu.value))
   const destination = workspaceResource(path), current = workspaceResource(route.fullPath)
   if (!destination) return
+  if (destination.key === 'cases') {
+    void router.push(destination.path).catch(() => ElMessage.error('页面切换失败，请重试'))
+    return
+  }
   if (destination.key === current?.key) {
     if (destination.key === 'administration' && route.fullPath !== destination.path) void router.push(destination.path).catch(() => ElMessage.error('页面切换失败，请重试'))
     return
@@ -112,7 +119,20 @@ async function command(value: string) {
   if (value === 'password') { openWorkspace('/account'); return }
   if (exiting.value) return
   exiting.value = true
-  try { await auth.logout(); await router.replace('/login') }
+  try {
+    const localReading = readingWorkspace.value && !Number(route.params.examinationId || route.query.examinationId || 0)
+    const confirmReadingExit = readingWorkspace.value ? activePage.value?.confirmExit : undefined
+    if (readingSession.hasUnsavedChanges() && (!localReading || !confirmReadingExit)) {
+      try {
+        await ElMessageBox.confirm('本地阅片工作区还有未保存的 Mask 修改，退出登录会清除这些修改。请先保存，或确认工作区 ZIP 已下载完成。', '退出登录', {
+          type: 'warning', confirmButtonText: '仍然退出', cancelButtonText: '继续编辑',
+        })
+      } catch { return }
+    }
+    if (confirmReadingExit && !(await confirmReadingExit())) return
+    await auth.logout()
+    await router.replace('/login')
+  }
   catch (e) { ElMessage.error((e as Error).message) }
   finally { exiting.value = false }
 }
@@ -150,7 +170,7 @@ async function command(value: string) {
           <span v-else>此{{ recordResource?.kind === 'patient' ? '患者' : '检查' }}已在其他标签页编辑，本页仅供查看；编辑页关闭后会自动刷新并接管。</span>
           <ElButton v-if="editingStatus === 'readonly'" link type="primary" @click="focusEditor">返回编辑页</ElButton>
         </div>
-        <div class="route-content"><RouterView :key="`${route.path}:${viewVersion}`" /></div>
+        <div class="route-content"><RouterView v-slot="{ Component }"><component :is="Component" ref="activePage" :key="`${route.path}:${viewVersion}`" /></RouterView></div>
       </ElMain>
     </ElContainer>
   </ElContainer>

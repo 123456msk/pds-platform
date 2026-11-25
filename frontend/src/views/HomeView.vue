@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { ArrowRight, FolderOpened, Monitor, RefreshRight } from '@element-plus/icons-vue'
 import { statisticsApi, type Statistics } from '../api/statistics'
@@ -7,6 +8,7 @@ import { openWorkspacePage } from '../utils/workspaceTabs'
 import { subscribeStatisticsUpdates } from '../utils/statisticsUpdates'
 
 const data = ref<Statistics>(), loading = ref(false), error = ref(''), dates = ref<[string, string] | null>(null)
+const router = useRouter()
 const cards = computed(() => data.value ? [
   { label: '患者数', value: data.value.counts.total_patients, hint: '所选日期内有检查的患者' },
   { label: '检查数', value: data.value.counts.total_examinations, hint: '按检查日期统计' },
@@ -47,7 +49,13 @@ function preset(days: number) {
   }
   void load()
 }
-function open(path: string) { if (!openWorkspacePage(path)) ElMessage.warning('未能打开页面，请允许本站打开新标签页') }
+function open(path: string) {
+  if (path === '/patients') {
+    void router.push(path).catch(() => ElMessage.error('页面切换失败，请重试'))
+    return
+  }
+  if (!openWorkspacePage(path)) ElMessage.warning('未能打开页面，请允许本站打开新标签页')
+}
 function refreshOnFocus() { if (!loading.value) void load() }
 function refreshOnVisible() { if (document.visibilityState === 'visible') refreshOnFocus() }
 let unsubscribe: (() => void) | undefined

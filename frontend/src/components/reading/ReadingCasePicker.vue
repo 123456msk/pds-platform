@@ -1,13 +1,14 @@
 <script setup lang="ts">
 import { ref, watch, onBeforeUnmount } from 'vue'
+import { isNavigationFailure, NavigationFailureType, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Search, ArrowLeft } from '@element-plus/icons-vue'
 import { patientsApi } from '../../api/patients'
 import type { ExaminationRecord, PatientRecord } from '../../types'
-import { openExaminationPage } from '../../utils/detailTabs'
 import ReadingSeriesPicker from './ReadingSeriesPicker.vue'
 
 const visible = defineModel<boolean>({ default: false })
+const router = useRouter()
 const search = ref(''), patients = ref<PatientRecord[]>([]), total = ref(0), page = ref(1)
 const patient = ref<PatientRecord>(), examinations = ref<ExaminationRecord[]>([]), examTotal = ref(0), examPage = ref(1)
 const busy = ref(false), error = ref('')
@@ -35,11 +36,13 @@ async function selectPatient(value: PatientRecord, reset = true) {
 function open(exam: ExaminationRecord) {
   selectedExam.value = exam; seriesPicker.value = true
 }
-function openSeries(ids: number[]) {
+async function openSeries(ids: number[]) {
   const exam = selectedExam.value
   if (!exam) return
-  if (openExaminationPage(exam.patient_id, exam.id, `reading?seriesIds=${ids.join(',')}`)) visible.value = false
-  else ElMessage.warning('浏览器阻止了新页面，请允许本站打开新标签页后重试')
+  try {
+    const failure = await router.push(`/patients/${exam.patient_id}/examinations/${exam.id}/reading?seriesIds=${ids.join(',')}`)
+    if (!failure || isNavigationFailure(failure, NavigationFailureType.duplicated)) visible.value = false
+  } catch { ElMessage.error('页面切换失败，请重试') }
 }
 watch(visible, value => { if (value && !patient.value) void loadPatients() })
 onBeforeUnmount(() => { generation++ })

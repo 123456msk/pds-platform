@@ -1,31 +1,16 @@
 import os
-import signal
-import subprocess
 import sys
 import time
 import SimpleITK as sitk
 from pathlib import Path
 from app.modules.analysis.contracts import AnalysisError, MaskSet, PipelineContext, RangeSelection, ZONES
+from app.core.processes import stop_process
 
 DATASETS = ['Dataset016_WgSegmentationPNetAndPicai', 'Dataset019_ProstateZonesSegmentationWgFilteredLessDilated']
 
 
 def checkpoint_paths(model_root: Path, model_subdir: str = 'segmentation') -> list[Path]:
     return [model_root / model_subdir / dataset / 'nnUNetTrainer__nnUNetPlans__3d_fullres/fold_0/checkpoint_final.pth' for dataset in DATASETS]
-
-
-def stop_process(process: subprocess.Popen):
-    if process.poll() is not None:
-        return
-    if os.name == 'nt':
-        subprocess.run(['taskkill', '/PID', str(process.pid), '/T', '/F'], capture_output=True, check=False)
-    else:
-        os.killpg(process.pid, signal.SIGTERM)
-    try:
-        process.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait()
 
 
 class NnUNetProstateSegmenter:

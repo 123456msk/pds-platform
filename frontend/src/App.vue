@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, watch } from 'vue'
+import { ElConfigProvider } from 'element-plus'
+import zhCn from 'element-plus/es/locale/lang/zh-cn'
 import { useRouter } from 'vue-router'
 import { useAuthStore } from './stores/auth'
 import { useReadingSessionStore } from './stores/readingSession'
@@ -39,7 +41,7 @@ function activity(event: Event) { if (event.isTrusted) activitySession?.record()
 function dragging(event: PointerEvent) { if (event.buttons) activity(event) }
 function visibility() { if (document.visibilityState === 'visible') void check(); else activitySession?.flush() }
 function warnLocalEdits(event: BeforeUnloadEvent) {
-  if (auth.user && readingSession.unexported.size) { event.preventDefault(); event.returnValue = '' }
+  if (auth.user && readingSession.hasUnsavedChanges()) { event.preventDefault(); event.returnValue = '' }
 }
 async function check() {
   if (document.visibilityState === 'visible') maintainReadingCache()
@@ -83,4 +85,4 @@ onUnmounted(() => {
 })
 </script>
 
-<template><RouterView /></template>
+<template><ElConfigProvider :locale="zhCn"><RouterView /></ElConfigProvider></template>

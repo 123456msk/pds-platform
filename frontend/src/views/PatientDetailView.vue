@@ -7,7 +7,6 @@ import { patientsApi } from '../api/patients'
 import ExaminationFormDialog from '../components/ExaminationFormDialog.vue'
 import PatientFormDialog from '../components/PatientFormDialog.vue'
 import type { ExaminationRecord, Page, PatientRecord } from '../types'
-import { openWorkspacePage } from '../utils/workspaceTabs'
 import { recordEditingState } from '../utils/recordEditing'
 const recordReadonly=recordEditingState.readonly
 const route=useRoute()
@@ -43,7 +42,7 @@ async function removeExam(row: ExaminationRecord){
   }catch(e){ElMessage.error((e as Error).message)}finally{deleting.value=false}
 }
 function enterExamination(id:number){void router.push(`/patients/${route.params.patientId}/examinations/${id}`)}
-function backToCases(){if(!openWorkspacePage('/patients'))ElMessage.warning('未能打开病例中心，请允许本站打开新标签页后重试')}
+function backToCases(){void router.push('/patients').catch(()=>ElMessage.error('页面切换失败，请重试'))}
 watch(()=>route.params.patientId,()=>{page.value=1;void load()})
 function refreshOnFocus(){if(!adding.value&&!editing.value&&!deleting.value&&!loading.value)void load()}
 onMounted(()=>{void load();window.addEventListener('focus',refreshOnFocus)})

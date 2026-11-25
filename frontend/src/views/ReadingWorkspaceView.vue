@@ -19,7 +19,6 @@ import { useReadingSessionStore } from '../stores/readingSession'
 import { cleanupStaleNiftiFiles } from '../utils/reading/niftiCache'
 import { getMaskDraft, markSourceMasksSaved, sourceMaskChanges, sourceMaskDirty, sourceMaskPatch } from '../utils/reading/maskDrafts'
 import { recordEditingState } from '../utils/recordEditing'
-import { openWorkspacePage } from '../utils/workspaceTabs'
 import { getSourceColorMap, setSourceColorMap } from '../utils/reading/displayPreferences'
 import type { ReadingColorMap } from '../utils/reading/colorMaps'
 import { maskFileState,discardMaskFiles,cleanupStaleMaskWorkFiles,releaseMaskWorkFiles } from '../utils/reading/maskFiles'
@@ -192,7 +191,7 @@ let updatingSavedScope = false
 
 function reportError(cause: unknown) { ElMessage.error(cause instanceof Error ? cause.message : '操作失败，请重试') }
 function openWorkspace(path: string) {
-  if (!openWorkspacePage(path)) ElMessage.info('请允许本站打开新标签页，当前阅片内容已保留')
+  void router.push(path).catch(() => ElMessage.error('页面切换失败，请重试'))
 }
 function changeColorMap() { if (source.value) setSourceColorMap(source.value.id, colorMap.value) }
 function togglePanel(side: 'left' | 'right') {
@@ -224,11 +223,11 @@ function catalogScope() {
   }
   return { job: jobs?.[0], series: series || (compatible ? [Number(compatible[1])] : undefined), kinds }
 }
-async function allowDiscard() {
+async function allowDiscard(discardChanges = true) {
   // Session expiry must close the patient workspace immediately.
   if (!auth.user) return true
-  if (saving.value || confirming.value || moving.value) { ElMessage.info('正在处理或保存掩膜，请稍候'); return false }
-  if (!dirty.value) return true
+  if (saving.value || confirming.value || moving.value || exporting.value) { ElMessage.info('正在处理或保存掩膜，请稍候'); return false }
+  if (!dirty.value && !(source.value && sourceMaskDirty(source.value.id))) return true
   if (external.value && source.value) {
     preserveLocalChanges()
     unexported.add(source.value.id); viewport.value?.markSaved(); dirty.value = false
@@ -236,6 +235,7 @@ async function allowDiscard() {
   }
   try {
     await ElMessageBox.confirm('当前 mask 修改尚未保存，离开后将丢失这些修改。', '离开阅片', { type: 'warning', confirmButtonText: '放弃修改并离开', cancelButtonText: '继续编辑' })
+    if (!discardChanges) return true
     if(source.value)discardMaskFiles(source.value.id)
     if(source.value) for (const mask of source.value.masks) {
       const id = mask.id || mask.zone, draft = getMaskDraft(source.value.id, id)
@@ -245,6 +245,23 @@ async function allowDiscard() {
     return true
   } catch { return false }
 }
+async function allowLeave() {
+  if (!auth.user) return true
+  if (!external.value) return allowDiscard()
+  if (saving.value || confirming.value || moving.value || exporting.value) {
+    ElMessage.info('正在处理或保存掩膜，请稍候')
+    return false
+  }
+  if (!dirty.value && !localSession.hasUnsavedChanges()) return true
+  try {
+    await ElMessageBox.confirm('本地 Mask 还有未保存的修改。请先保存，或确认工作区 ZIP 已下载完成后再退出。', '退出阅片', {
+      type: 'warning', confirmButtonText: '仍然退出', cancelButtonText: '继续编辑',
+    })
+    return allowDiscard()
+  } catch { return false }
+}
+// Logout clears drafts only after its request succeeds. Keep clinical edits if it fails.
+defineExpose({ confirmExit: () => external.value ? allowLeave() : allowDiscard(false) })
 function preserveLocalChanges() {
   const current = source.value
   if (!current || !external.value) return
@@ -426,7 +443,7 @@ async function exportMasks() {
   } catch(cause) { reportError(cause) }
   finally { releaseMaskWorkFiles(leases); exporting.value = false }
 }
-function unload(event: BeforeUnloadEvent) { if (auth.user && (dirty.value || saving.value || moving.value || unexported.size)) { event.preventDefault(); event.returnValue = '' } }
+function unload(event: BeforeUnloadEvent) { if (auth.user && (dirty.value || (source.value && sourceMaskDirty(source.value.id)) || saving.value || moving.value || exporting.value || localSession.hasUnsavedChanges())) { event.preventDefault(); event.returnValue = '' } }
 function keyboard(event: KeyboardEvent) {
   // Save remains available while a Mask name, brush size or other input has focus.
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
@@ -447,8 +464,12 @@ function keyboard(event: KeyboardEvent) {
   if (event.key === 'Escape') tool.value = 'navigate'
   if (event.key === 'ArrowUp' || event.key === 'ArrowDown') { event.preventDefault(); viewport.value?.scrollSlice(event.key === 'ArrowUp' ? 1 : -1) }
 }
-onBeforeRouteLeave(allowDiscard)
-onBeforeRouteUpdate(async to => updatingSavedScope || to.fullPath === route.fullPath || await allowDiscard())
+onBeforeRouteLeave(allowLeave)
+onBeforeRouteUpdate(async to => {
+  if (updatingSavedScope || to.fullPath === route.fullPath) return true
+  const nextExamination = Number(to.params.examinationId || to.query.examinationId || 0)
+  return nextExamination === examinationId.value && to.path === route.path ? allowDiscard() : allowLeave()
+})
 watch(examinationId, () => { additionalSources.value=[]; remoteCatalog.value = undefined; selectedId.value = external.value ? localSession.selectedId : ''; clearViewState(); void loadCatalog() })
 watch(() => [route.query.source, route.query.jobId, route.query.seriesIds, route.query.kinds], () => { if (examinationId.value && !updatingSavedScope) void loadCatalog('') })
 
@@ -504,7 +525,7 @@ async function confirmImport() {
   try {
     const rows = pendingImport.value
     const merged = await applyExternalImportPlan(rows, localSession.sources)
-    for (const id of revealAddedLocalMasks(localSession.sources, merged, localSession.displayStates)) unexported.add(id)
+    revealAddedLocalMasks(localSession.sources, merged, localSession.displayStates)
     localSession.setSources(merged)
     localSession.append([], importWarnings.value)
     const skipped = rows.filter(row => !row.selected).map(row => row.source)
