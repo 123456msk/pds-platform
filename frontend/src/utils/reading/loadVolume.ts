@@ -10,6 +10,7 @@ type Entry = {
   localIndexed?: boolean
   keepWhileExamOpen?: boolean
   lease?: { controller: AbortController; released: Promise<void> }
+  leaseRelease?: Promise<void>
 }
 const fileIds = new WeakMap<File, string>()
 const entries = new Map<string, Entry>(), entriesByKey = new Map<string, Entry>()
@@ -102,11 +103,19 @@ function retainVolume(entry: Entry) {
 }
 async function releaseVolumeLease(entry: Entry, keepWarm = false) {
   const lease = entry.lease
-  if (!lease) return
+  if (!lease) { await entry.leaseRelease; return }
   entry.lease = undefined
-  if (keepWarm && entry.stagedBytes) await touchNiftiFile(entry.key, entry.indexedStaging).catch(() => undefined)
-  lease.controller.abort()
-  await lease.released
+  const releasing = (async () => {
+    if (keepWarm && entry.stagedBytes) await touchNiftiFile(entry.key, entry.indexedStaging).catch(() => undefined)
+    lease.controller.abort()
+    await lease.released
+  })()
+  // A quick source switch can acquire another lease while the old one is still
+  // touching its timestamp. Explicit removal must wait for every pending release.
+  const pending = Promise.all([entry.leaseRelease, releasing]).then(() => undefined)
+  entry.leaseRelease = pending
+  try { await pending }
+  finally { if (entry.leaseRelease === pending) entry.leaseRelease = undefined }
 }
 function removeDecoded(keys: Set<string>) {
   for (const [key, value] of decoded) if (value.dependencies.some(dependency => keys.has(dependency))) decoded.delete(key)
