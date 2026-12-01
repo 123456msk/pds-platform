@@ -6,6 +6,7 @@ import shutil
 import tempfile
 import zipfile
 from contextlib import nullcontext
+from math import prod
 from pathlib import Path
 from uuid import uuid4
 
@@ -130,6 +131,27 @@ def store_dicom(db, series: ImagingSeries, exam: Examination, records, created_p
         convert_dicom_input(series, exam, records, created_paths, archived_sources=archived_sources)
 
 
+def _verify_generated_nifti(path: Path, metadata: dict) -> None:
+    """Check the canonical writer's single gzip member without decoding the volume twice."""
+    import nibabel as nib
+
+    image = nib.load(path)
+    geometry = metadata['geometry']
+    dtype = image.get_data_dtype()
+    if (not geometry['spatial_verified'] or geometry['canonical_orientation'] != 'LPI'
+            or list(image.shape) != metadata['shape'] or dtype.kind not in 'iuf'):
+        raise imaging.ParseError('生成的 NIfTI 尺寸、方向或体素格式不正确')
+    length = int(image.dataobj.offset) + prod(image.shape) * dtype.itemsize
+    if length > storage.MAX_ARCHIVE_UNCOMPRESSED_BYTES:
+        raise imaging.ParseError('生成的 NIfTI 解压后大小超过上限')
+    # The writer closes and hashes the gzip before handing it over. ISIZE
+    # records the size modulo 2**32, including the NIfTI header and extensions.
+    with path.open('rb') as compressed:
+        compressed.seek(-4, os.SEEK_END)
+        if int.from_bytes(compressed.read(4), 'little') != length % (2**32):
+            raise imaging.ParseError('生成的 NIfTI 体素大小不完整')
+
+
 def convert_dicom_input(series: ImagingSeries, exam: Examination, records, created_paths: list[Path], *,
                         archived_sources: dict[Path, ArchivedSource] | None = None):
     root = prepare_layout(exam, series.volume_id)
@@ -148,13 +170,12 @@ def convert_dicom_input(series: ImagingSeries, exam: Examination, records, creat
             output = Path(directory) / target.name
             metadata = imaging.convert_to_nifti(paths, output, headers=headers, archived_sources=archived_sources,
                                                 overwrite=True)
-            parsed = imaging.parse_nifti(output, series.modality, series.series_type)
+            _verify_generated_nifti(output, metadata)
             if os.name == "nt":
                 output.rename(target)  # Windows rename does not replace an existing file.
             else:
                 os.link(output, target)
             created_paths.append(target)
-            metadata["shape"] = parsed.nifti_shape
             originals = {record.sop_uid: record.filename for record in records}
             for row in metadata.get('source_slices', []):
                 row['original_filename'] = originals.get(row['sop_instance_uid'], row['filename'])
@@ -214,7 +235,7 @@ def store_nifti(db, series: ImagingSeries, exam: Examination, source: Path, crea
                 with target.open("xb") as out, output.open("rb") as handle:
                     created_paths.append(target)
                     shutil.copyfileobj(handle, out)
-            imaging.parse_nifti(target, series.modality, series.series_type)
+            _verify_generated_nifti(target, metadata)
             metadata_target = model_input_metadata_path(target)
             with metadata_target.open('x', encoding='utf-8') as handle:
                 created_paths.append(metadata_target)

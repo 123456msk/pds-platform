@@ -3,7 +3,7 @@
     <CpuSliceViewport v-for="(axis,index) in axes" :key="axis" :ref="element=>setPlane(element,index)" v-show="maximized === null || maximized === index"
       class="orthogonal-plane" :class="[`plane-${index}`,  { 'is-maximized': maximized === index }]"
       v-bind="props" layout="axial" :slice-axis="axis" :active="active === index" :can-maximize="true" :maximized="maximized === index"
-      @activate="activate(index)" @toggle-maximize="toggleMaximize(index)" @ready="value=>onReady(value,index)" @display="value=>onDisplay(value,index)"
+      @activate="activate(index)" @toggle-maximize="toggleMaximize(index)" @group-offset="emit('groupOffset',$event)" @ready="value=>onReady(value,index)" @display="value=>onDisplay(value,index)"
       @pointerenter="hoveredPlane=index;activate(index)" @pointerleave="hoveredPlane===index&&(hoveredPlane=-1)" @probe="value=>onProbe(value,index)"
       @position="value=>index===0&&presented&&emit('position',value)" @changed="emit('changed',$event)" @error="message=>index===0&&emit('error',message)" @notice="emit('notice',$event)" @loading="value=>onLoading(value,index)" />
     <SoftwareMaskSurface ref="surface" v-show="maximized === null || maximized === 3" class="surface-plane" :class="{ 'is-maximized': maximized === 3 }"
@@ -20,11 +20,11 @@ import type { ReadingCrosshair } from '../../utils/reading/readingViewState'
 import CpuSliceViewport from './CpuSliceViewport.vue'
 import SoftwareMaskSurface from './SoftwareMaskSurface.vue'
 import { sourceRevision } from '../../utils/reading/sourceRevision'
-const props=defineProps<{source:ReadingSource|null;prostateRange?:ProstateSliceRange|null;layout:'axial'|'mpr';tool:'navigate'|'pan'|'zoom'|'window'|'brush'|'erase'|'mask-move';zone:1|2|3;brushSize:number;opacity:number;visibleZones:string[];selectedMaskId?:string;visibleMaskIds?:string[];maskColors?:Record<string,string>;showGrid?:boolean;colorMap?:'grayscale'|'pet-hot';orientationVerified?:boolean;nativeAxes?:[0|1|2,0|1|2,0|1|2]}>()
+const props=defineProps<{source:ReadingSource|null;moveGroupIds?:string[];prostateRange?:ProstateSliceRange|null;layout:'axial'|'mpr';tool:'navigate'|'pan'|'zoom'|'window'|'brush'|'erase'|'mask-move';zone:1|2|3;brushSize:number;opacity:number;visibleZones:string[];selectedMaskId?:string;visibleMaskIds?:string[];maskColors?:Record<string,string>;showGrid?:boolean;colorMap?:'grayscale'|'pet-hot';orientationVerified?:boolean;nativeAxes?:[0|1|2,0|1|2,0|1|2]}>()
 type Ready={slices:number;index:number;min:number;max:number;volumeCount:number;frameIndex:number;windowCenter:number;windowWidth:number;planeTitle:string;preview?:ReadingPreview;editableAvailable:boolean;mode:'volume'|'slice'}
 type Display={windowCenter:number;windowWidth:number;planeTitle:string}
 type Active={id:'axial'|'coronal'|'sagittal'|'surface';axis?:0|1|2}
-const emit=defineEmits<{ready:[value:Ready];display:[value:Display];position:[index:number];changed:[dirty:boolean];error:[message:string];notice:[message:string];loading:[busy:boolean];active:[value:Active];probe:[value:ReadingProbe]}>()
+const emit=defineEmits<{groupOffset:[delta:[number,number,number]];ready:[value:Ready];display:[value:Display];position:[index:number];changed:[dirty:boolean];error:[message:string];notice:[message:string];loading:[busy:boolean];active:[value:Active];probe:[value:ReadingProbe]}>()
 const axes=computed(()=>props.nativeAxes?[props.nativeAxes[2],props.nativeAxes[1],props.nativeAxes[0]] as const:[2,1,0] as const)
 const planes:(InstanceType<typeof CpuSliceViewport>|null)[]=[null,null,null]
 const active=ref(0),hoveredPlane=ref(-1),maximized=ref<number|null>(null),surface=ref<InstanceType<typeof SoftwareMaskSurface>>()
@@ -77,7 +77,7 @@ const maskRevision=computed(()=>props.source?props.source.masks.reduce((sum,mask
 watch(()=>props.source?sourceRevision(props.source):'',()=>{primary=undefined;dwiFrame=undefined;dwiPlaneFrames.length=0;presented.value=false;maximized.value=null;activate(0)},{flush:'sync'})
 onMounted(()=>{window.addEventListener('keydown',keydown);activate(0)})
 onBeforeUnmount(()=>window.removeEventListener('keydown',keydown))
-defineExpose({setSlice:(index:number)=>planes[0]?.setSlice(index),scrollSlice:(delta:number)=>active.value<3&&planes[active.value]?.scrollSlice(delta),getCrosshair:()=>planes[0]?.getCrosshair()??null,setCrosshair:(point:ReadingCrosshair)=>planes[0]?.setCrosshair(point),setWindow,setFrame,reset:()=>active.value===3?surface.value?.reset():planes[active.value]?.reset(),restoreLayout,undo:()=>planes[active.value===3?0:active.value]?.undo(),redo:()=>planes[active.value===3?0:active.value]?.redo(),getChanges:()=>planes[0]?.getChanges()??[],getMaskChanges:()=>planes[0]?.getMaskChanges()??{},markSaved:(id?:string)=>planes[0]?.markSaved(id)})
+defineExpose({setSlice:(index:number)=>planes[0]?.setSlice(index),scrollSlice:(delta:number)=>active.value<3&&planes[active.value]?.scrollSlice(delta),getCrosshair:()=>planes[0]?.getCrosshair()??null,setCrosshair:(point:ReadingCrosshair)=>planes[0]?.setCrosshair(point),setWindow,setFrame,autoWindow:()=>(planes[active.value] ?? planes[0])?.autoWindow(),reset:()=>active.value===3?surface.value?.reset():planes[active.value]?.reset(),restoreLayout,undo:()=>planes[active.value===3?0:active.value]?.undo(),redo:()=>planes[active.value===3?0:active.value]?.redo(),getChanges:()=>planes[0]?.getChanges()??[],getMaskChanges:()=>planes[0]?.getMaskChanges()??{},markSaved:(id?:string)=>planes[0]?.markSaved(id)})
 </script>
 <style scoped>
 .software-mpr{position:relative}

@@ -18,8 +18,9 @@ class SliceRange(BaseModel):
 
 class ClinicalInput(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
-    psa: float = Field(ge=0)
-    ft_psa: float = Field(ge=0, le=1, description="游离 PSA / 总 PSA 比值，填写 0–1")
+    age: int | None = Field(default=None, ge=0, le=130, strict=True)
+    psa: float | None = Field(default=None, ge=0)
+    ft_psa: float | None = Field(default=None, ge=0, le=1, description="游离 PSA / 总 PSA 比值，填写 0–1")
 
 
 class AnalysisInput(BaseModel):

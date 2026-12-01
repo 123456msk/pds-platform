@@ -7,7 +7,7 @@ class PatientFields(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str = Field(min_length=1, max_length=50)
     sex: Literal["male", "female", "unknown"] = "unknown"
-    age: int = Field(ge=0, le=130, strict=True)
+    age: int | None = Field(default=None, ge=0, le=130, strict=True)
     phone: str = Field("", max_length=24)
     notes: str = Field("", max_length=1000)
 

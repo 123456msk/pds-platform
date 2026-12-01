@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { Delete, Plus, Upload, View, ArrowRight } from '@element-plus/icons-vue'
+import { CircleCheck, Delete, Plus, Upload, View, Right, Warning } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { patientsApi } from '../api/patients'
 import { imagingApi } from '../api/imaging'
@@ -39,7 +39,7 @@ async function viewGroup(group: ModalityGroup) {
 }
 async function refreshReview() { reviewIssues.value = {}; await Promise.all([load(true), workflowHeader.value?.refresh()]) }
 async function confirmAll() {
-  if (mutationsDisabled.value || confirming.value || workflowState.value?.images_reviewed) return
+  if (!canConfirm.value) return
   confirming.value = true
   try {
     const result = await workflowApi.action<{ confirmed: number; already_confirmed: number; skipped: number; items: { series_id: number; status: string; reason: string }[] }>(examinationId.value, 'workflow/confirm-series')
@@ -47,7 +47,8 @@ async function confirmAll() {
     showReview.value = true
     await Promise.all([load(true), workflowHeader.value?.refresh()])
     if (result.skipped) ElMessage.warning('已确认 ' + (result.confirmed + result.already_confirmed) + ' 个序列；' + result.skipped + ' 个待处理，原因已列在序列下方')
-    else ElMessage.success(result.confirmed ? '已完成核查：' + result.confirmed + ' 个序列' : '全部序列已核查')
+    else if (reviewedCount.value < seriesCount.value) ElMessage.warning('仍有序列未就绪，请查看序列明细。')
+    else ElMessage.success('全部序列已核查')
   } catch (e) { ElMessage.error((e as Error).message) }
   finally { confirming.value = false }
 }
@@ -62,7 +63,22 @@ const localSeries = computed(() => examTasks.value.flatMap(task => task.local.se
 const hasMriTask = computed(() => activeImports.value.some(task => task.modality === 'MRI'))
 const hasPetctTask = computed(() => activeImports.value.some(task => task.modality !== 'MRI'))
 const mutationsDisabled = computed(() => recordReadonly.value || activeImports.value.length > 0 || !!workflowState.value?.archived)
-const analysisAvailable = computed(() => canEnterAnalysis(workflowState.value, activeImports.value.length > 0))
+const importInProgress = computed(() => activeImports.value.length > 0 || (workflowState.value?.active_imports ?? 0) > 0)
+const analysisAvailable = computed(() => !confirming.value && canEnterAnalysis(workflowState.value, importInProgress.value))
+const seriesCount = computed(() => workflowState.value?.series.length ?? 0)
+const reviewedCount = computed(() => workflowState.value?.series.filter(row => row.can_analyze).length ?? 0)
+const pendingCount = computed(() => seriesCount.value - reviewedCount.value)
+const analysisRunning = computed(() => Object.values(workflowState.value?.stages ?? {}).some(job => ['queued', 'running'].includes(job.status)))
+const canConfirm = computed(() => pendingCount.value > 0 && !mutationsDisabled.value && !confirming.value && !importInProgress.value && !analysisRunning.value)
+const reviewHint = computed(() => {
+  if (importInProgress.value) return '影像正在导入，处理完成后可核查序列。'
+  if (confirming.value) return '正在核查序列…'
+  if (!workflowState.value) return '正在读取序列核查状态…'
+  if (!seriesCount.value) return '导入影像后即可核查序列。'
+  if (analysisAvailable.value) return `${seriesCount.value} 个序列已完成核查，可进入影像分析。`
+  if (pendingCount.value) return `还有 ${pendingCount.value} 个序列待核查，可展开查看序列明细。`
+  return workflowState.value.problems.join('。') || '请查看序列明细，核对分析所需的影像。'
+})
 const importingMri = computed(() => activeImports.value.some(task => task.modality === 'MRI'))
 const importingPetct = computed(() => activeImports.value.some(task => task.modality !== 'MRI'))
 
@@ -269,29 +285,43 @@ async function toggleReview() { showReview.value = !showReview.value; if (showRe
 
     <section class="content-panel review-panel">
       <div class="review-heading">
-        <div><h3>序列核查</h3><p>核对序列分类、转换结果与切片内容</p></div>
-        <div class="review-actions"><ElButton @click="toggleReview">{{ showReview ? '收起序列' : '查看序列明细' }}</ElButton>
-        <ElButton v-if="!workflowState?.images_reviewed" type="primary" :loading="confirming" :disabled="mutationsDisabled || (!hasMri && !hasPetct)" @click="confirmAll">一键核查</ElButton>
+        <div class="review-summary">
+          <ElIcon :size="19" aria-hidden="true"><CircleCheck v-if="analysisAvailable" /><Warning v-else /></ElIcon>
+          <div>
+            <h3>
+              序列核查
+              <span v-if="workflowState">{{ reviewedCount }} / {{ seriesCount }} 已完成</span>
+            </h3>
+            <p role="status">{{ reviewHint }}</p>
+          </div>
+        </div>
+        <div class="review-actions">
+          <ElButton :aria-expanded="showReview" aria-controls="review-details" @click="toggleReview">
+            {{ showReview ? '收起序列明细' : '查看序列明细' }}
+          </ElButton>
+          <ElButton class="confirm-series" :loading="confirming" :disabled="!canConfirm" @click="confirmAll">一键核查</ElButton>
+          <ElButton type="primary" class="enter-analysis" :disabled="!analysisAvailable"
+            @click="router.push(`/patients/${route.params.patientId}/examinations/${examinationId}/analysis`)">进入影像分析<ElIcon aria-hidden="true"><Right /></ElIcon></ElButton>
         </div>
       </div>
       <ImagingImportTasks :examination-id="examinationId" />
-      <ImagingSeriesPanel v-if="showReview" :examination-id="examinationId" :series="series" :review-issues="reviewIssues" :disabled="mutationsDisabled" @changed="refreshReview" />
+      <div id="review-details" :hidden="!showReview">
+        <ImagingSeriesPanel v-if="showReview" :examination-id="examinationId" :series="series" :review-issues="reviewIssues" :disabled="mutationsDisabled || confirming" @changed="refreshReview" />
+      </div>
     </section>
-
-    <div class="page-actions content-panel">
-      <div><strong>下一步 · 影像分析</strong><p>{{ analysisAvailable ? '影像已就绪，进入分析后按步骤查看并确认结果。' : '请先完成本次检查的全部影像核查。' }}</p></div>
-      <ElButton type="primary" :icon="ArrowRight" :disabled="!analysisAvailable" @click="router.push(`${route.path}/analysis`)">进入 影像分析</ElButton>
-    </div>
     <SeriesPreviewDialog ref="preview" :examination-id="examinationId" />
     <ImagingImportDialog :key="examinationId" v-model="importVisible" :patient-id="Number(route.params.patientId)" :examination-id="examinationId" :modality="importModality" :slot-label="importSlotLabel" />
   </template>
 </template>
 
 <style scoped>
-.review-panel { margin-top: 16px; padding: 20px 24px; }
-.review-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 14px; }
-.review-heading h3 { font-size: 16px; margin: 0; }
-.review-heading p { font-size: 12px; color: #98a2b3; margin: 6px 0 0; }
+.review-panel { margin-top: 16px; padding: 16px 20px; border: 1px solid #d3dfe9; border-radius: 9px; color: #173955; }
+.review-heading, .review-summary { display: flex; align-items: center; gap: 16px; }
+.review-heading { justify-content: space-between; flex-wrap: wrap; }
+.review-heading h3 { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 14px; font-size: 16px; line-height: 1.4; margin: 0; }
+.review-heading p { font-size: 13px; line-height: 1.5; color: #526b80; margin: 3px 0 0; }
+.review-summary > .el-icon { flex: none; }
+.review-panel :deep(.import-tasks), #review-details:not([hidden]) { margin: 16px 0 0; }
 .review-panel :deep(.series-group:first-child) { margin-top: 16px; }
 
 .module-cards { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; align-items: stretch; }
@@ -325,10 +355,12 @@ async function toggleReview() { showReview.value = !showReview.value; if (showRe
 .module-actions { display: flex; align-items: center; gap: 12px; margin-top: auto; padding-top:20px; }
 .module-tip { font-size: 11px; color: #98a2b3; }
 
-.review-actions { display:flex; gap:12px; flex-wrap:wrap; }
+.review-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .review-actions .el-button + .el-button { margin-left:0; }
-.page-actions { display:flex; align-items:center; justify-content:space-between; gap:20px; padding:18px 24px; margin-top:16px; }
-.page-actions strong { font-size:14px; }.page-actions p { font-size:12px; color:#7a879a; margin:6px 0 0; }
-@media(max-width:600px) { .review-heading,.page-actions { align-items:flex-start; flex-direction:column; }.module-head-left { align-items:flex-start; }.series-item { flex-wrap:wrap; }.series-meta{flex-basis:100%;}.series-actions{margin-left:auto;}.module-actions{flex-wrap:wrap;} }
+.review-actions .el-button { min-height: 38px; font-weight: 600; }
+.confirm-series { --el-button-text-color: #17588f; --el-button-disabled-text-color: #86a8c5; --el-button-disabled-border-color: #d3e0ec; }
+.enter-analysis { --el-button-bg-color: #205fa4; --el-button-border-color: #205fa4; }
+.enter-analysis .el-icon { margin-left: 7px; }
+@media(max-width:600px) { .review-heading { align-items:flex-start; flex-direction:column; }.review-actions { flex-wrap:wrap; }.module-head-left { align-items:flex-start; }.series-item { flex-wrap:wrap; }.series-meta{flex-basis:100%;}.series-actions{margin-left:auto;}.module-actions{flex-wrap:wrap;} }
 @media (max-width: 900px) { .module-cards { grid-template-columns: 1fr; } }
 </style>

@@ -30,7 +30,7 @@ def native_pet_crop(image, reference):
         if not np.allclose(actual, start + index, atol=1e-3, rtol=0):
             raise AnalysisError('当前预测模型要求 PET 原生网格，请重新对齐，不能插值改变原始 PET 强度')
     if np.any(start < 0) or np.any(start + size > image.GetSize()):
-        raise AnalysisError('已确认 PET 范围超出原始影像')
+        raise AnalysisError('PET 对齐范围超出原始影像')
     return sitk.RegionOfInterest(image, size.tolist(), start.tolist()), start.tolist()
 
 
@@ -49,11 +49,11 @@ def feature_range_for_masks(item: MaskSet, mask_images=None, *, required_zones=(
         mask_images = {zone: spatial_image(item.masks[zone]) for zone in ZONES}
     selected = item.metadata.get('analysis_range')
     if not isinstance(selected, dict):
-        raise AnalysisError('预测缺少已确认的对齐范围，请重新对齐')
+        raise AnalysisError('预测缺少对齐范围，请重新对齐')
     axis, first, last = (selected.get(key) for key in ('axis', 'start', 'end'))
     shape = mask_images['wg'].GetSize()
     if any(not isinstance(value, int) or isinstance(value, bool) for value in (axis, first, last)) or axis not in (0, 1, 2) or not 0 <= first <= last < shape[axis]:
-        raise AnalysisError('已确认的对齐范围无效，请重新对齐')
+        raise AnalysisError('对齐范围无效，请重新对齐')
     actual_first, actual_last = first, last
     # SimpleITK arrays index in z, y, x order while the saved range is native x, y, z.
     other_axes = tuple(value for value in range(3) if value != 2 - axis)
@@ -122,7 +122,7 @@ class PetRadiomicsGbdtPredictor:
         reference = native_crop(spatial_image(item.image), (selection['start'], selection['end']), selection['axis'])
         model_pet, native_start = native_pet_crop(adapted.image, reference)
         if not same_grid(model_pet, reference):
-            raise AnalysisError('PET 模型输入与已确认 mask 网格不一致')
+            raise AnalysisError('PET 模型输入与当前掩膜网格不一致')
         pet_provenance = {**adapted.provenance, 'model_input_grid': 'native_crop_no_interpolation',
             'model_input_native_start': native_start, 'model_input_size': list(model_pet.GetSize()),
             'feature_range': feature_ranges}
@@ -137,6 +137,15 @@ class PetRadiomicsGbdtPredictor:
             write_image(sitk.DICOMOrient(cropped[zone], 'LPS'), views / f'pet{zone}_mask.nii.gz')
         context.checkpoint()
         clinical, clinical_details = build_clinical_features(context.request['clinical'], views)
+        defaulted = context.request.get('clinical_defaulted', [])
+        if defaulted:
+            clinical_details['defaulted_patient_fields'] = defaulted
+            if 'age' in defaulted:
+                clinical_details['feature_sources']['age'] = 'missing age, default 0'
+            if 'psa' in defaulted:
+                clinical_details['feature_sources'].update(PSA='missing PSA, default 0', psad='default PSA / PET WG volume_ml')
+            if 'ft_psa' in defaulted:
+                clinical_details['feature_sources']['f_tPSA'] = 'missing f/tPSA, default 0'
         radiomics, radiomics_details = extract_pz_tz_features(views, context.model_root / self.model_subdir / 'radiomics_params.yaml', context.progress)
         features = {**radiomics, **{name: clinical[name] for name in CLINICAL_FEATURE_ORDER if name != 'volume_ml'}}
         context.progress('CPU：加载预测模型并计算风险')

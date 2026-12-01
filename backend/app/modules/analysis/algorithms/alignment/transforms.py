@@ -11,6 +11,15 @@ def grid_matrix(image: sitk.Image) -> np.ndarray:
     return result
 
 
+def reference_grid(geometry: dict) -> sitk.Image:
+    """Create a mask target grid from its header without decoding image pixels."""
+    image = sitk.Image(geometry['shape'], sitk.sitkUInt8)
+    image.SetOrigin(geometry['origin_lps'])
+    image.SetSpacing(geometry['spacing_mm'])
+    image.SetDirection(geometry['direction_lps'])
+    return image
+
+
 def affine_transform(matrix: np.ndarray) -> sitk.AffineTransform:
     value = np.asarray(matrix, dtype=np.float64)
     if value.shape != (4, 4) or not np.isfinite(value).all() or not np.allclose(value[3], [0, 0, 0, 1]) or abs(np.linalg.det(value[:3, :3])) < 1e-12:
@@ -52,14 +61,20 @@ def landmark_world_transform(mri: sitk.Image, ct: sitk.Image, pixel_affine: np.n
     return grid_matrix(ct) @ pixels @ np.linalg.inv(grid_matrix(mri))
 
 
+def sample_mask(mask: sitk.Image, reference: sitk.Image, target_to_source: sitk.Transform, *, canonical=False) -> sitk.Image:
+    """Sample on the target grid using ITK's output-to-input transform."""
+    # The centroid CT/PET algorithm resolves ties on an LPS-oriented source,
+    # whereas the original DWI/ADC registration samples the native MRI order.
+    sampling_mask = sitk.DICOMOrient(mask, 'LPS') if canonical else mask
+    return sitk.Resample(sampling_mask, reference, target_to_source, sitk.sitkNearestNeighbor, 0, sitk.sitkUInt8)
+
+
 def resample_mask(mask: sitk.Image, reference: sitk.Image, source_to_target: np.ndarray) -> sitk.Image:
     # ITK resampling takes output/fixed -> input/moving, the inverse of the
     # source -> target matrix recorded in the manifest.
     # A canonical sampling order also makes nearest-neighbour ties independent
     # of whether an equivalent input was stored with reversed voxel axes.
-    sampling_mask = sitk.DICOMOrient(mask, 'LPS')
-    return sitk.Resample(sampling_mask, reference, affine_transform(np.linalg.inv(source_to_target)),
-        sitk.sitkNearestNeighbor, 0, sitk.sitkUInt8)
+    return sample_mask(mask, reference, affine_transform(np.linalg.inv(source_to_target)), canonical=True)
 
 
 def spatial_link(reference_id: str, to_reference: np.ndarray, method: str, source_reference_id='') -> dict:

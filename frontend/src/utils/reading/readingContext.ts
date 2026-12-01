@@ -19,10 +19,6 @@ export function readingEntryMode(external: boolean, mode: unknown, jobId: unknow
   if (mode === 'history') return 'history'
   return mode === 'review' && readingJobId(jobId) !== undefined ? 'review' : 'view'
 }
-export function confirmsReadingSource(mode: ReadingEntryMode, jobId: unknown, source: ReadingSource | null): boolean {
-  return mode === 'review' && !!source?.job_id && source.job_id === readingJobId(jobId) && source.is_current
-    && (source.stage === 'segmentation' || source.stage === 'alignment')
-}
 export function persistedReadingSource(source: ReadingSource, savedIds: Map<string, string>): ReadingSource {
   return { ...source, id: savedIds.get(source.id) || source.id }
 }
@@ -38,9 +34,19 @@ export function applySavedSourceLineage(sources: ReadingSource[], previousJob: n
     }
     if (item.job_id) {
       item.is_current = currentIds.has(item.job_id)
-      item.editable = item.is_current && ['segmentation', 'alignment'].includes(item.stage) && item.masks.length === 3
+      const zones = item.stage === 'segmentation' && item.kind === 'ct' ? ['wg'] : ['wg', 'pz', 'tz']
+      item.editable = item.is_current && ['segmentation', 'alignment'].includes(item.stage)
+        && item.masks.length === zones.length && zones.every(zone => item.masks.some(mask => mask.zone === zone))
     }
   }
+}
+
+export function initialMaskId(source?: ReadingSource | null): string {
+  const masks = source?.masks ?? []
+  const first = masks.find(mask => mask.zone === 'wg')
+    ?? masks.find(mask => /完整前列腺|全腺|(?:^|[\s_.-])(?:wg|whole[\s_.-]*gland)(?=$|[\s_.-])/i.test(mask.label || mask.name))
+    ?? masks[0]
+  return first?.id || first?.zone || ''
 }
 
 /** Register new local layers before publishing sources, so source watchers restore their visibility. */
@@ -53,8 +59,11 @@ export function revealAddedLocalMasks(previous: ReadingSource[], incoming: Readi
     if (!added.length) continue
     const stored = displayStates[source.id]
     const state = stored && typeof stored === 'object' && !Array.isArray(stored) ? stored as Record<string, unknown> : {}
-    const visible = Array.isArray(state.visibleMaskIds) ? ids.filter(id => (state.visibleMaskIds as unknown[]).includes(id)) : ids
-    displayStates[source.id] = { ...state, selectedMaskId: added[0], visibleMaskIds: [...new Set([...visible, ...added])] }
+    const initial = !before.get(source.id)?.size
+    const first = initialMaskId(source)
+    const visible = Array.isArray(state.visibleMaskIds) ? ids.filter(id => (state.visibleMaskIds as unknown[]).includes(id)) : [first]
+    displayStates[source.id] = { ...state, selectedMaskId: initial ? first : added[0],
+      visibleMaskIds: initial ? [first] : [...new Set([...visible, ...added])] }
     changed.push(source.id)
   }
   return changed

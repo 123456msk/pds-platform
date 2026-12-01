@@ -6,13 +6,18 @@ export const imagingApi = {
   summary(examinationId: number) { return request<ImagingSummary>(`/examinations/${examinationId}/imaging/summary`) },
   series(examinationId: number) { return request<{ items: ImagingSeriesRecord[] }>(`/examinations/${examinationId}/imaging/series`) },
   async prepareUpload(files: File[], progress: (count: number, total: number) => void = () => {}, modality: Modality = 'MRI') {
-    const limits = await request<{ max_upload_bytes: number; max_archive_members: number }>('/examinations/imaging/limits')
+    const limits = await request<{ max_upload_bytes: number; max_archive_members: number;
+      max_archive_uncompressed_bytes?: number; max_archive_compression_ratio?: number }>('/examinations/imaging/limits')
     if (files.length > limits.max_archive_members) throw new Error(`文件数量超过上限（${limits.max_archive_members} 个）`)
     const checkSize = (items: File[]) => {
       if (items.reduce((sum, file) => sum + file.size, 0) > limits.max_upload_bytes) throw new Error(`上传总大小超过上限（${limits.max_upload_bytes / 1024 ** 3} GiB）`)
     }
     checkSize(files)
-    const prepared = await packImaging(files, modality, limits.max_archive_members, progress)
+    const prepared = await packImaging(files, modality, {
+      maxEntries: limits.max_archive_members,
+      maxUncompressedBytes: limits.max_archive_uncompressed_bytes,
+      maxCompressionRatio: limits.max_archive_compression_ratio,
+    }, progress)
     checkSize(prepared.uploads)
     return prepared
   },

@@ -13,12 +13,27 @@ router = APIRouter(tags=['AI 分析'])
 clinical = require_roles('doctor', 'admin')
 
 
-def job_view(job: AnalysisJob) -> dict:
+def job_view(job: AnalysisJob, *, refresh_mri_position=False) -> dict:
     from app.modules.imaging.spatial import CONTRACT_VERSION
     value = {key: getattr(job, key) for key in ['id', 'job_no', 'patient_id', 'examination_id', 'modality',
         'status', 'progress', 'stage', 'attempts', 'error', 'created_at', 'started_at', 'finished_at',
         'provider_snapshot', 'result']}
     value['phase'] = job.input_snapshot.get('phase', '')
+    if refresh_mri_position and value['phase'] == 'segmentation' and job.status == 'succeeded':
+        from nibabel.filebasedimages import ImageFileError
+        from app.modules.reading.api import artifact_path
+        from .contracts import AnalysisError
+        from .prostate_location import saved_mri_localization, uses_legacy_mri_location
+
+        result = job.result or {}
+        if uses_legacy_mri_location(result.get('mri_localization')):
+            try:
+                source = result['segmentation']
+                position = saved_mri_localization(artifact_path(job, source['image']),
+                    artifact_path(job, source['masks']['wg']), source['series_id'])
+            except (HTTPException, storage.StorageError, AnalysisError, ImageFileError, OSError, KeyError, ValueError):
+                position = None
+            value['result'] = {**result, 'mri_localization': position}
     from .execution import public_execution
     value['execution'] = public_execution(job)
     value['spatial_contract'] = job.input_snapshot.get('spatial_contract', '')

@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import type { AiDraft, ClinicalReport } from '../api/reports'
+import { formatPatientAge } from '../utils/patientAge'
 
 const props = defineProps<{patient: ClinicalReport['patient']; result?: AiDraft; canLocate: boolean; navigationTarget?: HTMLElement; scrollRoot?: HTMLElement}>()
 const route = useRoute()
@@ -72,7 +73,7 @@ watch(() => props.scrollRoot, (root, _, onCleanup) => {
     </Teleport>
     <div ref="sectionRoot" class="report-sections">
       <section data-index="0"><h2>基本信息</h2>
-        <dl><div v-for="[label,value] in [['姓名',patient.name],['年龄',patient.age+' 岁'],['病历号',patient.patient_number],['检查编号',patient.exam_number],['检查日期',patient.exam_date],['tPSA',patient.psa==null?'未提供':patient.psa+' ng/mL'],['f/tPSA',patient.ft_psa??'未提供']]" :key="label"><dt>{{ label }}</dt><dd>{{ value }}</dd></div></dl>
+        <dl><div v-for="[label,value] in [['姓名',patient.name],['年龄',formatPatientAge(patient.age)],['病历号',patient.patient_number],['检查编号',patient.exam_number],['检查日期',patient.exam_date],['tPSA',patient.psa==null?'未提供':patient.psa+' ng/mL'],['f/tPSA',patient.ft_psa??'未提供']]" :key="label"><dt>{{ label }}</dt><dd>{{ value }}</dd></div></dl>
       </section>
       <section data-index="1"><h2>AI 分析报告</h2>
         <p v-if="result?.probability_percent!=null">模型预测的前列腺癌概率 <strong>{{ result.probability_percent.toFixed(2) }}%</strong></p>

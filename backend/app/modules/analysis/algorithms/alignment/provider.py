@@ -39,7 +39,7 @@ class LandmarkAndMrAlignment:
         inputs = {kind: load_input(context, kind) for kind in ['t2w', 'ct']}
         mri_native = spatial_image(source.image)
         if not same_grid(mri_native, inputs['t2w'].image):
-            raise AnalysisError('已确认分割结果与当前 MRI 原始网格不一致，请重新分割')
+            raise AnalysisError('分割结果与当前 MRI 原始网格不一致，请重新分割')
         mri_detector = axial_crop(mri_native, ranges.mri, axes['t2w'])
         ct_detector = axial_crop(inputs['ct'].image, ranges.ct, axes['ct'])
         images = {'t2w': native_crop(mri_native, ranges.mri, axes['t2w']),

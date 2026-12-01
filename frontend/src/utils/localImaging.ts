@@ -89,7 +89,21 @@ function niftiInfo(header: Uint8Array, name: string, modality: Modality): LocalI
 
 // Walk the central directory and seek directly to each header; do not inflate an
 // entire ZIP just to display its contents. Supports STORE/DEFLATE and ZIP64.
-async function* zipEntries(file: File, maxEntries: number) {
+interface ZipAudit { direct: boolean; members: number; bytes: number; ratio: number }
+interface ZipMember { name: string; payload: Blob; method: number; size: number }
+interface ScannedArchive { file: File; audit: ZipAudit; members: ZipMember[]; direct: boolean }
+export interface ImagingArchiveLimits {
+  maxEntries: number
+  maxUncompressedBytes?: number
+  maxCompressionRatio?: number
+}
+
+function safeArchiveName(name: string) {
+  return name.replaceAll('\\', '/').replace(/\/$/, '').split('/')
+    .every(part => part && part !== '.' && part !== '..' && !/[:\0]/.test(part))
+}
+
+async function* zipEntries(file: File, maxEntries: number, audit?: ZipAudit) {
   const tail = await bytes(file, Math.max(0, file.size - 65557), 65557), view = data(tail)
   let end = -1
   for (let p = tail.length - 22; p >= 0; p--) {
@@ -97,42 +111,78 @@ async function* zipEntries(file: File, maxEntries: number) {
   }
   if (end < 0) throw new Error('Invalid ZIP directory')
   let count = view.getUint16(end + 10, true), offset = view.getUint32(end + 16, true)
+  let directorySize = view.getUint32(end + 12, true), directoryEnd = file.size - tail.length + end
   if (view.getUint16(end + 4, true) || view.getUint16(end + 6, true)) throw new Error('Multi-disk ZIP')
-  if (count === 65535 || offset === 0xffffffff) {
-    const absoluteEnd = file.size - tail.length + end
-    const locator = data(await bytes(file, absoluteEnd - 20, 20))
+  if (count === 65535 || offset === 0xffffffff || directorySize === 0xffffffff) {
+    const locator = data(await bytes(file, directoryEnd - 20, 20))
     if (locator.getUint32(0, true) !== 0x07064b50) throw new Error('Missing ZIP64 locator')
-    const end64 = data(await bytes(file, safeNumber(locator.getBigUint64(8, true)), 56))
+    directoryEnd = safeNumber(locator.getBigUint64(8, true))
+    const end64 = data(await bytes(file, directoryEnd, 56))
     if (end64.getUint32(0, true) !== 0x06064b50) throw new Error('Invalid ZIP64 directory')
     count = safeNumber(end64.getBigUint64(32, true)); offset = safeNumber(end64.getBigUint64(48, true))
+    directorySize = safeNumber(end64.getBigUint64(40, true))
+    if (audit && (locator.getUint32(4, true) || locator.getUint32(16, true) !== 1
+        || end64.getUint32(16, true) || end64.getUint32(20, true)
+        || end64.getBigUint64(24, true) !== end64.getBigUint64(32, true))) audit.direct = false
   }
+  else if (audit && view.getUint16(end + 8, true) !== count) audit.direct = false
   if (count > maxEntries) throw new Error('Too many ZIP entries')
+  const directoryOffset = offset, spans: { start: number; end: number }[] = []
+  const utf8 = new TextDecoder('utf-8', { fatal: true })
   for (let index = 0; index < count; index++) {
     const h = data(await bytes(file, offset, 46))
     if (h.getUint32(0, true) !== 0x02014b50) throw new Error('Invalid ZIP entry')
     const nameSize = h.getUint16(28, true), extraSize = h.getUint16(30, true)
     const fields = await bytes(file, offset + 46, nameSize + extraSize)
-    const name = new TextDecoder().decode(fields.subarray(0, nameSize))
-    let packed = h.getUint32(20, true), position = h.getUint32(42, true)
+    const nameBytes = fields.subarray(0, nameSize), flags = h.getUint16(8, true)
+    let name: string
+    try { name = utf8.decode(nameBytes) }
+    catch { name = new TextDecoder().decode(nameBytes); if (audit) audit.direct = false }
+    let packed = h.getUint32(20, true), size = h.getUint32(24, true), position = h.getUint32(42, true)
     const extra = data(fields.subarray(nameSize))
     for (let p = 0; p + 4 <= extra.byteLength;) {
       const tag = extra.getUint16(p, true), length = extra.getUint16(p + 2, true)
       if (tag === 1) {
         let q = p + 4
-        if (h.getUint32(24, true) === 0xffffffff) q += 8
+        if (size === 0xffffffff) { size = safeNumber(extra.getBigUint64(q, true)); q += 8 }
         if (packed === 0xffffffff) { packed = safeNumber(extra.getBigUint64(q, true)); q += 8 }
         if (position === 0xffffffff) position = safeNumber(extra.getBigUint64(q, true))
       }
       p += 4 + length
     }
     offset += 46 + nameSize + extraSize + h.getUint16(32, true)
-    if (name.endsWith('/') || /(^|\/)\.|^__MACOSX\//.test(name)) continue
-    if (h.getUint16(8, true) & 1) { yield { name, content: undefined }; continue }
+    const directory = name.endsWith('/')
+    const ignored = /(^|\/)\.|^__MACOSX\//.test(name)
+    if (audit) {
+      if (!safeArchiveName(name) || (!(flags & 0x800) && nameBytes.some(byte => byte >= 128))) audit.direct = false
+      if (!directory) {
+        audit.members++
+        audit.bytes += size
+        audit.ratio = Math.max(audit.ratio, size / Math.max(packed, 1))
+        if ((flags & ~0x80e) || (ignored !== name.startsWith('__MACOSX'))) audit.direct = false
+      }
+    }
+    if (directory || ignored) continue
+    if (flags & 1) { yield { name, content: undefined }; continue }
     const local = data(await bytes(file, position, 30)), method = h.getUint16(10, true)
     if (local.getUint32(0, true) !== 0x04034b50) throw new Error('Invalid ZIP local header')
     const start = position + 30 + local.getUint16(26, true) + local.getUint16(28, true)
     if (start + packed > file.size) throw new Error('ZIP entry exceeds file size')
-    yield { name, payload: file.slice(start, start + packed), method, content: method === 0 || method === 8 ? await prefix(file.slice(start, start + packed), method === 0 ? 'store' : 'raw') : undefined }
+    if (audit?.direct) {
+      const localName = await bytes(file, position + 30, local.getUint16(26, true))
+      audit.direct = (method === 0 || method === 8) && (method !== 0 || packed === size)
+        && local.getUint16(6, true) === flags && local.getUint16(8, true) === method
+        && localName.length === nameBytes.length && localName.every((byte, index) => byte === nameBytes[index])
+        && start + packed <= directoryOffset
+      spans.push({ start: position, end: start + packed })
+    }
+    const payload = file.slice(start, start + packed)
+    yield { name, payload, method, size, content: method === 0 || method === 8 ? await prefix(payload, method === 0 ? 'store' : 'raw') : undefined }
+  }
+  if (audit?.direct) {
+    spans.sort((left, right) => left.start - right.start)
+    audit.direct = offset === directoryEnd && offset - directoryOffset === directorySize
+      && spans.every((span, index) => index === 0 || spans[index - 1]!.end <= span.start)
   }
 }
 
@@ -170,11 +220,19 @@ export async function readLocalImaging(files: File[], suggestedModality: Modalit
 }
 
 /** Validate real headers before upload, including individual members of mixed archives. */
-export async function filterImagingFiles(files: File[], modality: Modality, maxEntries: number) {
-  const accepted: File[] = [], groups = new Map<string, LocalImagingSeries>()
-  let skipped = 0, inspected = 0
+export async function filterImagingFiles(files: File[], modality: Modality, limits: ImagingArchiveLimits) {
+  const { maxEntries, maxUncompressedBytes, maxCompressionRatio } = limits
+  const accepted: File[] = [], archives: File[] = [], groups = new Map<string, LocalImagingSeries>()
+  const scanned: (File | ScannedArchive)[] = []
+  const isNifti = (name: string) => /\.nii(\.gz)?$/i.test(name)
+  let skipped = 0, inspected = 0, archiveMembers = 0, archiveBytes = 0
+  const recordArchivePayload = (members: number, bytes: number) => {
+    archiveMembers += members
+    archiveBytes += bytes
+    if (archiveMembers > maxEntries) throw new Error('归档文件数量超过上限')
+    if (maxUncompressedBytes !== undefined && archiveBytes > maxUncompressedBytes) throw new Error('归档解压后大小超过上限')
+  }
   const inspect = async (header: Uint8Array | undefined, name: string) => {
-    if (++inspected > maxEntries) throw new Error('归档文件数量超过上限')
     if (!header) return false
     if (/\.nii\.gz$/i.test(name)) header = await prefix(new Blob([header as Uint8Array<ArrayBuffer>]), 'gzip', 540, true)
     const info = /\.nii(\.gz)?$/i.test(name) ? niftiInfo(header, name, modality) : dicomInfo(header)
@@ -189,22 +247,52 @@ export async function filterImagingFiles(files: File[], modality: Modality, maxE
   }
   for (const file of files) {
     if (/\.zip$/i.test(file.name)) {
-      for await (const entry of zipEntries(file, maxEntries)) {
+      const audit = { direct: maxUncompressedBytes !== undefined && maxCompressionRatio !== undefined, members: 0, bytes: 0, ratio: 0 }
+      const members: ZipMember[] = []
+      let allAccepted = true
+      for await (const entry of zipEntries(file, maxEntries, audit)) {
+        if (++inspected > maxEntries) throw new Error('归档文件数量超过上限')
         let valid = false
         try { valid = await inspect(entry.content, entry.name) } catch { /* Invalid members are filtered individually. */ }
-        if (!valid) { skipped++; continue }
-        if (!entry.payload) { skipped++; continue }
-        const content = entry.method === 0 ? entry.payload : new Blob([inflateSync(new Uint8Array(await entry.payload.arrayBuffer())) as Uint8Array<ArrayBuffer>])
-        accepted.push(new File([content], `${accepted.length}_${entry.name.split(/[\\/]/).pop()!}`))
+        if (!valid || !entry.payload) { skipped++; allAccepted = false; continue }
+        members.push({ name: entry.name, payload: entry.payload, method: entry.method, size: entry.size })
       }
+      if (!members.length) continue
+      const direct = audit.direct && allAccepted && !members.some(member => isNifti(member.name))
+          && maxCompressionRatio !== undefined && audit.ratio <= maxCompressionRatio
+      scanned.push({ file, audit, members, direct })
     } else {
+      if (++inspected > maxEntries) throw new Error('归档文件数量超过上限')
+      let valid = false
       try {
         // Compressed NIfTI needs only its header for classification.
         const header = await bytes(file, 0, HEADER_LIMIT)
-        if (await inspect(header, file.name)) accepted.push(file)
-        else skipped++
-      } catch { skipped++ }
+        valid = await inspect(header, file.name)
+      } catch { /* Invalid files are filtered individually. */ }
+      if (!valid) { skipped++; continue }
+      scanned.push(file)
     }
   }
-  return { files: accepted, local: { series: [...groups.values()], unreadable: skipped } }
+  const scannedArchives = scanned.filter((item): item is ScannedArchive => !(item instanceof File))
+  // Repacking mixed DICOM input as one ZIP preserves the existing order used
+  // by the server to deduplicate SOP instances across input files. The server
+  // still validates the original ZIP members and CRCs on the direct path.
+  const direct = maxUncompressedBytes !== undefined && scanned.every(item => item instanceof File ? isNifti(item.name) : item.direct)
+    && scannedArchives.reduce((sum, item) => sum + item.audit.members, 0) <= maxEntries
+    && scannedArchives.reduce((sum, item) => sum + item.audit.bytes, 0) <= maxUncompressedBytes
+  for (const item of scanned) {
+    if (item instanceof File) {
+      if (!isNifti(item.name)) recordArchivePayload(1, item.size)
+      accepted.push(item)
+    } else if (direct) {
+      archives.push(item.file)
+    } else {
+      for (const member of item.members) {
+        if (!isNifti(member.name)) recordArchivePayload(1, member.size)
+        const content = member.method === 0 ? member.payload : new Blob([inflateSync(new Uint8Array(await member.payload.arrayBuffer())) as Uint8Array<ArrayBuffer>])
+        accepted.push(new File([content], `${accepted.length}_${member.name.split(/[\\/]/).pop()!}`))
+      }
+    }
+  }
+  return { files: accepted, archives, local: { series: [...groups.values()], unreadable: skipped } }
 }

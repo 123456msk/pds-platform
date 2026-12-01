@@ -140,7 +140,7 @@ async function retryReader() {
 }
 // Workflow refresh replaces job objects. A stable scalar key preserves the
 // displayed result and selection while its actual source version is unchanged.
-watch(() => `${props.examinationId}:${props.alignmentJob?.id ?? ''}:${props.alignmentJob?.result.review_status ?? ''}`, () => {
+watch(() => `${props.examinationId}:${props.alignmentJob?.id ?? ''}:${props.alignmentJob?.result.revision?.id ?? ''}:${props.alignmentJob?.status ?? ''}`, () => {
   ++context; ++loadGeneration; clearPoll(); busy.value = false; targetsBusy.value = false
   readerOpen.value = false; targetsError.value = ''; requestedTargets.clear(); result.value = undefined; error.value = ''
   void load()
@@ -157,10 +157,11 @@ onBeforeUnmount(() => {
         <p v-if="busy" role="status">正在提交热力图任务…</p>
         <p v-else-if="ready">查看完整 MRI、PET 及前列腺内的摄取热力图<span v-if="targetsReady"> · {{ targets.length }} 个靶点</span></p>
         <p v-else-if="running" role="status">{{ result?.stage || '正在生成热力图' }}</p>
+        <p v-else-if="alignmentJob?.result.pet_alignment_status === 'reference_unverified'">{{ alignmentJob.result.pet_alignment_reason }}</p>
         <p v-else-if="result?.status === 'stale'">对齐或前列腺轮廓已更新，请重新生成。</p>
         <p v-else-if="legacy">当前结果为旧版热点，请生成连续热力图。</p>
         <p v-else-if="result?.can_generate">生成前列腺区域的 PET 摄取图和靶点。</p>
-        <p v-else>完成并确认跨模态对齐后即可查看。</p>
+        <p v-else>完成跨模态对齐后即可查看。</p>
       </div>
       <div class="psma-actions">
         <template v-if="ready">

@@ -7,7 +7,7 @@ from app.modules.analysis.contracts import AnalysisError, MaskSet, PipelineConte
 from app.modules.analysis.geometry import spatial_image, write_image, same_grid
 from app.modules.analysis.image_inputs import shared_reference
 from app.modules.imaging.spatial import native_crop
-from .transforms import transform_matrix, spatial_link
+from .transforms import sample_mask, transform_matrix, spatial_link
 
 
 def registration_volume(context: PipelineContext, kind: str) -> tuple[sitk.Image, dict]:
@@ -154,7 +154,7 @@ def align_mr(context: PipelineContext, source: MaskSet, kind: str, reference_id:
             raise AnalysisError(f'{kind.upper()} 配准前的 MRI 标注与参考影像网格不一致')
         if not full_mask_projection:
             image = native_crop(image, source_extent, source_axis)
-        mapped = sitk.Resample(image, fixed, transform, sitk.sitkNearestNeighbor, 0, sitk.sitkUInt8)
+        mapped = sample_mask(image, fixed, transform)
         masks[zone] = write_image(mapped, results_dir / mask_filename(kind, zone))
     # Keep the complete original 4D DWI. The masks are spatial 3D volumes.
     to_reference = mri_to_reference @ transform_matrix(transform)

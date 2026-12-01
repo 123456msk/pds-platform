@@ -71,8 +71,12 @@ export function worldToVoxel(world: Vec3, geometry: ExternalGeometry): Vec3 {
 /** Compose provider registration with native image geometry; never change the stored image grid. */
 export function referenceGeometry(geometry:ExternalGeometry,source:ReadingSource):ExternalGeometry{
   const matrix=source.image.geometry?.to_reference_lps
+  if (geometry.origin.some(value => !Number.isFinite(value)) || geometry.dimensions.some(size => !Number.isSafeInteger(size) || size < 1))
+    throw new Error('影像空间无效')
+  worldToVoxel(geometry.origin, geometry)
   if(!matrix)return geometry
-  if(matrix.length!==4||matrix.some(row=>row.length!==4||row.some(value=>!Number.isFinite(value))))throw new Error('配准变换无效')
+  if(matrix.length!==4||matrix.some(row=>row.length!==4||row.some(value=>!Number.isFinite(value)))
+    ||matrix[3].some((value,i)=>Math.abs(value-(i===3?1:0))>1e-8))throw new Error('配准变换无效')
   const origin=[0,1,2].map(row=>matrix[row][3]+geometry.origin.reduce((sum,value,axis)=>sum+matrix[row][axis]*value,0)) as Vec3
   const spacing:Vec3=[0,0,0],direction:number[]=[]
   for(let axis=0;axis<3;axis++){
@@ -81,11 +85,13 @@ export function referenceGeometry(geometry:ExternalGeometry,source:ReadingSource
     if(spacing[axis]<1e-8)throw new Error('配准变换不可逆')
     direction.push(...column.map(value=>value/spacing[axis]))
   }
-  return {...geometry,origin,spacing,direction:direction as ReadingVolume['direction']}
+  const result={...geometry,origin,spacing,direction:direction as ReadingVolume['direction']}
+  worldToVoxel(result.origin,result)
+  return result
 }
 export function canLinkSources(first: ReadingSource | null, second: ReadingSource | null): boolean {
-  if (!first || !second) return false
-  if (first.image === second.image || first.id === second.id) return true
+  if (!first || !second || first.id === second.id) return false
+  if (first.image === second.image) return true
   const a = first.image.geometry, b = second.image.geometry
   return !!(a?.spatial_verified && b?.spatial_verified && a.reference_id && a.reference_id === b.reference_id)
 }

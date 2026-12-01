@@ -136,7 +136,7 @@ def available_inputs(db: Session, examination_id: int) -> list[dict]:
         except (OSError, ValueError, TypeError, AttributeError, nib.filebasedimages.ImageFileError, storage.StorageError):
             shape, metadata = [], {}
         geometry = metadata.get('geometry', {})
-        result.append({'id': series.id, 'series_type': series.series_type, 'description': series.series_description,
+        result.append({'id': series.id, 'modality': series.modality, 'series_type': series.series_type, 'description': series.series_description,
             'shape': shape, 'review_status': series.review_status, 'conversion_status': series.conversion_status,
             'parse_status': series.parse_status,
             'can_analyze': series.series_type in SERIES_TYPES.values() and series.review_status == 'confirmed'

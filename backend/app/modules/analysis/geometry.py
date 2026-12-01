@@ -19,10 +19,13 @@ def same_grid(left: sitk.Image, right: sitk.Image) -> bool:
         (left.GetSpacing(), right.GetSpacing()), (left.GetOrigin(), right.GetOrigin()), (left.GetDirection(), right.GetDirection())))
 
 
-def validate_masks(mask_set: MaskSet, *, require_model_topology=False) -> dict:
+def validate_masks(mask_set: MaskSet, *, require_model_topology=False, zones=ZONES, require_nonempty=False) -> dict:
     """Check independently editable masks, with optional checks for fresh model output."""
-    if set(mask_set.masks) != set(ZONES):
-        raise AnalysisError(f"{mask_set.kind} 必须包含 WG、PZ、TZ 三个独立 mask")
+    if set(mask_set.masks) != set(zones):
+        if zones == ZONES:
+            raise AnalysisError(f"{mask_set.kind} 必须包含 WG、PZ、TZ 三个独立 mask")
+        expected = '、'.join(zone.upper() for zone in zones)
+        raise AnalysisError(f"{mask_set.kind} 必须包含 {expected} 掩膜")
     from app.modules.imaging.spatial import describe_image
 
     def read_grid(path):
@@ -38,7 +41,7 @@ def validate_masks(mask_set: MaskSet, *, require_model_topology=False) -> dict:
     # header and leave the decoded mask arrays in their original voxel order.
     _, reference = read_grid(mask_set.image)
     counts, arrays = {}, {}
-    for zone in ZONES:
+    for zone in zones:
         image, geometry = read_grid(mask_set.masks[zone])
         if (image.ndim != 3 or geometry['shape'] != reference['shape'] or
                 not all(np.allclose(geometry[key], reference[key], atol=1e-4, rtol=0)
@@ -49,9 +52,9 @@ def validate_masks(mask_set: MaskSet, *, require_model_topology=False) -> dict:
         if not binary:
             raise AnalysisError(f"{mask_set.kind}/{zone} 不是二值 mask")
         counts[zone] = int(np.count_nonzero(array))
+        if (require_nonempty or require_model_topology) and not counts[zone]:
+            raise AnalysisError(f"{mask_set.kind}/{zone} 模型输出为空")
         if require_model_topology:
-            if not counts[zone]:
-                raise AnalysisError(f"{mask_set.kind}/{zone} 模型输出为空")
             arrays[zone] = array.astype(np.uint8, copy=False)
     if require_model_topology:
         if np.any(arrays['pz'] & arrays['tz']):

@@ -6,6 +6,7 @@ import { ArrowRight, Download, Upload, Lock, Plus, RefreshRight, Search } from '
 import { patientsApi } from '../api/patients'
 import { useAuthStore } from '../stores/auth'
 import PatientFormDialog from '../components/PatientFormDialog.vue'
+import { formatPatientAge } from '../utils/patientAge'
 import CaseTransferDialog from '../components/CaseTransferDialog.vue'
 import type { Page, PatientRecord } from '../types'
 const auth=useAuthStore()
@@ -53,7 +54,7 @@ onBeforeUnmount(()=>window.removeEventListener('focus',refreshOnFocus))
       <ElTableColumn prop="patient_number" label="患者编号" min-width="160"><template #default="{row}"><ElButton link type="primary" @click="enterPatient(row.id)">{{ row.patient_number }}</ElButton></template></ElTableColumn>
       <ElTableColumn prop="name" label="姓名" min-width="100" />
       <ElTableColumn label="性别" width="90"><template #default="{row}">{{ sexLabels[row.sex as keyof typeof sexLabels] }}</template></ElTableColumn>
-      <ElTableColumn label="年龄" width="85"><template #default="{row}">{{ row.age }} 岁</template></ElTableColumn>
+      <ElTableColumn label="年龄" width="85"><template #default="{row}">{{ formatPatientAge(row.age) }}</template></ElTableColumn>
       <ElTableColumn label="联系电话" min-width="130"><template #default="{row}">{{ row.phone||'—' }}</template></ElTableColumn>
       <ElTableColumn label="检查次数" width="100"><template #default="{row}">{{ row.exam_count }} 次</template></ElTableColumn>
       <ElTableColumn label="最近检查" min-width="120"><template #default="{row}">{{ row.last_exam_date||'暂无检查' }}</template></ElTableColumn>

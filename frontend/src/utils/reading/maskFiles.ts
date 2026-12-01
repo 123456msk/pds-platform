@@ -5,7 +5,7 @@ import type { Vec3 } from './types'
 
 const DIRECTORY_PREFIX = 'pds-reading-mask-work-v1-'
 export const MASK_WORK_DIRECTORY = DIRECTORY_PREFIX + randomId()
-export interface MaskMovePreview { ids: string[]; delta: Vec3; axis: 0 | 1 | 2 }
+export interface MaskMovePreview { ids: string[]; delta: Vec3; axis: 0 | 1 | 2; origin?: 'numeric' }
 interface Operation { before: Map<string, File>; after: Map<string, File>; beforeVersion: number; afterVersion: number; undo(): void; redo(): void; memoryBytes: number }
 interface State { savedFiles: Map<string, File>; files: Map<string, File>; revision: ShallowRef<number>; preview: ShallowRef<MaskMovePreview | null>; busy: ShallowRef<boolean>; lifecycle: AbortController; version: number; savedVersion: number; undo: Operation[]; redo: Operation[] }
 const states = new Map<string, State>(), diskFiles = new Map<File, { sourceId: string; path: string }>()

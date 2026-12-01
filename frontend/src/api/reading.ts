@@ -66,6 +66,8 @@ export interface ReadingMask extends ReadingImage {
 export interface ProstateSliceRange {
   axis: 0 | 1 | 2
   count: number
+  /** Sum of foreground voxels across prostate masks at each native slice. */
+  occupied_counts?: number[]
   /** Inclusive native voxel indices. */
   range: { start: number; end: number } | null
 }
@@ -82,6 +84,7 @@ export interface ReadingSource {
   review_status: string
   is_current: boolean
   editable: boolean
+  can_remap_mri?: boolean
   image: ReadingImage
   masks: ReadingMask[]
 }
@@ -112,8 +115,12 @@ export interface MaskSaveResult {
   validation_issues: { kind: string; issues: string[] }[]
   workflow: Workflow
 }
-function acceptSavedRevision(id: number, result: MaskSaveResult) {
-  // The new job must be bound to its examination before a job-only confirmation mutation.
+export interface MriRemapResult extends Omit<MaskSaveResult, 'can_confirm' | 'mask_revision'> {
+  mask_revision: string
+  mapped_modalities: ReadingKind[]
+  skipped_modalities?: { kind: ReadingKind; reason: string }[]
+}
+function acceptSavedRevision<T extends { workflow: Workflow }>(id: number, result: T) {
   registerRecordResponse(`/examinations/${id}/workflow`, result.workflow)
   window.dispatchEvent(new CustomEvent('pds:workflow-updated', { detail: { examinationId: id, workflow: result.workflow } }))
   return result
@@ -145,12 +152,18 @@ export const readingApi = {
       method: 'POST',
       body: JSON.stringify({ job_id: source.job_id, kind: source.kind, base_source_id: source.id, ...revisionBase(source), masks }),
     }, 120000).then(result => acceptSavedRevision(id, result)),
-  saveFiles: async (id: number, source: ReadingSource, masks: { zone: string; file: File }[]) => {
+  remapMri: (id: number, jobId: number, maskRevision: string) =>
+    request<MriRemapResult>(`/examinations/${id}/reading/jobs/${jobId}/remap-mri`, {
+      method: 'POST',
+      body: JSON.stringify({ mask_revision: maskRevision }),
+    }, 120000).then(result => acceptSavedRevision(id, result)),
+  saveFiles: async (id: number, source: ReadingSource, masks: { zone: string; file: File }[], displayCounts?: number[]) => {
     const base = revisionBase(source)
     const body = new FormData()
     body.set('job_id', String(source.job_id)); body.set('kind', source.kind); body.set('base_source_id', source.id)
     body.set('base_grid_id', base.base_grid_id); body.set('base_image_content_id', base.base_image_content_id)
     body.set('base_mask_revision', base.base_mask_revision || 'initial')
+    if (displayCounts) body.set('display_counts', JSON.stringify(displayCounts))
     for (const { zone, file } of masks) {
       if (file.name.endsWith('.nii.gz')) {
         body.append('mask_files', file, `${zone}.nii.gz`)

@@ -1,4 +1,4 @@
-import type { ReadingSource, VoxelChange } from '../../api/reading'
+import type { ProstateSliceRange, ReadingSource, VoxelChange } from '../../api/reading'
 import { randomId } from '../randomId'
 import type { Vec3 } from './types'
 import { getMaskDraft, LEGACY_MASK_ID } from './maskDrafts'
@@ -8,14 +8,28 @@ import type { SliceEditSnapshot } from './sliceEditHistory'
 import { externalGeometry, getExternalEdits, getExternalMaskEdits, snapshotExternalMaskEdits, restoreExternalMaskEdits, clearBakedExternalEdits } from './externalMasks'
 import { MASK_WORK_DIRECTORY, maskFileState, maskWorkingSource, registerMaskWorkFile, commitMaskFileOperation, releaseMaskWorkFiles, ensureMaskWorkspace, isMaskFileStateCurrent } from './maskFiles'
 import { readingSourceTransport } from './sourceTransport'
+import { headToFootAxis } from './headToFoot'
 
 const merge=(saved:VoxelChange[],draft:VoxelChange[])=>[...new Map([...saved,...draft].map(change=>[change.index,change.label]))].map(([index,label])=>({index,label}))
-export function movingMaskIds(source:ReadingSource,selectedId:string){
-  if(!source.editable)throw new Error('当前影像不可编辑')
-  if(!source.masks.some(mask=>(mask.id||mask.zone)===selectedId))throw new Error('请选择要平移的 Mask')
-  return[selectedId]
+const movedRanges = new WeakMap<File, { sequence: number; range: ProstateSliceRange }>()
+let moveSequence = 0
+export function movedMaskRange(state: ReturnType<typeof maskFileState>) {
+  let latest: ReturnType<typeof movedRanges.get>
+  for (const [id, file] of state.files) {
+    if (state.savedFiles.get(id) === file) continue
+    const move = movedRanges.get(file)
+    if (move && (!latest || move.sequence > latest.sequence)) latest = move
+  }
+  return latest?.range
 }
-async function produce(source:ReadingSource,ids:string[],delta:Vec3,state:ReturnType<typeof maskFileState>,onProgress?:(value:number)=>void){
+export function movingMaskIds(source: ReadingSource, selected: string | readonly string[]) {
+  if (!source.editable) throw new Error('当前影像不可编辑')
+  const ids = typeof selected === 'string' ? [selected] : [...new Set(selected)]
+  const available = new Set(source.masks.map(mask => mask.id || mask.zone))
+  if (!ids.length || ids.some(id => !available.has(id))) throw new Error('请选择要平移的掩膜')
+  return ids
+}
+async function produce(source:ReadingSource,ids:string[],delta:Vec3,state:ReturnType<typeof maskFileState>,onProgress?:(value:number)=>void,displayCounts?:number[]){
   const buffered = typeof navigator.storage?.getDirectory !== 'function'
   if (!buffered) await ensureMaskWorkspace()
   if(!isMaskFileStateCurrent(source.id,state))throw new DOMException('掩膜处理已取消','AbortError')
@@ -30,7 +44,7 @@ async function produce(source:ReadingSource,ids:string[],delta:Vec3,state:Return
   const maskChanges=Object.fromEntries(ids.map(id=>[id,merge(getExternalMaskEdits(source,id),getMaskDraft(source.id,id).history.getChanges())]))
   if(!isMaskFileStateCurrent(source.id,state))throw new DOMException('掩膜处理已取消','AbortError')
   const signal=state.lifecycle.signal,paths=ids.map(()=>`${Date.now()}-${randomId()}.nii`),stageKeys=ids.map(()=>'mask-move-'+randomId())
-  return new Promise<{files:{id:string;file:File;path:string}[];movedVoxels:number;clippedVoxels:number}>((resolve,reject)=>{
+  return new Promise<{files:{id:string;file:File;path:string}[];movedVoxels:number;clippedVoxels:number;glandExtent?:ProstateSliceRange}>((resolve,reject)=>{
     const worker=new Worker(new URL('./maskMove.worker.ts',import.meta.url),{type:'module'})
     let settled=false
     const removePartial=async()=>{await Promise.all(stageKeys.map(key=>releaseNiftiFile(key,buffered).catch(()=>{})));if(buffered)return;try{const dir=await(await navigator.storage.getDirectory()).getDirectoryHandle(MASK_WORK_DIRECTORY);for(const path of paths)await dir.removeEntry(path).catch(()=>{})}catch{/* Output directory may not have been created. */}}
@@ -52,11 +66,11 @@ async function produce(source:ReadingSource,ids:string[],delta:Vec3,state:Return
       resolve(data)
     }
     worker.onerror=event=>fail(new Error(event.message||'掩膜处理器启动失败'))
-    try{worker.postMessage({source:readingSourceTransport(working),geometry,ids:[...ids],delta:[...delta],paths,stageKeys,changes,maskChanges,directory:MASK_WORK_DIRECTORY,buffered,cacheScope:getReadingCacheScope()})}catch(error){fail(error)}
+    try{worker.postMessage({source:readingSourceTransport(working),geometry,axialAxis:headToFootAxis(source.image.geometry)?.axis,displayCounts,ids:[...ids],delta:[...delta],paths,stageKeys,changes,maskChanges,directory:MASK_WORK_DIRECTORY,buffered,cacheScope:getReadingCacheScope()})}catch(error){fail(error)}
   })
 }
 /** Disk-backed whole-mask transaction; undo retains File handles and only existing brush deltas. */
-export async function translateMask(source:ReadingSource,selectedId:string,delta:Vec3,onProgress?:(value:number)=>void){
+export async function translateMask(source:ReadingSource,selected:string|readonly string[],delta:Vec3,onProgress?:(value:number)=>void,displayRange?:ProstateSliceRange){
   if(source.masks.some(mask=>!mask.id)){
     if(getExternalEdits(source).length||getMaskDraft(source.id,LEGACY_MASK_ID).history.getChanges().length)throw new Error('请先保存旧版分区草稿为新版本，再单独移动掩膜')
     source={...source,masks:source.masks.map(mask=>({...mask,id:mask.id||mask.zone}))}
@@ -64,14 +78,28 @@ export async function translateMask(source:ReadingSource,selectedId:string,delta
   const state=maskFileState(source.id)
   if(state.busy.value)throw new Error('正在处理掩膜，请稍候')
   if(!delta.some(Boolean)){state.preview.value=null;return{movedVoxels:0,clippedVoxels:0}}
-  const ids=movingMaskIds(source,selectedId),legacy=!source.masks.some(mask=>mask.id),draftIds=legacy?[LEGACY_MASK_ID]:ids
+  const ids=movingMaskIds(source,selected),legacy=!source.masks.some(mask=>mask.id),draftIds=legacy?[LEGACY_MASK_ID]:ids
   const snapshots=draftIds.map(id=>({id,snapshot:getMaskDraft(source.id,id).history.snapshot()})),saved=snapshotExternalMaskEdits(source,ids)
   state.busy.value=true
   let produced:File[]=[]
   try{
-    const output=await produce(source,ids,delta,state,onProgress)
+    const counts = displayRange?.occupied_counts?.slice()
+    if (counts && displayRange) {
+      // Unmoved layers retain their independent brush history after this operation.
+      for (const mask of source.masks) {
+        const id = mask.id || mask.zone, history = getMaskDraft(source.id, id).history
+        if (ids.includes(id) || !history.dirty) continue
+        const edits = history.occupancyChanges(source.image.shape as Vec3, displayRange.axis)
+        for (let i = 0; i < counts.length; i++) counts[i] = Math.max(0, counts[i]! - edits.additions[i]! + edits.removals[i]!)
+      }
+    }
+    const output=await produce(source,ids,delta,state,onProgress,counts)
     produced=output.files.map(item=>item.file)
     if(!isMaskFileStateCurrent(source.id,state))throw new DOMException('掩膜处理已取消','AbortError')
+    if (output.glandExtent) {
+      const move = { sequence: ++moveSequence, range: output.glandExtent }
+      for (const file of produced) movedRanges.set(file, move)
+    }
     let after:{id:string;snapshot:SliceEditSnapshot}[]=snapshots.map(item=>({id:item.id,snapshot:{baseline:new Map(),values:new Map(),undo:[],redo:[]}}))
     const memoryBytes=snapshots.reduce((sum,item)=>sum+(item.snapshot.values.size+item.snapshot.baseline.size)*48+[...item.snapshot.undo,...item.snapshot.redo].reduce((s,step)=>s+step.length*32,0),0)+[...saved.masks.values()].reduce((sum,map)=>sum+map.size*48,0)+saved.legacy.size*48
       +(typeof navigator.storage?.getDirectory==='function'?0:produced.reduce((sum,file)=>sum+file.size,0))

@@ -230,7 +230,10 @@ def _row(model):
 def _valid_patient(values):
     fields = {key: values.get(key, '') for key in ('patient_number', 'name', 'sex', 'phone', 'notes')}
     fields['sex'] = fields['sex'] or 'unknown'
-    fields['age'] = int(values.get('age', ''))
+    age = values.get('age')
+    if isinstance(age, str):
+        age = int(age) if age.strip() else None
+    fields['age'] = age
     return PatientInput(**fields).model_dump()
 
 
@@ -278,7 +281,7 @@ def _native_plan(manifest, names):
 
 def _csv_plan(content, names):
     reader = csv.DictReader(io.StringIO(content.lstrip('\ufeff')))
-    if not set(CSV_FIELDS[:6]).issubset(reader.fieldnames or []):
+    if not {'patient_number', 'name', 'exam_number', 'exam_date'}.issubset(reader.fieldnames or []):
         raise ValueError('CSV 缺少必填列，请下载模板')
     groups, rows = {}, []
     for line, values in enumerate(reader, 2):

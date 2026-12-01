@@ -10,6 +10,7 @@ from sqlalchemy.exc import ArgumentError
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_REDIS_URL = "redis://127.0.0.1:6379/0"
 DEFAULT_MODEL_ROOT = BACKEND_ROOT / "artifacts" / "models"
+CENTROID_ALIGNMENT_PROVIDER = "prostate_centroid_v1"
 
 
 def _load_config():
@@ -132,7 +133,7 @@ class Settings:
     model_root: Path = DEFAULT_MODEL_ROOT
     localization_provider: str = "manual_slice_range_v1"
     segmentation_provider: str = "nnunet_prostate_zones_v1"
-    alignment_provider: str = "landmarks_and_mr_rigid_v1"
+    alignment_provider: str = CENTROID_ALIGNMENT_PROVIDER
     prediction_provider: str = "pet_radiomics_gbdt_v1"
 
     @classmethod
@@ -154,7 +155,7 @@ class Settings:
             model_root=_path("models", "root", "PDS_MODEL_ROOT", DEFAULT_MODEL_ROOT),
             localization_provider=_value("analysis", "localization_provider", "PDS_LOCALIZATION_PROVIDER", "manual_slice_range_v1"),
             segmentation_provider=_value("analysis", "segmentation_provider", "PDS_SEGMENTATION_PROVIDER", "nnunet_prostate_zones_v1"),
-            alignment_provider=_value("analysis", "alignment_provider", "PDS_ALIGNMENT_PROVIDER", "landmarks_and_mr_rigid_v1"),
+            alignment_provider=_value("analysis", "alignment_provider", "PDS_ALIGNMENT_PROVIDER", CENTROID_ALIGNMENT_PROVIDER),
             prediction_provider=_value("analysis", "prediction_provider", "PDS_PREDICTION_PROVIDER", "pet_radiomics_gbdt_v1"),
         )
         if production and not settings.cookie_secure:

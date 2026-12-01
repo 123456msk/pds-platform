@@ -15,7 +15,7 @@ export interface ClinicalReport {
   id: number | null; status: string; revision: number; risk_level: string; archived: boolean
   document: ReportContent & { author?: Actor; reviewer?: Actor; finalized?: Actor; ai_result?: AiDraft }
   operator?: { id: number; name: string; department: string }
-  patient: { psa?: number|null; ft_psa?:number|null; name: string; sex: string; age: number; patient_number: string; exam_number: string; exam_date: string }
+  patient: { psa?: number|null; ft_psa?:number|null; name: string; sex: string; age: number|null; patient_number: string; exam_number: string; exam_date: string }
   history: { revision: number; action: string; actor: Actor; reason: string; before: unknown; after: { document: Partial<ReportContent>; status: string; risk_level: string } }[]
 }
 export type ReportAction = 'save' | 'finalize' | 'submit' | 'approve' | 'return' | 'amend'

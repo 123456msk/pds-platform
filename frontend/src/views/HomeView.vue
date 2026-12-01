@@ -12,7 +12,7 @@ const router = useRouter()
 const cards = computed(() => data.value ? [
   { label: '患者数', value: data.value.counts.total_patients, hint: '所选日期内有检查的患者' },
   { label: '检查数', value: data.value.counts.total_examinations, hint: '按检查日期统计' },
-  { label: '完成分析例数', value: data.value.counts.completed, hint: '分割与对齐已确认，风险评估已完成，每次检查计一例' },
+  { label: '完成分析例数', value: data.value.counts.completed, hint: '分割、对齐和风险评估均已完成，每次检查计一例' },
   { label: '待处理例数', value: data.value.counts.pending + data.value.counts.running + data.value.counts.failed, hint: `执行中 ${data.value.counts.running} · 失败 ${data.value.counts.failed}` },
 ] : [])
 const riskRows = computed(() => data.value ? [

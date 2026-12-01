@@ -8,7 +8,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from app.core.security import require_roles, db_session, audit
-from app.models import Examination, Patient, ImagingSeries, ImagingStudy, AnalysisJob, Report, now
+from app.models import Examination, ImagingSeries, ImagingStudy, AnalysisJob, Report, now
+from app.modules.patients.dashboard import prediction_age_current
 from . import service, providers, tasks
 from .schemas import AnalysisInput, SliceRange, ClinicalInput
 from .api import job_view
@@ -35,8 +36,9 @@ def choices(db, exam):
 def _workflow_jobs(db, examination_id):
     # DICOM snapshots contain every source instance. The workflow uses only
     # stage ancestry and range geometry, not the multi-megabyte input archive.
-    snapshot_keys = ('phase', 'workflow_revision', 'parent_job_id', 'parent_mask_revision', 'historical_import', 'spatial_contract', 'mri_range', 'ct_range')
-    names = ('id', 'job_no', 'patient_id', 'examination_id', 'modality', 'status', 'progress',
+    snapshot_keys = ('phase', 'workflow_revision', 'clinical_revision', 'clinical', 'clinical_defaulted', 'parent_job_id', 'parent_mask_revision',
+                     'historical_import', 'spatial_contract', 'mri_range', 'ct_range')
+    names = ('id', 'job_no', 'patient_id', 'examination_id', 'modality', 'status', 'progress', 'volume_id', 'output_path',
              'stage', 'attempts', 'error', 'created_at', 'started_at', 'finished_at', 'provider_snapshot', 'result')
     statement = select(*(getattr(AnalysisJob, name) for name in names),
         *(AnalysisJob.input_snapshot[key].label('snapshot_' + key) for key in snapshot_keys),
@@ -84,37 +86,58 @@ def analysis_history(jobs):
     return records
 
 
-def stage_states(chain, jobs):
+def stage_states(exam, chain, jobs):
     """Describe invalidated downstream results without altering their historical snapshots."""
+    clinical_revision = (exam.workflow or {}).get('clinical_revision', 0)
     result = {}
     for index, phase in enumerate(PHASES):
         current = chain.get(phase)
         previous = next((job for job in jobs if (job.input_snapshot or {}).get('phase') == phase), None)
         if current is not None:
-            status = current.status
-            if status == 'succeeded' and phase != 'prediction':
-                status = 'confirmed' if current.result.get('review_status') == 'confirmed' else 'pending_confirmation'
             reason = ''
             if (previous and previous.id > current.id and previous.status in {'failed', 'canceled'}
                     and previous.input_snapshot.get('workflow_revision') == current.input_snapshot.get('workflow_revision')
+                    and previous.input_snapshot.get('clinical_revision', 0) == current.input_snapshot.get('clinical_revision', 0)
+                    and (phase != 'prediction' or prediction_age_current(exam, previous.input_snapshot))
                     and previous.input_snapshot.get('parent_job_id') == current.input_snapshot.get('parent_job_id')
                     and (previous.input_snapshot.get('parent_mask_revision') or '') == (current.input_snapshot.get('parent_mask_revision') or '')):
                 reason = '最近一次重跑失败，仍可使用上一版结果' if previous.status == 'failed' else '重跑已取消，仍可使用上一版结果'
-            result[phase] = {'status': status, 'job_id': current.id, 'reason': reason}
+            result[phase] = {'status': current.status, 'job_id': current.id, 'reason': reason}
         elif previous is not None:
+            reason = '前置结果或输入影像已更新，需重新执行'
+            if phase == 'prediction':
+                clinical_changed = (previous.input_snapshot.get('clinical_revision', 0) != clinical_revision
+                                    or not prediction_age_current(exam, previous.input_snapshot))
+                reason = ('资料已更新，需重新评估' if clinical_changed
+                          else '前置结果或输入影像已更新，需重新评估')
             result[phase] = {'status': 'needs_rerun', 'previous_job_id': previous.id,
-                'reason': '前置结果或输入影像已更新，需重新评估' if phase == 'prediction'
-                else '前置结果或输入影像已更新，需重新执行并确认'}
+                'reason': reason}
         else:
-            result[phase] = {'status': 'not_started', 'reason': '等待上一步结果确认' if index else ''}
+            result[phase] = {'status': 'not_started', 'reason': '等待上一步完成' if index else ''}
     return result
+
+
+def examination_modalities(registered, series):
+    reviewed = {row['modality'] for row in series if row['review_status'] == 'confirmed'}
+    kinds = reviewed or set(registered or [])
+    has_ct = bool(kinds & {'CT', 'PSMA PET/CT'})
+    has_pet = bool(kinds & {'PET', 'PSMA PET', 'PSMA PET/CT'})
+    labels = []
+    if has_pet:
+        labels.append('PSMA PET/CT' if has_ct else 'PSMA PET')
+    elif has_ct:
+        labels.append('CT')
+    if kinds & {'MRI', 'T2WI', 'DWI', 'ADC'}:
+        labels.append('MRI')
+    return labels
 
 
 def state(db, exam):
     readiness = service.input_readiness(db, exam.id)
     rows, selected, problems = readiness['series'], readiness['selected_series'], readiness['problems']
     chain, jobs = current_jobs(db, exam, summaries=True)
-    stages_info = stage_states(chain, jobs)
+    workflow = exam.workflow or {}
+    stages_info = stage_states(exam, chain, jobs)
     history = analysis_history(jobs)
     current_ids = {job.id for job in chain.values()}
     for item in history:
@@ -130,7 +153,6 @@ def state(db, exam):
     if report_ready:
         from app.modules.reports.ai_draft import report_evidence_current
         report_ready = report_evidence_current(db, exam, report, chain=chain)
-    workflow = exam.workflow or {}
     archived = bool(report and report.status == 'confirmed' and workflow.get('archived_report_id') == report.id and report_ready)
     label = '待导入' if not rows else '待核查' if problems else '待分析'
     if prediction_complete:
@@ -139,22 +161,26 @@ def state(db, exam):
         label = '分析中'
     elif any(job.status == 'failed' for job in chain.values()):
         label = '分析失败'
-    elif any(stage['status'] == 'pending_confirmation' for stage in stages_info.values()):
-        label = '待确认分析结果'
+    elif stages_info['alignment']['status'] == 'succeeded':
+        label = '待风险评估' if chain['alignment'].result.get('pet_alignment_status', 'aligned') == 'aligned' else 'PET 掩膜待映射'
+    elif stages_info['segmentation']['status'] == 'succeeded':
+        label = '待对齐'
     if report and report.status == 'confirmed' and report_ready:
         label = '待归档'
     if archived:
         label = '已归档'
     if problems and not archived:
         label = '待核查' if rows else '待导入'
-    patient = db.get(Patient, exam.patient_id)
-    return {'exam_number': exam.exam_number, 'patient_name': patient.name, 'patient_id': exam.patient_id,
+    patient = exam.patient
+    return {'exam_number': exam.exam_number, 'exam_date': exam.exam_date.isoformat(),
+        'exam_modalities': examination_modalities(exam.modalities, rows),
+        'patient_name': patient.name, 'patient_id': exam.patient_id, 'patient_sex': patient.sex,
         'status_label': label, 'series': rows, 'selected_series': selected, 'problems': problems,
         'images_reviewed': readiness['images_reviewed'], 'analysis_enabled': readiness['analysis_enabled'],
         'images_pending': readiness['images_pending'], 'active_imports': readiness['active_imports'],
-        'clinical': workflow.get('clinical', {}), 'archived': archived,
+        'clinical': {**(workflow.get('clinical') or {}), 'age': patient.age}, 'archived': archived,
         'report_reset_revision': workflow.get('report_reset', {}).get('revision', 0),
-        'model_stages': [], 'stages': {k: job_view(v) for k,v in chain.items()},
+        'model_stages': [], 'stages': {k: job_view(v, refresh_mri_position=k == 'segmentation') for k,v in chain.items()},
         'jobs': history, 'stage_states': stages_info,
         'report': {'id': report.id, 'status': report.status, 'summary': report.summary, 'risk_level': report.risk_level} if report else None,
         'cards': [{'key':'images','title':'影像导入与核查','status':'已核查' if not problems else label if label in ['待导入','待核查'] else '待核查','enabled':True},
@@ -165,22 +191,40 @@ def state(db, exam):
 
 @router.get('/examinations/{eid}/workflow')
 def get_workflow(eid:int, request:Request, user=Depends(clinical), db:Session=Depends(db_session)):
-    result=state(db, examination(db,eid))
-    result['model_stages']=[s for s in providers.catalog(request.app.state.settings) if s['id'] in PHASES]
+    return workflow_with_models(db, examination(db, eid), request.app.state.settings)
+
+
+def workflow_with_models(db, exam, settings):
+    result = state(db, exam)
+    result['model_stages'] = [s for s in providers.catalog(settings) if s['id'] in PHASES]
     # 模型限制按 provider 隔离，后续替换对齐模型无需修改导入流程。
     for stage in result['model_stages']:
         for option in stage['options']:
-            problem = provider_input_problem(db, result['selected_series'], option['id'])
+            problem = provider_input_problem(db, result['selected_series'], stage['id'], option['id'])
+            if not problem and option['id'] == providers.CENTROID_ALIGNMENT_PROVIDER:
+                segmentation = result['stages'].get('segmentation') or {}
+                if segmentation.get('status') == 'succeeded':
+                    problem = centroid_input_problem(segmentation['result'])
             if problem:
                 option['ready'] = False
                 option['problems'].append(problem)
     return result
 
 
-def provider_input_problem(db, selected: dict, provider_id: str) -> str:
+def centroid_input_problem(result):
+    if not result.get('ct_segmentation'):
+        return '这是旧版分割结果，请重新执行前列腺分割以生成 CT 定位参考掩膜'
+    if not (result.get('mri_localization') and result.get('ct_localization')):
+        return '请在前列腺分割中核对 MRI 全腺和 CT 定位参考掩膜，以确定两边的质心'
+    return ''
+
+
+def provider_input_problem(db, selected: dict, phase: str, provider_id: str) -> str:
     from app.modules.imaging.storage import model_input_metadata
-    spec = next((options[provider_id] for options in providers.REGISTRY.values() if provider_id in options), None)
-    for kind, allowed in (spec.nifti_intensities.items() if spec else []):
+    spec = providers.REGISTRY[phase][provider_id]
+    intensity_requirements = {kind: allowed for item in providers.step_specs(phase, spec)
+                              for kind, allowed in item.nifti_intensities.items()}
+    for kind, allowed in intensity_requirements.items():
         row = db.get(ImagingSeries, selected.get(kind)) if selected.get(kind) else None
         if not row or row.file_format != 'nifti':
             continue
@@ -190,6 +234,31 @@ def provider_input_problem(db, selected: dict, provider_id: str) -> str:
                 return '当前风险模型需要 PET 原始存储像素，请选择原始 DICOM 或保存了原始像素的 NIfTI'
             return f'请在序列核查中设置 {kind.upper()} NIfTI 的强度单位及换算参数'
     return ''
+
+
+def update_clinical(exam, payload: ClinicalInput):
+    workflow = exam.workflow or {}
+    previous = workflow.get('clinical') or {}
+    values = {**previous, **payload.model_dump(exclude={'age'}, exclude_unset=True)}
+    age_changed = 'age' in payload.model_fields_set and exam.patient.age != payload.age
+    if age_changed:
+        exam.patient.age = payload.age
+        exam.patient.updated_at = now()
+    changed = age_changed or any(previous.get(name) != value for name, value in values.items())
+    exam.workflow = {**workflow, 'clinical': values,
+                     'clinical_revision': workflow.get('clinical_revision', 0) + int(changed)}
+
+
+@router.put('/examinations/{eid}/workflow/clinical')
+def save_clinical(eid: int, payload: ClinicalInput, request: Request, user=Depends(clinical), db: Session=Depends(db_session)):
+    exam = examination(db, eid, True)
+    if (exam.workflow or {}).get('archived_report_id'):
+        raise HTTPException(409, '检查已归档')
+    service.ensure_analysis_idle(db, eid)
+    update_clinical(exam, payload)
+    audit(db, request, user, '保存分析资料', exam.exam_number, '、'.join(sorted(payload.model_fields_set)))
+    db.commit()
+    return workflow_with_models(db, exam, request.app.state.settings)
 
 
 @router.post('/examinations/{eid}/workflow/confirm-series')
@@ -240,30 +309,34 @@ def start_stage(eid:int,payload:StageInput,request:Request,user=Depends(clinical
     spec=providers.REGISTRY[payload.phase].get(payload.provider_id)
     if spec is None:
         raise HTTPException(422,'未登记的模型')
-    input_problem = provider_input_problem(db, selected, payload.provider_id)
+    input_problem = provider_input_problem(db, selected, payload.phase, payload.provider_id)
     if input_problem:
         raise HTTPException(422, input_problem)
-    problems=providers.availability(settings,spec)
+    problems = [problem for item in providers.step_specs(payload.phase, spec)
+                for problem in providers.availability(settings, item)]
     if problems:
         raise HTTPException(503,'；'.join(problems))
     chain,_=current_jobs(db,exam)
     parent=None
     if payload.phase=='segmentation':
-        if payload.clinical is None:
-            raise HTTPException(422, '请先填写 PSA 和 f/tPSA，再开始分析')
-        clinical_data=payload.clinical.model_dump()
-        exam.workflow={**(exam.workflow or {}), 'clinical':clinical_data}
+        if payload.clinical is not None:
+            update_clinical(exam, payload.clinical)
         inputs=AnalysisInput(patient_id=exam.patient_id,examination_id=eid,
-            **{f'{k}_series_id':v for k,v in selected.items()},clinical=clinical_data)
+            **{f'{k}_series_id':v for k,v in selected.items()})
         snapshot=service.snapshot_inputs(db,exam,inputs)
     else:
         parent=chain.get(PHASES[PHASES.index(payload.phase)-1])
-        if parent is None or parent.status!='succeeded' or parent.result.get('review_status')!='confirmed':
-            raise HTTPException(409,'请先查看并确认上一步结果')
+        if parent is None or parent.status != 'succeeded':
+            raise HTTPException(409, '请先完成上一步分析')
         from app.modules.imaging.spatial import CONTRACT_VERSION, validate_range
         snapshot=deepcopy(parent.input_snapshot)
         if payload.phase == 'alignment':
-            if payload.mri_range is None or payload.ct_range is None:
+            automatic = spec.id == providers.CENTROID_ALIGNMENT_PROVIDER
+            if automatic:
+                problem = centroid_input_problem(parent.result)
+                if problem:
+                    raise HTTPException(409, problem)
+            elif payload.mri_range is None or payload.ct_range is None:
                 raise HTTPException(422, '请在影像中选择 MRI 和 CT 的对齐范围')
             from app.modules.imaging.storage import model_input_metadata
             from .artifacts import cached_sha256
@@ -276,28 +349,42 @@ def start_stage(eid:int,payload:StageInput,request:Request,user=Depends(clinical
                     raise HTTPException(409, '分割对应的原始影像已变化，请重新分割')
                 old['model_input_metadata'] = model_input_metadata(row)
             snapshot['spatial_contract'] = CONTRACT_VERSION
-            for kind, key, chosen in [('t2w', 'mri_range', payload.mri_range), ('ct', 'ct_range', payload.ct_range)]:
-                try:
-                    geometry = snapshot['series'][kind]['model_input_metadata']['geometry']
-                    snapshot.setdefault('range_geometry', {})[key] = validate_range(chosen.model_dump(), geometry)
-                except (ValueError, KeyError) as error:
-                    raise HTTPException(422, f'{kind.upper()} 对齐范围无效，请重新看图选择：{error}') from error
-                snapshot[key] = chosen.model_dump()
+            snapshot['alignment_provider_id'] = spec.id
+            if automatic:
+                for key in ('mri_range', 'ct_range', 'range_geometry'):
+                    snapshot.pop(key, None)
+            else:
+                for kind, key, chosen in [('t2w', 'mri_range', payload.mri_range), ('ct', 'ct_range', payload.ct_range)]:
+                    try:
+                        geometry = snapshot['series'][kind]['model_input_metadata']['geometry']
+                        snapshot.setdefault('range_geometry', {})[key] = validate_range(chosen.model_dump(), geometry)
+                    except (ValueError, KeyError) as error:
+                        raise HTTPException(422, f'{kind.upper()} 对齐范围无效，请重新看图选择：{error}') from error
+                    snapshot[key] = chosen.model_dump()
     if payload.phase == 'prediction':
         if parent.input_snapshot.get('spatial_contract') != CONTRACT_VERSION:
-            raise HTTPException(409, '该对齐结果使用旧空间规则，请重新对齐并确认后再进行风险预测')
-        if payload.clinical is None:
-            raise HTTPException(422, '请填写 PSA 和 f/tPSA 后开始风险预测')
-        values=payload.clinical.model_dump()
-        snapshot['clinical']={**values, 'age':db.get(Patient, exam.patient_id).age}
-        exam.workflow={**(exam.workflow or {}), 'clinical':values}
+            raise HTTPException(409, '该对齐结果使用旧空间规则，请重新对齐后再进行风险预测')
+        if parent.result.get('pet_alignment_status', 'aligned') != 'aligned':
+            raise HTTPException(409, parent.result.get('pet_alignment_reason') or '当前对齐结果缺少 PET 掩膜，无法开始风险评估')
+        if payload.clinical is not None:
+            update_clinical(exam, payload.clinical)
+        workflow = exam.workflow or {}
+        values = ClinicalInput.model_validate({**(workflow.get('clinical') or {}), 'age': exam.patient.age}).model_dump()
+        snapshot['clinical'] = {name: 0 if value is None else value for name, value in values.items()}
+        snapshot['clinical_defaulted'] = [name for name, value in values.items() if value is None]
+        snapshot['clinical_revision'] = workflow.get('clinical_revision', 0)
     snapshot.update(phase=payload.phase, parent_job_id=parent.id if parent else None,
                     parent_mask_revision=((parent.result.get('revision') or {}).get('id', '') if parent else ''),
                     workflow_revision=(exam.workflow or {}).get('revision', 0))
-    identity=providers.snapshot(settings,{payload.phase:payload.provider_id}, stages=['localization', payload.phase])
+    stages = ['localization', payload.phase]
+    if payload.phase == 'segmentation':
+        stages.append(providers.CT_SEGMENTATION)
+    identity = providers.snapshot(settings, {payload.phase: payload.provider_id}, stages=stages)
     if parent:
         for phase in PHASES[:PHASES.index(payload.phase)]:
             identity[phase]=parent.provider_snapshot[phase]
+        if providers.CT_SEGMENTATION in parent.provider_snapshot:
+            identity[providers.CT_SEGMENTATION] = parent.provider_snapshot[providers.CT_SEGMENTATION]
         if payload.phase != 'alignment':
             identity['localization']=parent.provider_snapshot['localization']
     # 一次流程 = 磁盘上一个共享目录（run_dir）。DB 中每个阶段仍是独立任务行，

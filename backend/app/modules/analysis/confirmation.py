@@ -13,18 +13,25 @@ def validate_for_confirmation(job):
     if not job.output_path:
         raise HTTPException(409, '结果文件缺失，请重新执行分析')
     sources = [result.get('segmentation')] if phase == 'segmentation' else result.get('alignment', [])
+    if phase == 'segmentation' and 'ct_segmentation' in result:
+        if not (result.get('mri_localization') and result.get('ct_localization')):
+            raise HTTPException(409, '请先核对 MRI 全腺和 CT 定位参考掩膜，确保两边都能计算质心')
+        sources.append(result['ct_segmentation'])
     artifacts = {entry['path']: entry['sha256'] for entry in result.get('artifacts', [])}
     root = storage.absolute_path(job.volume_id, job.output_path)
     reusable = bool(sources)
     for source in sources:
+        ct_reference = phase == 'segmentation' and (source or {}).get('kind') == 'ct'
+        zones = {'wg'} if ct_reference else set(ZONES)
         validation = (source or {}).get('validation', {})
         counts = validation.get('voxel_counts', {})
         if (not validation.get('grid') or validation.get('topology_valid') is False
-                or set(counts) != set(ZONES)):
+                or set(counts) != zones or (ct_reference and counts['wg'] <= 0)):
             reusable = False
             break
-        paths = [source.get('image'), *(source.get('masks') or {}).values()]
-        if len(paths) != 4 or any(not path or path not in artifacts for path in paths):
+        masks = source.get('masks') or {}
+        paths = [source.get('image'), *masks.values()]
+        if set(masks) != zones or any(not path or path not in artifacts for path in paths):
             reusable = False
             break
         for relative in paths:

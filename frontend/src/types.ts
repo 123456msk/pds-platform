@@ -26,7 +26,7 @@ export interface PatientRecord {
   patient_number: string
   name: string
   sex: Sex
-  age: number
+  age: number | null
   phone: string
   notes: string
   exam_count: number
@@ -36,14 +36,14 @@ export interface PatientRecord {
   revision: string
 }
 export interface PatientInput {
-  patient_number: string | null
   name: string
-  sex: Sex
-  age: number
-  phone: string
-  notes: string
+  patient_number?: string | null
+  sex?: Sex
+  age?: number | null
+  phone?: string
+  notes?: string
 }
-export type PatientUpdate = Omit<PatientInput, 'patient_number'> & { expected_revision: string }
+export type PatientUpdate = Pick<PatientRecord, 'name' | 'sex' | 'age' | 'phone' | 'notes'> & { expected_revision: string }
 export interface DeletionPreview {
   revision: string
   examination_ids: number[]

@@ -82,7 +82,7 @@ def update_patient(patient_id: int, payload: PatientUpdate, request: Request, us
     if patient_revision(patient) != payload.expected_revision:
         raise HTTPException(409, "患者资料已被其他操作更新，请重新加载后再编辑")
     changed = []
-    for field, value in payload.model_dump(exclude={"expected_revision"}).items():
+    for field, value in payload.model_dump(exclude={"expected_revision"}, exclude_unset=True).items():
         if getattr(patient, field) != value:
             changed.append(field)
             setattr(patient, field, value)

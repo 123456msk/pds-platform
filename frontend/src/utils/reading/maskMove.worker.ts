@@ -4,8 +4,9 @@ import type { ExternalGeometry } from './externalMasks'
 import type { Vec3 } from './types'
 import { prepareIndexedReadingFile, prepareNiftiFile, releaseNiftiFile } from './niftiCache'
 import { openRemoteNifti, type NiftiReader } from './remoteNifti'
+import { MovedGlandExtent } from './movedGlandExtent'
 
-interface Request { source: ReadingSource; geometry: ExternalGeometry; ids: string[]; delta: Vec3; paths: string[]; stageKeys: string[]; changes: VoxelChange[]; maskChanges: Record<string,VoxelChange[]>; directory: string; buffered?: boolean; cacheScope?: string }
+interface Request { source: ReadingSource; geometry: ExternalGeometry; axialAxis?: 0 | 1 | 2; displayCounts?: number[]; ids: string[]; delta: Vec3; paths: string[]; stageKeys: string[]; changes: VoxelChange[]; maskChanges: Record<string,VoxelChange[]>; directory: string; buffered?: boolean; cacheScope?: string }
 interface Info { file: NiftiReader; header: nifti.NIFTI1|nifti.NIFTI2; id: string; zone: string; bytes: number }
 const READ_AHEAD_BYTES = 4 * 1024 * 1024
 const MAX_BUFFERED_MASK_BYTES = 160 * 1024 * 1024
@@ -78,7 +79,7 @@ self.onmessage=async({data}:MessageEvent<Request>)=>{
     if(!selected.length)throw new Error('请选择要平移的掩膜')
     if(legacy&&(selected.length!==3||!['wg','pz','tz'].every(zone=>selected.some(mask=>mask.zone===zone))))throw new Error('前列腺三个分区必须一起平移')
     const header=headerBytes(g)
-    const compress = buffered && !delta.some(Boolean) && typeof CompressionStream === 'function'
+    const compress = buffered && (selected.length > 1 || !delta.some(Boolean)) && typeof CompressionStream === 'function'
     if(buffered&&!compress&&(header.byteLength+voxelCount)*selected.length>MAX_BUFFERED_MASK_BYTES)throw new Error('本次完整掩膜超过 HTTP 阅片的内存上限，请用本机地址或 HTTPS 执行整幅掩膜操作')
     for(const mask of selected){
       const key=data.stageKeys[infos.length]
@@ -109,7 +110,20 @@ self.onmessage=async({data}:MessageEvent<Request>)=>{
       root=await(await navigator.storage.getDirectory()).getDirectoryHandle(data.directory,{create:true})
       for(const path of data.paths){const writer=await(await root.getFileHandle(path,{create:true})).createWritable();writers.push(writer);opened.push(path);await writer.write(header)}
     }
+    // Shifted Z indices are still written in increasing order. Pad the leading
+    // or trailing slices so multiple large masks can be streamed over LAN HTTP.
+    const blank = compressed.length && delta[2] ? new Uint8Array(size) : null
+    if (blank && delta[2] > 0) {
+      for (const output of compressed) for (let z = 0; z < delta[2]; z++) await output.writer.write(blank)
+    }
     let movedVoxels=0,clippedVoxels=0
+    const axis = data.axialAxis
+    const inputCounts = axis !== undefined && data.displayCounts?.length === g.dimensions[axis] ? data.displayCounts : undefined
+    const before = inputCounts && new Float64Array(inputCounts.length)
+    const surviving = inputCounts && new Float64Array(inputCounts.length)
+    const gland = infos.findIndex(info => info.zone === 'wg')
+    const extent = !inputCounts && gland >= 0 && axis !== undefined && delta.some(Boolean)
+      ? new MovedGlandExtent(axis, g.dimensions[axis], source.stage === 'segmentation') : undefined
     // Read and write only one native mask slice at a time. Whole-volume work stays off the UI thread.
     for(let sourceZ=0;sourceZ<nz;sourceZ++){
       const targetZ=sourceZ+delta[2],layers=legacy?[new Uint8Array(size)]:infos.map(()=>new Uint8Array(size))
@@ -119,14 +133,25 @@ self.onmessage=async({data}:MessageEvent<Request>)=>{
       for(let y=0;y<ny;y++)for(let x=0;x<nx;x++){
         const from=x+nx*y,tx=x+delta[0],ty=y+delta[1],inside=targetZ>=0&&targetZ<nz&&tx>=0&&tx<nx&&ty>=0&&ty<ny
         if(legacy){const label=layers[0][from];if(!label)continue;if(!inside){clippedVoxels++;continue}const to=tx+nx*ty;for(let m=0;m<infos.length;m++)output[m][to]=infos[m].zone==='wg'?1:Number(label===(infos[m].zone==='pz'?2:3));movedVoxels++}
-        else for(let m=0;m<layers.length;m++)if(layers[m][from]){if(inside){output[m][tx+nx*ty]=1;movedVoxels++}else clippedVoxels++}
+        else for(let m=0;m<layers.length;m++)if(layers[m][from]){
+          if (before && surviving) {
+            const slice = axis === 2 ? sourceZ : axis === 1 ? y : x
+            before[slice]++
+            if (inside) surviving[slice]++
+          }
+          if(inside){output[m][tx+nx*ty]=1;movedVoxels++}else clippedVoxels++
+        }
       }
+      if (extent && targetZ >= 0 && targetZ < nz) extent.add(output[gland], nx, targetZ)
       if(targetZ>=0&&targetZ<nz)for(let m=0;m<infos.length;m++){
         if(compress)await compressed[m].writer.write(output[m])
         else if(buffered)parts[m][targetZ]=new Blob([output[m]])
         else{await writers[m].seek(352+targetZ*size);await writers[m].write(output[m])}
       }
       if(sourceZ%8===0)self.postMessage({progress:(sourceZ+1)/nz})
+    }
+    if (blank && delta[2] < 0) {
+      for (const output of compressed) for (let z = 0; z < -delta[2]; z++) await output.writer.write(blank)
     }
     await Promise.all(compressed.map(output=>output.writer.close()))
     for(const writer of writers){await writer.truncate(352+voxelCount);await writer.close()}
@@ -136,6 +161,20 @@ self.onmessage=async({data}:MessageEvent<Request>)=>{
       ?new File([header,...parts[index]],path,{type:'application/octet-stream'})
       :await(await root!.getFileHandle(path)).getFile()})))
     await releaseInputs()
-    self.postMessage({files,movedVoxels,clippedVoxels})
+    let glandExtent = extent?.result()
+    if (inputCounts && before && surviving && axis !== undefined) {
+      // Keep old localization outliers outside the display range, including when
+      // an individual layer moves and the other prostate layers stay in place.
+      const occupied = inputCounts.map((count, i) => Math.max(0, count - before[i]))
+      for (let i = 0; i < occupied.length; i++) {
+        const target = i + delta[axis]
+        if (target >= 0 && target < occupied.length) occupied[target] += Math.min(inputCounts[i], surviving[i])
+      }
+      const start = occupied.findIndex(count => count > 0)
+      let end = occupied.length - 1
+      while (end >= 0 && !occupied[end]) end--
+      glandExtent = { axis, count: occupied.length, occupied_counts: occupied, range: start < 0 ? null : { start, end } }
+    }
+    self.postMessage({files,movedVoxels,clippedVoxels,glandExtent})
   }catch(error){await Promise.all(compressed.map(output=>output.writer.abort(error).catch(()=>{})));for(const writer of writers)await writer.abort().catch(()=>{});if(root)for(const path of opened)await root.removeEntry(path).catch(()=>{});await releaseInputs();self.postMessage({error:error instanceof Error?error.message:'掩膜平移失败'})}
 }

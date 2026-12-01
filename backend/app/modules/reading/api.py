@@ -19,7 +19,7 @@ from app.models import AnalysisJob, Examination, ImagingSeries, ImagingStudy, Im
 from app.modules.analysis.contracts import ZONE_LABELS, ZONES
 from app.modules.analysis.workflow import current_jobs
 from .diffusion import diffusion_b_values
-from .mask_extent import prostate_slice_range
+from .mask_extent import display_layer_counts, range_response
 from .probe import slice_provenance
 
 MAX_REVISION_BYTES = 200 * 1024 * 1024
@@ -41,7 +41,7 @@ class ReadingRoute(APIRoute):
                         if total > MAX_MASK_UPLOAD_BYTES:
                             raise MultiPartException('掩膜文件总大小超过 4 GiB')
                         yield chunk
-                parser = MultiPartParser(request.headers, bounded_stream(), max_files=3, max_fields=5)
+                parser = MultiPartParser(request.headers, bounded_stream(), max_files=3, max_fields=7)
                 try:
                     form = await parser.parse()
                 except MultiPartException as error:
@@ -83,13 +83,24 @@ def exam_record(db: Session, examination_id: int, lock=False) -> Examination:
     return exam
 
 
-def job_sources(job: AnalysisJob) -> list[dict]:
-    result = job.result or {}
+def result_sources(result: dict) -> list[dict]:
     if result.get('phase') in {'alignment', 'prediction'}:
         return result.get('alignment') or []
     if result.get('phase') == 'segmentation' and result.get('segmentation'):
-        return [result['segmentation']]
+        return [result[key] for key in ('segmentation', 'ct_segmentation') if result.get(key)]
     return []
+
+
+def job_sources(job: AnalysisJob) -> list[dict]:
+    return result_sources(job.result or {})
+
+
+def supports_mri_remap(result: dict) -> bool:
+    return result.get('phase') == 'alignment' and result.get('alignment_method') == 'centroid_translation'
+
+
+def result_mask_zones(phase: str, kind: str) -> tuple[str, ...]:
+    return ('wg',) if phase == 'segmentation' and kind == 'ct' else ZONES
 
 
 def artifact_path(job: AnalysisJob, relative: str) -> Path:
@@ -236,6 +247,7 @@ def reading_catalogue(examination_id: int, job_id: int | None = Query(None, gt=0
                         if values is not None:
                             image['diffusion_b_values'] = values
                 masks = []
+                expected_zones = set(result_mask_zones(phase, kind))
                 for zone in ZONES:
                     relative = item.get('masks', {}).get(zone)
                     if relative:
@@ -243,15 +255,19 @@ def reading_catalogue(examination_id: int, job_id: int | None = Query(None, gt=0
                                       'content_id': next((a.get('sha256', '') for a in job.result.get('artifacts', []) if a.get('path') == relative), ''),
                                       **volume_info(
                             artifact_path(job, relative), job_volume_url(examination_id, job, kind, zone, relative))})
+                editable = (job.id in current_ids and phase in {'segmentation', 'alignment'}
+                            and {mask['zone'] for mask in masks} == expected_zones
+                            and not active and not importing and not (exam.workflow or {}).get('archived_report_id'))
                 sources.append({'id': f'job-{job.id}-{kind}',
                     'examination_id': examination_id,
-                    'label': f'{KIND_LABELS[kind]} · {PHASE_LABELS.get(phase, phase)} · {job.job_no}',
+                    'label': (f'CT 定位参考掩膜 · {job.job_no}' if phase == 'segmentation' and kind == 'ct'
+                              else f'{KIND_LABELS[kind]} · {PHASE_LABELS.get(phase, phase)} · {job.job_no}'),
                     'kind': kind, 'stage': phase, 'series_id': item.get('series_id'), 'job_id': job.id,
                     'job_no': job.job_no, 'mask_revision': ((job.result or {}).get('revision') or {}).get('id', ''),
                     'review_status': (job.result or {}).get('review_status', 'pending'),
                     'is_current': job.id in current_ids,
-                    'editable': job.id in current_ids and phase in {'segmentation', 'alignment'} and len(masks) == 3
-                        and not active and not importing and not (exam.workflow or {}).get('archived_report_id'),
+                    'editable': editable,
+                    'can_remap_mri': editable and kind == 't2w' and supports_mri_remap(job.result),
                     'image': image, 'masks': masks})
             except (KeyError, TypeError, OSError, ValueError, HTTPException, nib.filebasedimages.ImageFileError):
                 warnings.append(f'{job.job_no} 的 {KIND_LABELS[kind]} 结果文件不可读取')
@@ -273,6 +289,8 @@ def ready_job_source(db: Session, examination_id: int, job_id: int, kind: str) -
 @router.get('/examinations/{examination_id}/reading/jobs/{job_id}/{kind}/prostate-range')
 def read_prostate_slice_range(examination_id: int, job_id: int, kind: str,
     mask_revision: str = Query('', max_length=64), user=Depends(clinical), db: Session = Depends(db_session)):
+    from app.modules.analysis.contracts import AnalysisError
+
     job, source = ready_job_source(db, examination_id, job_id, kind)
     result = job.result or {}
     if result.get('phase') not in {'segmentation', 'alignment'}:
@@ -284,9 +302,12 @@ def read_prostate_slice_range(examination_id: int, job_id: int, kind: str,
         return None
     try:
         image_path = artifact_path(job, source.get('image'))
-        mask_path = artifact_path(job, relative)
-        return prostate_slice_range(volume_info(image_path, '')['geometry'], mask_path)
-    except (OSError, ValueError, EOFError, nib.filebasedimages.ImageFileError):
+        geometry = volume_info(image_path, '')['geometry']
+        if not geometry['spatial_verified']:
+            return None
+        paths = {zone: artifact_path(job, path) for zone, path in source['masks'].items()}
+        return range_response(geometry, display_layer_counts(result, source, geometry, image_path, paths))
+    except (AnalysisError, OSError, ValueError, EOFError, nib.filebasedimages.ImageFileError):
         raise HTTPException(422, '前列腺掩膜不可读取或与影像空间不一致') from None
 
 
@@ -336,6 +357,18 @@ class MaskPatchInput(MaskRevisionBase):
         return self
 
 
+class MriRemapInput(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    mask_revision: str = Field(max_length=64)
+
+
+@router.post('/examinations/{examination_id}/reading/jobs/{job_id}/remap-mri', status_code=201)
+def remap_mri(examination_id: int, job_id: int, payload: MriRemapInput, request: Request,
+    user=Depends(clinical), db: Session = Depends(db_session)):
+    from .remapping import remap_mri_masks
+    return remap_mri_masks(db, request, user, examination_id, job_id, payload.mask_revision)
+
+
 @router.post('/examinations/{examination_id}/reading/revisions/files', status_code=201)
 def save_mask_files(examination_id: int, request: Request, job_id: int = Form(gt=0),
     kind: Literal['t2w', 'ct', 'pet', 'dwi', 'adc'] = Form(),
@@ -343,13 +376,15 @@ def save_mask_files(examination_id: int, request: Request, job_id: int = Form(gt
     base_grid_id: str = Form(min_length=1, max_length=64),
     base_image_content_id: str = Form(min_length=1, max_length=64),
     base_mask_revision: Annotated[str | None, Form(max_length=64)] = None,
+    display_counts: Annotated[str | None, Form(max_length=512_000)] = None,
     user=Depends(clinical), db: Session = Depends(db_session)):
     from types import SimpleNamespace
     from app.modules.imaging.storage import _native_temp
     from .revisions import save_revision
     expected = {f'{zone}{extension}': zone for zone in ZONES for extension in ('.nii', '.nii.gz')}
-    if len(mask_files) != 3 or {expected.get(file.filename) for file in mask_files} != set(ZONES):
-        raise HTTPException(422, '请提供 WG、PZ、TZ 三个 NIfTI 掩膜文件')
+    provided = {expected.get(file.filename) for file in mask_files}
+    if len(mask_files) != len(provided) or (provided != set(ZONES) and (kind != 'ct' or provided != {'wg'})):
+        raise HTTPException(422, '请提供与当前结果图层对应的 NIfTI 掩膜文件')
     with _native_temp() as directory:
         paths = {}
         for file in mask_files:
@@ -360,7 +395,8 @@ def save_mask_files(examination_id: int, request: Request, job_id: int = Form(gt
             paths[expected[file.filename]] = path
         payload = SimpleNamespace(job_id=job_id, kind=kind, base_source_id=base_source_id,
             base_grid_id=base_grid_id, base_image_content_id=base_image_content_id, base_mask_revision='' if base_mask_revision == 'initial' else base_mask_revision)
-        return save_revision(db, request, user, examination_id, payload, replacement_paths=paths)
+        return save_revision(db, request, user, examination_id, payload, replacement_paths=paths,
+                             display_counts=display_counts)
 
 
 @router.post('/examinations/{examination_id}/reading/revisions', status_code=201)

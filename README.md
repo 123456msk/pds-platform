@@ -17,6 +17,10 @@ Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*C:\1Item\p
 - `backend/artifacts/models/` 中的模型权重和配套文件。
 - 迁移已有病例时，复制数据库引用的影像、分析结果和存储卷配置。默认位置为 `backend/data/imaging/`，其中 `volumes.json` 记录各卷的位置。
 
+「前列腺分割」使用 `segmentation/` 内的 MRI 权重生成全腺和分区掩膜，使用 CT Dataset701 生成 CT 定位参考掩膜。两边的掩膜都可预览和编辑，并从保存后的掩膜计算质心。部署时，从交接包 `assets/nnunet/` 将 `Dataset701_ProstateCT` 目录复制到模型根目录的 `ct_segmentation/` 下，保留 `nnUNetTrainer__nnUNetPlans__2d/` 内的 `plans.json`、`dataset.json` 和 `fold_0/checkpoint_final.pth`。
+
+「跨模态对齐」读取已确认的 MRI 全腺和 CT 参考掩膜的三维物理质心差，将 MRI 全腺及分区掩膜迁移到 CT。已核验 CT/PET 空间关系时，同一套 MRI 掩膜也会迁移到 PET。各模态的覆盖层序由映射后的掩膜计算。
+
 ## 下载代码和模型
 
 项目仓库为 `https://github.com/123456msk/pds-platform.git`。使用有权限的 GitHub 账号，以及 Git 和 Git LFS。
@@ -77,6 +81,8 @@ API 和后台任务共用该文件，修改后重启后端。既有 `PDS_*` 环�
 ## 导入数据库和迁移影像
 
 使用 MySQL 客户端或数据库管理软件，自行导入准备好的 SQL。系统启动时使用已导入的表结构和账号。登录使用 SQL 中已有账号的密码。
+
+导入旧数据库后，执行 `SHOW COLUMNS FROM patients LIKE 'age';`。若 `Null` 为 `NO`，在该库执行 [患者年龄可空迁移](backend/migrations/20261201_nullable_patient_age.sql)，使只填写姓名的新患者可以保存。
 
 迁移已有病例时，将原影像目录、分析结果和 `volumes.json` 一起复制到新机器，并核对卷中记录的实际路径。数据库中的路径引用需要对应的磁盘文件。
 

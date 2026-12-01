@@ -2,6 +2,7 @@
 import { reactive, ref, watch } from 'vue'
 import { ElMessage, type FormInstance, type FormRules } from 'element-plus'
 import { patientsApi } from '../api/patients'
+import { formatPatientAge } from '../utils/patientAge'
 import { recordEditingState } from '../utils/recordEditing'
 const recordReadonly=recordEditingState.readonly
 import type { ExaminationRecord, PatientRecord } from '../types'
@@ -22,7 +23,7 @@ async function save(){
 </script>
 <template>
   <ElDialog v-model="visible" title="新建检查" width="600px" class="business-dialog" destroy-on-close :close-on-click-modal="!busy" :close-on-press-escape="!busy" :show-close="!busy">
-    <div class="dialog-patient"><strong>{{ patient.name }}</strong><span>{{ patient.patient_number }} · {{ patient.age }} 岁</span></div>
+    <div class="dialog-patient"><strong>{{ patient.name }}</strong><span>{{ patient.patient_number }} · {{ formatPatientAge(patient.age) }}</span></div>
     <ElForm ref="form" :model="fields" :rules="rules" :disabled="recordReadonly || busy" label-position="top" @submit.prevent="save">
       <ElFormItem label="检查日期" prop="exam_date"><ElDatePicker v-model="fields.exam_date" type="date" value-format="YYYY-MM-DD" placeholder="请选择检查日期" :editable="false" /></ElFormItem>
       <ElFormItem label="检查说明"><ElInput v-model="fields.notes" type="textarea" :rows="4" :maxlength="2000" show-word-limit placeholder="填写本次检查的临床资料或说明，选填" /></ElFormItem>

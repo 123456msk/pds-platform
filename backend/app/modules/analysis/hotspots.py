@@ -38,7 +38,7 @@ NOTICE = '颜色表示 PET 摄取强弱。热力图叠加在 T2WI 前列腺轮�
 def source_job(db, exam, chain=None, *, load_inputs=False):
     from .workflow import current_jobs
     job = (chain if chain is not None else current_jobs(db, exam, summaries=True)[0]).get('alignment')
-    if not job or job.status != 'succeeded' or job.result.get('review_status') != 'confirmed':
+    if not job or job.status != 'succeeded':
         return None
     return db.get(AnalysisJob, job.id) if load_inputs else job
 
@@ -64,9 +64,18 @@ def _root(job):
     return storage.absolute_path(job.volume_id, job.output_path)
 
 
+def _mask_revision(job):
+    return (job.result.get('revision') or {}).get('id', '')
+
+
+def matches_alignment(value, job):
+    return bool(job and job.result.get('pet_alignment_status', 'aligned') == 'aligned'
+        and value.get('source_job_id') == job.id and value.get('source_mask_revision', '') == _mask_revision(job))
+
+
 def _current_result(exam, job, require_confirmed=False):
     value = (exam.workflow or {}).get('hotspots') or {}
-    if not value or not job or value.get('source_job_id') != job.id:
+    if not matches_alignment(value, job):
         return None
     if value.get('status') != 'succeeded' or (require_confirmed and not value.get('confirmed_at')):
         return None
@@ -81,7 +90,7 @@ def result_current(db, exam, require_confirmed=False, chain=None):
 def public_view(db, exam):
     value = deepcopy((exam.workflow or {}).get('hotspots') or {})
     job = source_job(db, exam)
-    current = bool(value and job and value.get('source_job_id') == job.id)
+    current = matches_alignment(value, job)
     if value and not current:
         value = {'status': 'stale', 'source_job_id': value.get('source_job_id'), 'revision': value.get('revision')}
     value.pop('directory', None)
@@ -94,7 +103,8 @@ def public_view(db, exam):
             value['targets_error'] = '靶点定位任务未完成，可重试定位；已有热力图保留。'
     value['retry_available'] = current and value.get('status') in {'queued', 'running'} and not lease_active(value)
     return {'status': 'not_started', 'candidates': [], **value, 'notice': NOTICE,
-        'can_generate': bool(job and not (exam.workflow or {}).get('archived_report_id')),
+        'can_generate': bool(job and job.result.get('pet_alignment_status', 'aligned') == 'aligned'
+                             and not (exam.workflow or {}).get('archived_report_id')),
         'alignment_job_id': job.id if job else None}
 
 
@@ -138,18 +148,22 @@ def generate_hotspots(eid: int, payload: Generate, request: Request, user=Depend
         raise HTTPException(409, '请先取消归档')
     job = source_job(db, exam)
     if not job or job.id != payload.source_job_id:
-        raise HTTPException(409, '请先确认当前对齐结果')
+        raise HTTPException(409, '请先完成对齐并使用当前结果')
+    if job.result.get('pet_alignment_status', 'aligned') != 'aligned':
+        raise HTTPException(409, job.result.get('pet_alignment_reason') or '当前对齐结果缺少 PET 掩膜')
     existing = (exam.workflow or {}).get('hotspots') or {}
-    if (not payload.force and existing.get('source_job_id') == job.id
+    matches_current = matches_alignment(existing, job)
+    if (not payload.force and matches_current
             and existing.get('status') == 'succeeded' and existing.get('display_mode') == 'heatmap'):
         return public_view(db, exam)
-    if existing.get('source_job_id') == job.id and existing.get('status') in {'queued', 'running'}:
+    if matches_current and existing.get('status') in {'queued', 'running'}:
         # A worker can be interrupted on restart. Permit explicit retry after the
         # existing job's lease expires rather than leaving a permanent busy state.
         if lease_active(existing):
             return public_view(db, exam)
     token = uuid4().hex
     exam.workflow = {**(exam.workflow or {}), 'hotspots': {'revision': token, 'source_job_id': job.id,
+        'source_mask_revision': _mask_revision(job),
         'status': 'queued', 'stage': '等待生成热力图', 'parameters': {}, 'display_mode': 'heatmap',
         'created_at': now().isoformat(), 'lease_until': (now() + timedelta(minutes=10)).isoformat(),
         'created_by': user.id, 'candidates': []}}
@@ -331,7 +345,7 @@ def _compute(job, directory, parameters):
     hashes = {entry['path']: entry['sha256'] for entry in job.result.get('artifacts', [])}
     for relative in paths:
         if not hashes.get(relative) or sha256(_inside(root, relative)) != hashes[relative]:
-            raise ValueError('对齐产物已变化，请重新确认对齐结果')
+            raise ValueError('对齐产物已变化，请重新保存掩膜或执行对齐')
     transforms = json.loads(_inside(root, paths[-1]).read_text(encoding='utf-8'))
     matrix = np.asarray(transforms['ct_to_pet_lps']) @ np.asarray(transforms['mri_to_ct_lps'])
     pet = sitk.ReadImage(str(_inside(root, items['pet']['image'])))
@@ -368,7 +382,8 @@ def run_hotspots(eid, token):
         exam = _exam(db, eid, True)
         value = dict((exam.workflow or {}).get('hotspots', {}))
         job = source_job(db, exam, load_inputs=True)
-        if value.get('revision') != token or value.get('status') not in {'queued', 'running'} or not job or value.get('source_job_id') != job.id:
+        if (value.get('revision') != token or value.get('status') not in {'queued', 'running'}
+                or not matches_alignment(value, job)):
             return
         value.update(status='running', stage='将 PET 摄取分布映射到 T2WI Mask', started_at=now().isoformat())
         exam.workflow = {**exam.workflow, 'hotspots': value}; db.commit()
@@ -381,7 +396,7 @@ def run_hotspots(eid, token):
                 exam = _exam(db, eid, True)
                 current = dict(exam.workflow.get('hotspots', {}))
                 latest = source_job(db, exam)
-                if current.get('revision') != token or not latest or latest.id != job.id:
+                if current.get('revision') != token or not matches_alignment(current, latest):
                     return  # Upstream deletion/edit invalidated the run.
                 # Publish while holding the same examination lock as deletion;
                 # a canceled run must never recreate a deleted analysis tree.

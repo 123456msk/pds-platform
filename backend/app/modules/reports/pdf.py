@@ -55,7 +55,8 @@ def render_report(record, audience='doctor', target_images=None):
     story.extend([p('前列腺多模态影像报告 · ' + audience_label, title),
                   p(f"{state}　　报告版本：{record['revision']}　　检查号：{patient['exam_number']}", small)])
     sex = {'male': '男', 'female': '女', 'unknown': '未记录'}.get(patient.get('sex'), patient.get('sex', '未记录'))
-    rows = [[p(f"姓名：{patient['name']}"), p(f"性别：{sex}"), p(f"年龄：{patient['age']}岁")],
+    age = '未填写' if patient.get('age') is None else f"{patient['age']}岁"
+    rows = [[p(f"姓名：{patient['name']}"), p(f"性别：{sex}"), p(f"年龄：{age}")],
             [p(f"病历号：{doc.get('record_number', '')}"), p(f"科室：{doc.get('department', '')}"), p(f"检查日期：{patient['exam_date']}")]]
     table = Table(rows, colWidths=[60*mm, 52*mm, 58*mm])
     table.setStyle(TableStyle([('VALIGN', (0,0), (-1,-1), 'TOP'), ('LINEBELOW', (0,-1), (-1,-1), .6, colors.HexColor('#aab4bf')),

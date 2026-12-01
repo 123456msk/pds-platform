@@ -1,8 +1,9 @@
 """Trusted provider registry. HTTP clients select inputs, never Python import paths."""
 import importlib
 import importlib.util
-from dataclasses import dataclass, field
-from app.core.config import Settings
+from dataclasses import dataclass, field, replace
+from app.core.config import CENTROID_ALIGNMENT_PROVIDER, Settings
+from .algorithms.segmentation.ct_provider import CT701_ARTIFACTS
 from .artifacts import cached_sha256
 from .contracts import AnalysisError
 
@@ -29,15 +30,43 @@ class ProviderSpec:
 
 
 BASE = 'app.modules.analysis.algorithms'
+CT_SEGMENTATION = 'ct_segmentation'
+CT_SEGMENTER_ID = 'nnunet_ct701_prostate_v1'
+
 REGISTRY = {
-    'localization': {'manual_slice_range_v1': ProviderSpec('manual_slice_range_v1', '3.0.0', BASE + '.localization.manual:ManualSliceRangeLocator', name='医生指定范围', description='按统一方向的标准影像记录范围', required_ranges=('mri_range', 'ct_range'))},
-    'segmentation': {'nnunet_prostate_zones_v1': ProviderSpec('nnunet_prostate_zones_v1', '3.0.0', BASE + '.segmentation.provider:NnUNetProstateSegmenter',
+    'localization': {'manual_slice_range_v1': ProviderSpec('manual_slice_range_v1', '1.0.0', BASE + '.localization.manual:ManualSliceRangeLocator', name='医生指定范围', description='按统一方向的标准影像记录范围', required_ranges=('mri_range', 'ct_range'))},
+    'segmentation': {'nnunet_prostate_zones_v1': ProviderSpec('nnunet_prostate_zones_v1', '1.0.0', BASE + '.segmentation.provider:NnUNetProstateSegmenter',
         ('segmentation/**/checkpoint_final.pth', 'segmentation/**/plans.json', 'segmentation/**/dataset.json'), ('torch', 'nnunetv2', 'MedProIO'), name='前列腺 nnU-Net', description='输出完整前列腺、外周带、移行带三个 mask', artifact_counts={'segmentation/**/checkpoint_final.pth': 2})},
-    'alignment': {'landmarks_and_mr_rigid_v1': ProviderSpec('landmarks_and_mr_rigid_v1', '3.0.0', BASE + '.alignment.provider:LandmarkAndMrAlignment', (), ('cv2',), name='多模态配准', description='MRI/CT 股骨头定位与三维空间映射', nifti_intensities={'ct': ('ct_hu', 'ct_raw'), 'pet': ('pet_raw', 'pet_scaled', 'pet_bqml', 'pet_suvbw')})},
-    'prediction': {'pet_radiomics_gbdt_v1': ProviderSpec('pet_radiomics_gbdt_v1', '3.0.0', BASE + '.prediction.provider:PetRadiomicsGbdtPredictor',
+    CT_SEGMENTATION: {CT_SEGMENTER_ID: ProviderSpec(CT_SEGMENTER_ID, '1.0.0', BASE + '.segmentation.ct_provider:Ct701ProstateSegmenter',
+        CT701_ARTIFACTS, ('torch', 'nnunetv2', 'dynamic_network_architectures'), name='CT Dataset701',
+        description='由 CT 参考掩膜确定前列腺起始位置', nifti_intensities={'ct': ('ct_hu', 'ct_raw')}, output_masks=('wg',))},
+    'alignment': {
+        CENTROID_ALIGNMENT_PROVIDER: ProviderSpec(CENTROID_ALIGNMENT_PROVIDER, '1.0.0',
+            BASE + '.alignment.centroid:CentroidProstateAlignment', dependencies=('SimpleITK',),
+            name='前列腺质心对齐', description='根据 MRI 和 CT 掩膜质心做三维平移，映射 MRI 掩膜')},
+    'prediction': {'pet_radiomics_gbdt_v1': ProviderSpec('pet_radiomics_gbdt_v1', '1.0.0', BASE + '.prediction.provider:PetRadiomicsGbdtPredictor',
         ('prediction/prostate_cancer_pipeline.pkl', 'prediction/radiomics_params.yaml'), ('radiomics', 'joblib', 'pandas', 'sklearn'), name='PET 影像组学 GBDT', description='结合 PET 分区特征、年龄及 PSA 进行预测',
         configuration={'pet_intensity_space': 'pet_raw'}, nifti_intensities={'pet': ('pet_raw', 'pet_scaled')})},
 }
+
+# Prior releases are available only for execution of an immutable job snapshot.
+_LANDMARK_ALIGNMENT = ProviderSpec('landmarks_and_mr_rigid_v1', '3.0.0',
+    BASE + '.alignment.provider:LandmarkAndMrAlignment', (), ('cv2',), name='多模态配准',
+    description='MRI/CT 股骨头定位与三维空间映射', required_ranges=('mri_range', 'ct_range'),
+    nifti_intensities={'ct': ('ct_hu', 'ct_raw'), 'pet': ('pet_raw', 'pet_scaled', 'pet_bqml', 'pet_suvbw')})
+_ARCHIVED = {('alignment', _LANDMARK_ALIGNMENT.id, _LANDMARK_ALIGNMENT.version): _LANDMARK_ALIGNMENT}
+for _stage, _id in (('localization', 'manual_slice_range_v1'), ('segmentation', 'nnunet_prostate_zones_v1'),
+                    ('prediction', 'pet_radiomics_gbdt_v1')):
+    _ARCHIVED[_stage, _id, '3.0.0'] = replace(REGISTRY[_stage][_id], version='3.0.0')
+
+
+def default_provider(settings: Settings, stage: str) -> str:
+    if stage == CT_SEGMENTATION:
+        return CT_SEGMENTER_ID
+    provider = getattr(settings, f'{stage}_provider')
+    if stage == 'alignment' and provider == _LANDMARK_ALIGNMENT.id:
+        return CENTROID_ALIGNMENT_PROVIDER
+    return provider
 
 
 def configured(settings: Settings, selection: dict | None = None) -> dict[str, ProviderSpec]:
@@ -46,7 +75,7 @@ def configured(settings: Settings, selection: dict | None = None) -> dict[str, P
         raise AnalysisError('模型选择包含未知阶段')
     result = {}
     for stage, providers in REGISTRY.items():
-        key = selection.get(stage) or getattr(settings, f'{stage}_provider')
+        key = selection.get(stage) or default_provider(settings, stage)
         if key not in providers:
             raise AnalysisError(f'未登记的 {stage} 算法：{key}')
         result[stage] = providers[key]
@@ -66,6 +95,12 @@ def availability(settings: Settings, spec: ProviderSpec) -> list[str]:
     return problems
 
 
+def step_specs(stage: str, spec: ProviderSpec) -> tuple[ProviderSpec, ...]:
+    if stage == 'segmentation':
+        return spec, REGISTRY[CT_SEGMENTATION][CT_SEGMENTER_ID]
+    return (spec,)
+
+
 def snapshot(settings: Settings, selection: dict | None = None, stages=None) -> dict:
     result = {}
     for stage, spec in configured(settings, selection).items():
@@ -83,7 +118,9 @@ def resolve_snapshot(settings: Settings, recorded: dict, stages=None):
     for stage in (stages or REGISTRY):
         identity = recorded.get(stage, {})
         spec = REGISTRY[stage].get(identity.get('id'))
-        if spec is None or spec.version != identity.get('version') or spec.configuration != identity.get('configuration', {}) or identity.get('spatial_contract') != spec.spatial_contract:
+        if spec is None or spec.version != identity.get('version'):
+            spec = _ARCHIVED.get((stage, identity.get('id'), identity.get('version')))
+        if spec is None or spec.configuration != identity.get('configuration', {}) or identity.get('spatial_contract') != spec.spatial_contract:
             raise AnalysisError(f'任务登记的 {stage} 算法版本已不可用，请重新提交')
         for relative, checksum in identity.get('artifacts', {}).items():
             path = (settings.model_root / relative).resolve()
@@ -93,15 +130,15 @@ def resolve_snapshot(settings: Settings, recorded: dict, stages=None):
     return result
 
 
-STAGE_LABELS = {'localization': '前列腺范围定位', 'segmentation': 'T2W 分割', 'alignment': '跨模态对齐', 'prediction': '风险预测'}
+STAGE_LABELS = {'localization': '前列腺范围定位', 'segmentation': '前列腺分割', 'alignment': '跨模态对齐', 'prediction': '风险预测'}
 def catalog(settings: Settings) -> list[dict]:
     stages = []
-    for stage, choices in REGISTRY.items():
+    for stage, label in STAGE_LABELS.items():
         options = []
-        for spec in choices.values():
-            problems = availability(settings, spec)
+        for spec in REGISTRY[stage].values():
+            problems = [problem for item in step_specs(stage, spec) for problem in availability(settings, item)]
             options.append({'id': spec.id, 'name': spec.name or spec.id, 'description': spec.description, 'required_ranges': spec.required_ranges,
                 'version': spec.version, 'ready': not problems, 'problems': problems})
-        stages.append({'id': stage, 'name': STAGE_LABELS[stage],
-            'default_id': getattr(settings, f'{stage}_provider'), 'options': options})
+        stages.append({'id': stage, 'name': label,
+            'default_id': default_provider(settings, stage), 'options': options})
     return stages

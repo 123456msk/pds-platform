@@ -6,7 +6,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from app.core.security import audit, db_session, require_roles
 from app.models import AnalysisJob, Examination, ImportJob, Patient, Report, now
@@ -16,14 +16,26 @@ clinical = require_roles('doctor', 'admin')
 PHASES = ('segmentation', 'alignment', 'prediction')
 
 
+def prediction_age_current(exam, snapshot):
+    clinical = snapshot.get('clinical') or {}
+    if 'age' not in clinical or (exam.workflow or {}).get('archived_report_id'):
+        return True
+    age = None if 'age' in (snapshot.get('clinical_defaulted') or []) else clinical['age']
+    return age == exam.patient.age
+
+
 def current_chain(exam, jobs):
     """Match workflow lineage, including deletion tombstones; never count revisions twice."""
-    revision = (exam.workflow or {}).get('revision', 0)
+    workflow = exam.workflow or {}
+    revision = workflow.get('revision', 0)
+    clinical_revision = workflow.get('clinical_revision', 0)
     parent, parent_mask_revision, chain = None, '', {}
     for phase in PHASES:
         candidates = (item for item in jobs
             if (item.input_snapshot or {}).get('phase') == phase
             and item.input_snapshot.get('workflow_revision') == revision
+            and (phase != 'prediction' or (item.input_snapshot.get('clinical_revision', 0) == clinical_revision
+                                          and prediction_age_current(exam, item.input_snapshot)))
             and item.input_snapshot.get('parent_job_id') == parent
             and (item.input_snapshot.get('parent_mask_revision') or '') == parent_mask_revision
             and not item.input_snapshot.get('historical_import')
@@ -47,6 +59,7 @@ def current_chain(exam, jobs):
 
 def report_sources_current(report, chain, workflow):
     """Check the same source versions as the report editor without per-row SQL."""
+    from app.modules.analysis.hotspots import matches_alignment
     from app.modules.reports.ai_draft import report_hotspot_revision
     recorded = (report.document or {}).get('analysis_evidence') if report else None
     if not recorded:
@@ -57,8 +70,7 @@ def report_sources_current(report, chain, workflow):
     alignment = chain.get('alignment')
     hotspots = (workflow or {}).get('hotspots') or {}
     if (not alignment or alignment.status != 'succeeded'
-            or (alignment.result or {}).get('review_status') != 'confirmed'
-            or hotspots.get('source_job_id') != alignment.id
+            or not matches_alignment(hotspots, alignment)
             or hotspots.get('status') != 'succeeded' or not report_hotspot_revision(hotspots)):
         hotspots = {}
     return (recorded.get('alignment_job_id') == hotspots.get('source_job_id')
@@ -67,9 +79,7 @@ def report_sources_current(report, chain, workflow):
 
 
 def analysis_complete(chain):
-    return len(chain) == len(PHASES) and all(job.status == 'succeeded' and
-        (phase == 'prediction' or (job.result or {}).get('review_status') == 'confirmed')
-        for phase, job in chain.items())
+    return len(chain) == len(PHASES) and all(job.status == 'succeeded' for job in chain.values())
 
 
 def report_ready(report, chain, busy=False, workflow=None):
@@ -143,7 +153,7 @@ def summarize(exams, jobs, reports, patient_count, active_imports=()):
 def statistics(start: date | None = Query(None), end: date | None = Query(None), db: Session = Depends(db_session)):
     if start and end and start > end:
         raise HTTPException(422, '开始日期不能晚于结束日期')
-    statement = select(Examination)
+    statement = select(Examination).options(joinedload(Examination.patient).load_only(Patient.age))
     if start:
         statement = statement.where(Examination.exam_date >= start)
     if end:

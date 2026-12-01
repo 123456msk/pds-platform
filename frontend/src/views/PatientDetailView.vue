@@ -6,6 +6,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { patientsApi } from '../api/patients'
 import ExaminationFormDialog from '../components/ExaminationFormDialog.vue'
 import PatientFormDialog from '../components/PatientFormDialog.vue'
+import { formatPatientAge } from '../utils/patientAge'
 import type { ExaminationRecord, Page, PatientRecord } from '../types'
 import { recordEditingState } from '../utils/recordEditing'
 const recordReadonly=recordEditingState.readonly
@@ -55,7 +56,7 @@ onBeforeUnmount(()=>window.removeEventListener('focus',refreshOnFocus))
   <ElSkeleton v-if="loading" :rows="6" animated class="content-panel skeleton-panel" />
   <template v-else-if="patient">
     <section class="content-panel patient-profile">
-      <div class="patient-profile-title"><span class="profile-avatar"><ElIcon><User /></ElIcon></span><div><h2>{{ patient.name }}</h2><p>{{ patient.patient_number }} <span>·</span> {{ sexLabels[patient.sex] }} <span>·</span> {{ patient.age }} 岁</p></div><ElButton style="margin-left:auto" :disabled="recordReadonly" @click="editing=true">编辑资料</ElButton></div>
+      <div class="patient-profile-title"><span class="profile-avatar"><ElIcon><User /></ElIcon></span><div><h2>{{ patient.name }}</h2><p>{{ patient.patient_number }} <span>·</span> {{ sexLabels[patient.sex] }} <span>·</span> {{ formatPatientAge(patient.age) }}</p></div><ElButton style="margin-left:auto" :disabled="recordReadonly" @click="editing=true">编辑资料</ElButton></div>
       <ElDescriptions :column="3"><ElDescriptionsItem label="联系电话">{{ patient.phone||'未填写' }}</ElDescriptionsItem><ElDescriptionsItem label="累计检查">{{ patient.exam_count }} 次</ElDescriptionsItem><ElDescriptionsItem label="最近检查">{{ patient.last_exam_date||'暂无检查' }}</ElDescriptionsItem><ElDescriptionsItem label="备注" :span="3">{{ patient.notes||'未填写' }}</ElDescriptionsItem></ElDescriptions>
     </section>
     <section class="content-panel examinations-panel" aria-label="历次检查">

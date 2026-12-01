@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import WorkflowHeader from '../components/WorkflowHeader.vue'
+import { formatPatientAge } from '../utils/patientAge'
 import SimpleReportSections from '../components/SimpleReportSections.vue'
 import { workflowApi, type Workflow } from '../api/workflow'
 import { reportsApi, reportFields, type ClinicalReport, type ReportContent, type ReportAction, type AiDraft } from '../api/reports'
@@ -156,7 +157,7 @@ onBeforeRouteLeave(async()=>{if(!unsaved.value)return true;try{await ElMessageBo
           :can-locate="!record.evidence_stale && aiResult?.display_mode==='heatmap'" />
         <template v-else>
         <div class="identity-grid">
-          <div><span>姓名</span><strong>{{record.patient.name}}</strong></div><div><span>性别 / 年龄</span><strong>{{({male:'男',female:'女',unknown:'未记录'} as Record<string,string>)[record.patient.sex] || record.patient.sex}} / {{record.patient.age}} 岁</strong></div><div><span>检查日期</span><strong>{{record.patient.exam_date}}</strong></div><div><span>病历号</span><strong>{{content.record_number || record.patient.patient_number}}</strong></div>
+          <div><span>姓名</span><strong>{{record.patient.name}}</strong></div><div><span>性别 / 年龄</span><strong>{{({male:'男',female:'女',unknown:'未记录'} as Record<string,string>)[record.patient.sex] || record.patient.sex}} / {{ formatPatientAge(record.patient.age) }}</strong></div><div><span>检查日期</span><strong>{{record.patient.exam_date}}</strong></div><div><span>病历号</span><strong>{{content.record_number || record.patient.patient_number}}</strong></div>
         </div>
         <section class="report-section summary-section">
           <div class="section-heading"><h2>报告摘要</h2><span>OVERVIEW</span></div>

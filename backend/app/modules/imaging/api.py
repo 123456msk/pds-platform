@@ -46,7 +46,9 @@ MODALITY_LABELS = {"MRI": "MRI", "CT": "CT", "PET": "PSMA PET"}
 
 @router.get("/imaging/limits", dependencies=[Depends(clinical)])
 def imaging_limits():
-    return {"max_upload_bytes": storage.MAX_UPLOAD_BYTES, "max_archive_members": storage.MAX_ARCHIVE_MEMBERS}
+    return {"max_upload_bytes": storage.MAX_UPLOAD_BYTES, "max_archive_members": storage.MAX_ARCHIVE_MEMBERS,
+            "max_archive_uncompressed_bytes": storage.MAX_ARCHIVE_UNCOMPRESSED_BYTES,
+            "max_archive_compression_ratio": storage.MAX_ARCHIVE_COMPRESSION_RATIO}
 
 
 def _job_no() -> str:

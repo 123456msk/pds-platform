@@ -8,6 +8,7 @@ from datetime import timedelta
 from pathlib import Path
 from uuid import uuid4
 from celery.exceptions import SoftTimeLimitExceeded
+from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 from app.celery_app import celery
@@ -164,17 +165,29 @@ def _run(job_id, celery_id):
                 with task_runtime.session() as db:
                     parent = db.get(AnalysisJob, snapshot['parent_job_id'])
                     if (parent is None or parent.examination_id != job.examination_id or parent.status != 'succeeded'
-                            or parent.result.get('review_status') != 'confirmed'
                             or (snapshot.get('parent_mask_revision') or '') != (parent.result.get('revision') or {}).get('id', '')):
-                        raise AnalysisError('上一步尚未确认')
+                        raise AnalysisError('上一步结果未完成或版本已变更，请重新提交')
+                    if parent.result.get('review_status') != 'confirmed':
+                        from .confirmation import validate_for_confirmation
+                        try:
+                            validate_for_confirmation(parent)
+                        except HTTPException as error:
+                            raise AnalysisError(str(error.detail)) from error
                     previous = _parent_result(parent, job_root)
             # 该流程的共享输入先写入 JOB 根的暂存目录，成功后转为 input/。
             context = materialize(snapshot, root, job_root, settings.model_root, checkpoint, settings.analysis_soft_time_limit,
                                   input_staging=staging)
             context.progress = progress
             progress('校验模型版本')
-            resolved = providers.resolve_snapshot(settings, identity, ['localization', phase] if phase == 'segmentation' else [phase])
+            stages = [phase]
+            if phase == 'segmentation':
+                stages.insert(0, 'localization')
+                if providers.CT_SEGMENTATION in identity:
+                    stages.append(providers.CT_SEGMENTATION)
+            resolved = providers.resolve_snapshot(settings, identity, stages)
             context.model_identity = identity.get(phase, {}).get('artifacts', {})
+            if phase == 'alignment':
+                context.request['alignment_provider_id'] = identity[phase]['id']
             # 单 JOB 模型：context.job_root 已设，产物相对路径以 JOB 根为基准。
             result = run_phase(context, resolved, phase, previous, stage_rel=f'{phase}/{stage_attempt}')
             if phase == 'segmentation':
@@ -199,7 +212,7 @@ def _run(job_id, celery_id):
                         db.add(report)
                         db.flush()
                 job.status, job.progress, job.error = 'succeeded', 100, ''
-                job.stage = '已完成' if phase == 'prediction' else '已完成，待医生核查'
+                job.stage = '已完成'
                 job.finished_at, job.lease_expires_at = now(), None
                 job.result = result
                 # output_path 指向 JOB 根：input/ 与三阶段产物共用一个基准目录。

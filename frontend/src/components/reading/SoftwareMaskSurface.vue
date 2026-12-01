@@ -1,6 +1,6 @@
 <template>
   <div ref="container" class="software-surface" :class="{ 'is-active': active && hovered }" @pointerenter="hovered = true; emit('activate')" @pointerleave="hovered = false" @pointerdown.capture="emit('activate')">
-    <div class="surface-title">3D 掩膜视图<span class="surface-actions"><button type="button" @click="reset">重置</button><button type="button" class="maximize-window" :aria-label="maximized ? '还原四窗口' : '放大当前窗口'" :title="maximized ? '还原四窗口' : '放大当前窗口'" @click="emit('toggleMaximize')">{{ maximized ? '⊡' : '⛶' }}</button></span></div>
+    <div class="surface-title">3D 掩膜视图<span class="surface-actions"><button type="button" @click="reset">重置</button><ViewportMaximizeButton :expanded="!!maximized" :label="maximized ? '还原四窗口' : '放大当前窗口'" @click="emit('toggleMaximize')" /></span></div>
     <canvas ref="canvas" @contextmenu.prevent @pointerdown="down" @pointermove="move" @pointerup="up" @pointercancel="up" @lostpointercapture="up" @wheel.prevent="wheel" />
     <div v-if="!positions.length" class="surface-empty">{{ busy ? '正在生成掩膜表面…' : message || '添加 mask 后显示三维表面' }}</div>
     <span v-else-if="busy" class="surface-busy">正在更新…</span>
@@ -9,6 +9,7 @@
 </template>
 <script setup lang="ts">
 import { computed,onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import ViewportMaximizeButton from './ViewportMaximizeButton.vue'
 import type { ReadingSource } from '../../api/reading'
 import { createStagedReadingSession, type ReadingSession } from '../../utils/reading/loadVolume'
 import { applyExternalEdits } from '../../utils/reading/externalMasks'
