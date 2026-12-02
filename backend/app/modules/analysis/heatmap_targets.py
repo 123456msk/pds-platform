@@ -22,8 +22,14 @@ def locate_targets(heatmap, support, mri_to_pet):
             or not np.allclose(matrix[3], [0, 0, 0, 1])
             or abs(np.linalg.det(matrix[:3, :3])) < 1e-8):
         raise ValueError('MRI 到 PET 的空间变换无效')
-    pixels = sitk.GetArrayFromImage(heatmap)
-    valid = (sitk.GetArrayFromImage(support) > 0) & np.isfinite(pixels) & (pixels > 0)
+    supported = sitk.GetArrayViewFromImage(support)
+    axes = [np.flatnonzero(supported.any(axis=axis)) for axis in ((1, 2), (0, 2), (0, 1))]
+    if any(not len(axis) for axis in axes):
+        return []
+    offset_z, offset_y, offset_x = (int(axis[0]) for axis in axes)
+    region = tuple(slice(int(axis[0]), int(axis[-1]) + 1) for axis in axes)
+    pixels = sitk.GetArrayViewFromImage(heatmap)[region]
+    valid = (supported[region] > 0) & np.isfinite(pixels) & (pixels > 0)
     samples = pixels[valid]
     if not samples.size:
         return []
@@ -32,7 +38,7 @@ def locate_targets(heatmap, support, mri_to_pet):
         return []
     threshold = float(np.percentile(samples, TARGET_PARAMETERS['percentile']))
     selected = sitk.GetImageFromArray((valid & (pixels >= threshold) & (pixels > median)).astype(np.uint8))
-    selected.CopyInformation(heatmap)
+    selected.SetSpacing(heatmap.GetSpacing())
     components = sitk.ConnectedComponent(selected, False)
     stats = sitk.LabelShapeStatisticsImageFilter()
     stats.Execute(components)
@@ -46,8 +52,9 @@ def locate_targets(heatmap, support, mri_to_pet):
         region = np.s_[z:z + depth, y:y + height, x:x + width]
         values = np.where(labels[region] == label, pixels[region], -np.inf)
         local = np.unravel_index(int(np.argmax(values)), values.shape)
-        peak_zyx = (int(z + local[0]), int(y + local[1]), int(x + local[2]))
-        peak = float(pixels[peak_zyx])
+        cropped_peak = (int(z + local[0]), int(y + local[1]), int(x + local[2]))
+        peak = float(pixels[cropped_peak])
+        peak_zyx = (cropped_peak[0] + offset_z, cropped_peak[1] + offset_y, cropped_peak[2] + offset_x)
         index = tuple(reversed(peak_zyx))
         point = np.asarray(heatmap.TransformIndexToPhysicalPoint(index), dtype=np.float64)
         pet_point = (matrix @ np.r_[point, 1.])[:3]

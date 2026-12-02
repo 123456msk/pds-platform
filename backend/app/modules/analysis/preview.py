@@ -9,6 +9,8 @@ from sqlalchemy.orm import Session
 from app.core import storage
 from app.core.security import require_roles, db_session
 from app.models import AnalysisJob
+from app.modules.imaging.windowing import ct_window_grayscale
+from .image_inputs import result_display_intensity
 
 router=APIRouter(tags=['分析结果预览'])
 clinical=require_roles('doctor','admin')
@@ -51,9 +53,12 @@ def slice_view(job_id:int,kind:str,index:int,opacity:float=Query(.4,ge=0,le=1),z
         selected=volume.dataobj[:,:,index] if volume.ndim==3 else volume.dataobj[:,:,index,0]
         return np.asarray(selected).T
     pixels=plane(image).astype(float)
-    finite=pixels[np.isfinite(pixels)]
-    low,high=np.percentile(finite,[1,99]) if finite.size else (0,1)
-    gray=np.clip((np.nan_to_num(pixels)-low)/max(high-low,1e-8),0,1)*255
+    if kind == 'ct':
+        gray = ct_window_grayscale(pixels, result_display_intensity(job, item))
+    else:
+        finite=pixels[np.isfinite(pixels)]
+        low,high=np.percentile(finite,[1,99]) if finite.size else (0,1)
+        gray=np.clip((np.nan_to_num(pixels)-low)/max(high-low,1e-8),0,1)*255
     rgb=np.repeat(gray[:,:,None],3,axis=2)
     colors={'wg':(65,185,240),'pz':(75,215,135),'tz':(255,175,65)}
     for zone in selected:

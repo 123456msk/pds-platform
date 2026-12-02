@@ -16,6 +16,7 @@ from app.core.security import audit
 from app.models import AnalysisJob, ImportJob, now
 from app.modules.analysis import service
 from app.modules.analysis.artifacts import cached_sha256, sha256
+from app.modules.analysis.pipeline import ANALYSIS_MASK_VALIDATION_VERSION
 from app.modules.analysis.prostate_location import locate_prostate
 from app.modules.analysis.workflow import current_jobs
 from .api import artifact_path, exam_record, job_sources, result_mask_zones, result_sources
@@ -90,9 +91,12 @@ def _binary_mask(image, zone):
     return array.astype(np.uint8, copy=False)
 
 
-def _validate_masks(root: Path, item: dict, zones: tuple[str, ...], *, loaded=None) -> dict:
+def _validate_masks(root: Path, item: dict, zones: tuple[str, ...], *, loaded=None, layer_counts=None) -> dict:
     images, arrays = loaded if loaded is not None else _load_masks(root, item, zones)
-    counts = {zone: int(np.count_nonzero(array)) for zone, array in arrays.items()}
+    if layer_counts is None:
+        counts = {zone: int(np.count_nonzero(array)) for zone, array in arrays.items()}
+    else:
+        counts = {zone: int(layers.sum()) for zone, layers in layer_counts.items()}
     reference = images['wg']
     # NIfTI RAS -> the LPS grid used by existing result validators and viewers.
     affine = np.diag([-1., -1., 1., 1.]) @ reference.affine
@@ -102,6 +106,38 @@ def _validate_masks(root: Path, item: dict, zones: tuple[str, ...], *, loaded=No
         'voxel_counts': counts, 'issues': issues,
         'grid': {'size': list(reference.shape), 'spacing': spacing.tolist(),
         'origin_lps': affine[:3, 3].tolist(), 'direction_lps': (affine[:3, :3] / spacing).ravel().tolist()}}
+
+
+def _verify_mask_version(path: Path, digest: str | None):
+    try:
+        matches = bool(digest) and cached_sha256(path) == digest
+    except (OSError, ValueError):
+        matches = False
+    if not matches:
+        raise HTTPException(409, '原结果文件已变化，请重新打开阅片工作台')
+
+
+def _unchanged_validation(root: Path, item: dict, zones: tuple[str, ...], artifacts: dict) -> dict:
+    """Reuse binary counts only for the same immutable mask bytes and grid."""
+    paths = {zone: _inside(root, item['masks'][zone]) for zone in zones}
+    digests = {zone: (artifacts.get(item['masks'][zone]) or {}).get('sha256') for zone in zones}
+    for zone, path in paths.items():
+        _verify_mask_version(path, digests[zone])
+    previous = item.get('validation') or {}
+    if (previous.get('mask_validation_version') != MASK_VALIDATION_VERSION
+            and previous.get('analysis_mask_validation_version') != ANALYSIS_MASK_VALIDATION_VERSION):
+        return _validate_masks(root, item, zones)
+    counts = previous.get('voxel_counts') or {}
+    validated = previous.get('artifact_sha256') or {}
+    if counts.keys() != set(zones) or any(validated.get(zone) != digests[zone] for zone in zones):
+        return _validate_masks(root, item, zones)
+    image = _reference_image(root, item)
+    for zone, path in paths.items():
+        mask = nib.load(str(path), mmap=False)
+        if not _matches_grid(mask, image, verify_physical=zones == ('wg',)):
+            raise HTTPException(422, f'{zone.upper()} 标注与影像的尺寸或空间坐标不一致')
+    issues = ['CT 完整前列腺掩膜为空'] if zones == ('wg',) and not counts['wg'] else []
+    return {**previous, 'issues': issues}
 
 
 def validate_revision_for_confirmation(job):
@@ -170,15 +206,16 @@ def _apply_mask_patch(root: Path, source: dict, zones: tuple[str, ...], masks):
     images, arrays = _load_masks(root, source, zones)
     changed, updated_zones = 0, set()
     for zone, changes in masks.items():
-        updated = arrays[zone].copy(order='F')
-        flat = updated.ravel(order='F')
+        original = arrays[zone]
+        flat = original.ravel(order='F')
         indices = np.fromiter((change.index for change in changes), dtype=np.int64, count=len(changes))
         values = np.fromiter((change.label for change in changes), dtype=np.uint8, count=len(changes))
         if np.any(indices >= flat.size) or len(np.unique(indices)) != len(indices):
             raise HTTPException(422, '同一掩膜的标注差异索引存在重复或超出三维体积范围')
         count = int(np.count_nonzero(flat[indices] != values))
         if count:
-            flat[indices] = values
+            updated = original.copy(order='F')
+            updated.ravel(order='F')[indices] = values
             arrays[zone] = updated
             updated_zones.add(zone)
             changed += count
@@ -245,15 +282,16 @@ def _refresh_localization(result: dict, root: Path, source: dict, labels: np.nda
             'metadata': {**metadata, **location['metadata']}}
 
 
-def _refresh_mapped_coverage(result: dict, source: dict, labels: np.ndarray, geometry: dict):
+def _refresh_mapped_coverage(result: dict, source: dict, labels: np.ndarray, geometry: dict, *, axial_counts=None):
     from app.modules.imaging.spatial import validate_range
 
     kind = source['kind']
     if not geometry['spatial_verified']:
         raise HTTPException(422, '影像空间信息无效，请重新打开对齐结果')
     axis = geometry['anatomical_axes']['axial']['axis']
-    reduced_axes = tuple(other for other in range(3) if other != axis)
-    occupied = np.flatnonzero(np.any(labels, axis=reduced_axes))
+    if axial_counts is None:
+        axial_counts = np.any(labels, axis=tuple(other for other in range(3) if other != axis))
+    occupied = np.flatnonzero(axial_counts)
     if not occupied.size:
         raise HTTPException(422, f'{kind.upper()} 完整前列腺掩膜为空，请保留前列腺标注后再保存')
     native = {'axis': axis, 'start': int(occupied[0]), 'end': int(occupied[-1])}
@@ -276,7 +314,7 @@ def lock_editable_job(db, examination_id, job_id):
         ImportJob.examination_id == examination_id, ImportJob.status.in_(service.ACTIVE_IMPORTS)))
     if imports:
         raise HTTPException(409, '影像正在导入，请等待结束后修改标注')
-    chain, _ = current_jobs(db, exam)
+    chain, _ = current_jobs(db, exam, summaries=True)
     original = db.scalar(select(AnalysisJob).where(AnalysisJob.id == job_id).with_for_update()
         .execution_options(populate_existing=True))
     if original is None or original.examination_id != examination_id:
@@ -289,12 +327,19 @@ def lock_editable_job(db, examination_id, job_id):
     return exam, original, phase
 
 
-def _edited_display_counts(result, source, root, geometry, arrays, supplied):
+def _count_layers(labels, axis):
+    if axis == 2 and labels.flags.f_contiguous:
+        # Each axial slab is contiguous on disk. A flat count avoids the
+        # full-volume Boolean temporary that count_nonzero(axis=...) creates.
+        return np.fromiter((np.count_nonzero(labels[:, :, index]) for index in range(labels.shape[2])),
+                           dtype=np.int64, count=labels.shape[2])
+    return np.count_nonzero(labels, axis=tuple(i for i in range(3) if i != axis))
+
+
+def _edited_display_counts(result, source, root, geometry, layer_counts, supplied):
     if not geometry['spatial_verified']:
         return None
-    axis = geometry['head_to_foot']['axis']
-    reduced_axes = tuple(i for i in range(3) if i != axis)
-    current = sum(np.count_nonzero(array, axis=reduced_axes) for array in arrays.values())
+    current = sum(layer_counts.values())
     if supplied is not None:
         try:
             reported = json.loads(supplied)
@@ -347,24 +392,27 @@ def save_revision(db, request, user, examination_id, payload, replacement_paths=
     edited = next(value for value in all_sources if value.get('kind') == payload.kind)
     artifacts_by_path = {entry['path']: entry for entry in result.get('artifacts', [])}
     for relative in mask_paths.values():
-        entry = artifacts_by_path.get(relative)
-        if not entry or cached_sha256(_inside(root, relative)) != entry['sha256']:
-            raise HTTPException(409, '原结果文件已变化，请重新打开阅片工作台')
+        _verify_mask_version(_inside(root, relative), (artifacts_by_path.get(relative) or {}).get('sha256'))
     if replacement_paths is not None:
         changed_count, images, arrays, updated_zones = _replace_masks(root, edited, zones, replacement_paths)
     elif mask_changes is not None:
         changed_count, images, arrays, updated_zones = _apply_mask_patch(root, edited, zones, mask_changes)
     else:
         changed_count, images, arrays, updated_zones = _apply_changes(root, edited, zones, payload.changes)
-    edited_validation = _validate_masks(root, edited, zones, loaded=(images, arrays))
+    layer_counts = None
+    if geometry['spatial_verified']:
+        axis = geometry['head_to_foot']['axis']
+        layer_counts = {zone: _count_layers(array, axis) for zone, array in arrays.items()}
+    edited_validation = _validate_masks(root, edited, zones, loaded=(images, arrays), layer_counts=layer_counts)
     if edited_validation['issues']:
         raise HTTPException(422, '；'.join(edited_validation['issues']))
-    counts = _edited_display_counts(result, edited, root, geometry, arrays, display_counts)
+    counts = _edited_display_counts(result, edited, root, geometry, layer_counts, display_counts)
     if phase == 'segmentation':
         _refresh_localization(result, root, edited, arrays['wg'], updated_zones)
     elif (result.get('alignment_method') == 'centroid_translation'
             and payload.kind in {'t2w', 'ct', 'pet', 'dwi', 'adc'} and 'wg' in updated_zones):
-        _refresh_mapped_coverage(result, edited, arrays['wg'], geometry)
+        _refresh_mapped_coverage(result, edited, arrays['wg'], geometry,
+                                 axial_counts=layer_counts['wg'] if layer_counts is not None else None)
 
     revision_id = secrets.token_hex(8)
     timestamp = now()
@@ -400,7 +448,12 @@ def save_revision(db, request, user, examination_id, payload, replacement_paths=
 
         for item in all_sources:
             affected = bool(updated_paths.keys() & set(item['masks'].values()))
-            validation = edited_validation if item is edited else _validate_masks(root, item, _mask_layers(phase, item))
+            if item is edited:
+                validation = edited_validation
+            else:
+                other_zones = _mask_layers(phase, item)
+                validation = (_validate_masks(root, item, other_zones) if affected
+                              else _unchanged_validation(root, item, other_zones, artifacts_by_path))
             if affected:
                 item['masks'] = {zone: updated_paths.get(relative, relative) for zone, relative in item['masks'].items()}
                 for zone, relative in item['masks'].items():

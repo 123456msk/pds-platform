@@ -65,7 +65,7 @@ class BaseNNUnetModule:
                 allow_tqdm=False,
             )
         if model_class.initialized_model_folder != model_folder:
-            progress('加载前列腺分割模型' if self.output_prefix == 'ProstateWG_' else '加载分区模型')
+            progress('MRI 全腺：加载模型' if self.output_prefix == 'ProstateWG_' else 'MRI 分区：加载模型')
             model_class.predictor.initialize_from_trained_model_folder(
                 model_folder,
                 use_folds=(0,),
@@ -101,7 +101,7 @@ class BaseNNUnetModule:
     def _predict_single_case(self, files: list[str]) -> None:
         predictor = type(self).predictor
         started = perf_counter()
-        label = '完整前列腺' if self.output_prefix == 'ProstateWG_' else '前列腺分区'
+        label = 'MRI 全腺' if self.output_prefix == 'ProstateWG_' else 'MRI 分区'
         progress(f'{label}：准备模型输入')
         preprocessor = predictor.configuration_manager.preprocessor_class(verbose=predictor.verbose_preprocessing)
         data, _, properties = preprocessor.run_case(

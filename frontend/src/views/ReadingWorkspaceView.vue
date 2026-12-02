@@ -271,7 +271,7 @@ function sourceDisplayRange(item: ReadingSource | null, saved: ProstateSliceRang
   const expanded = limits?.start !== automatic?.start || limits?.end !== automatic?.end
   if (expanded && caption) {
     caption.label = caption.label.replace('前列腺范围', '显示范围')
-    caption.title = `${caption.label}（从头到脚）`
+    caption.title = caption.label
   }
   return { item, key, automatic, limits, extent, order, caption, manual: !!extra,
     label: item?.kind === 't2w' ? 'MRI' : modalityLabels[item?.kind ?? 'other'] }

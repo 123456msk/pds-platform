@@ -68,6 +68,11 @@ export function remoteViewKey(descriptor: ReadingFile) {
 }
 const hasRemoteVersion = (descriptor: ReadingFile) =>
   Boolean(descriptor.content_id || (descriptor.url && /[?&](?:v|revision)=[^&]+/.test(descriptor.url)))
+export function stagedReadingCacheKey(descriptor: ReadingFile) {
+  if (!descriptor.url || !cacheScope || !hasRemoteVersion(descriptor)) return undefined
+  const entry = entries.get(identity(descriptor))
+  return entry?.stagedBytes && !entry.removing && !entry.indexedStaging ? entry.key : undefined
+}
 function acquire(descriptor: ReadingFile, examinationId?: number): ReadingFile {
   const id = identity(descriptor)
   const url = descriptor.url ? localUrl(descriptor.url) : undefined

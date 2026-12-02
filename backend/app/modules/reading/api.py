@@ -17,6 +17,7 @@ from app.core import storage
 from app.core.security import db_session, require_roles
 from app.models import AnalysisJob, Examination, ImagingSeries, ImagingStudy, ImportJob, Patient
 from app.modules.analysis.contracts import ZONE_LABELS, ZONES
+from app.modules.analysis.image_inputs import result_display_intensity
 from app.modules.analysis.workflow import current_jobs
 from .diffusion import diffusion_b_values
 from .mask_extent import display_layer_counts, range_response
@@ -238,7 +239,7 @@ def reading_catalogue(examination_id: int, job_id: int | None = Query(None, gt=0
                         reference_id = metadata_for(original).get('reference_id', '')
                 image['geometry'] = {**image['geometry'], 'reference_id': reference_id,
                                      'to_reference_lps': metadata.get('to_reference_lps')}
-                image['intensity'] = {'space': metadata.get('intensity_space', 'unknown')}
+                image['intensity'] = result_display_intensity(job, item)
                 image['slice_provenance'] = provenance_for(image, original) if original else None
                 if kind == 'dwi' and image['content_id']:
                     snapshot = (job.input_snapshot or {}).get('series', {}).get('dwi', {})
@@ -260,7 +261,7 @@ def reading_catalogue(examination_id: int, job_id: int | None = Query(None, gt=0
                             and not active and not importing and not (exam.workflow or {}).get('archived_report_id'))
                 sources.append({'id': f'job-{job.id}-{kind}',
                     'examination_id': examination_id,
-                    'label': (f'CT 定位参考掩膜 · {job.job_no}' if phase == 'segmentation' and kind == 'ct'
+                    'label': (f'CT 分割参考掩膜 · {job.job_no}' if phase == 'segmentation' and kind == 'ct'
                               else f'{KIND_LABELS[kind]} · {PHASE_LABELS.get(phase, phase)} · {job.job_no}'),
                     'kind': kind, 'stage': phase, 'series_id': item.get('series_id'), 'job_id': job.id,
                     'job_no': job.job_no, 'mask_revision': ((job.result or {}).get('revision') or {}).get('id', ''),

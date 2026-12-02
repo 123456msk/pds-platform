@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from time import perf_counter
@@ -46,6 +47,14 @@ def complete_import(db, job, exam, parsed, *, timing: ImportTiming | None = None
         db.flush()
         artifacts.write_manifest(db, exam)
         db.commit()
+
+
+def _read_uploaded_dicom(item: tuple[Path, str]) -> imaging_service.DicomRecord | None:
+    path, filename = item
+    record = imaging_service._read_dicom_record(path, prepare_conversion=True)
+    if record is not None:
+        record.filename = filename
+    return record
 
 
 def parse_uploads(paths: list[Path], staging: Path, modality: str, patient: Patient, exam: Examination, db: Session,
@@ -105,13 +114,14 @@ def parse_uploads(paths: list[Path], staging: Path, modality: str, patient: Pati
             else:
                 dicom_paths.append((path, path.name))
         timing.zip_uncompressed_bytes = archive_bytes
-        records = []
         with timing.measure("dicom_headers"):
-            for path, filename in dicom_paths:
-                record = imaging_service._read_dicom_record(path, prepare_conversion=True)
-                if record is not None:
-                    record.filename = filename
-                    records.append(record)
+            if modality in {"CT", "PET"} and len(dicom_paths) >= 128:
+                # Overlap filesystem reads of freshly staged slices. Processing
+                # results in input order preserves grouping and SOP deduplication.
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    records = [record for record in pool.map(_read_uploaded_dicom, dicom_paths) if record is not None]
+            else:
+                records = [record for record in map(_read_uploaded_dicom, dicom_paths) if record is not None]
         timing.dicom_files = len(records)
         # 同批 DICOM 全部汇总后再按 Study/Series 分组，避免逐文件覆盖切片。
         produced = _store_dicom(records, modality, patient, exam, db, created_dirs, timing=timing)

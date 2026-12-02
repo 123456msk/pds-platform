@@ -67,7 +67,7 @@ def build_draft(db, exam):
             findings += '当前范围内没有可显示的有效摄取信号，这不代表排除病变。'
     result = {'mode': 'patient_results', 'source': 'confirmed-analysis-v1', 'evidence': source,
         'display_mode': 'heatmap' if heatmap else 'candidates',
-        'heatmap': {'range': deepcopy(hotspots.get('heatmap_range')), 'default_slice': hotspots.get('default_slice', 0),
+        'heatmap': {'revision': hotspots.get('revision'), 'range': deepcopy(hotspots.get('heatmap_range')), 'default_slice': hotspots.get('default_slice', 0),
                     'empty_signal': bool(hotspots.get('empty_signal')), 'size': deepcopy(hotspots.get('mri_size'))} if heatmap else None,
         'notice': '来源于当前分析结果。PET 摄取分布和模型风险不能单独作为免穿刺或病理确诊依据。',
         'lesion_count': len(lesions), 'coordinate_system': 'T2WI LPS / mm', 'lesions': lesions,

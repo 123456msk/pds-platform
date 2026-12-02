@@ -9,6 +9,7 @@ export interface HotspotResult {
   coverage_fraction?:number;mask_voxel_count?:number
   targets?:HeatmapTarget[];targets_status?:'pending'|'running'|'ready'|'failed';targets_error?:string;targets_revision?:string
   candidates:HotspotCandidate[];slices?:number;elapsed_seconds?:number;threshold?:number;intensity_label?:string
+  targets_elapsed_seconds?:number;timings_seconds?:Record<string,number>
   mri_size?:number[];mri_to_pet_lps?:number[][];source_hashes?:Record<string,string>
   confirmed_at?:string;manual_mask_revision?:boolean;parameters?:{percentile?:number;minimum_volume_mm3?:number}
 }

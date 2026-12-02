@@ -40,7 +40,7 @@ const axialProbe = computed(() => props.probe?.axis === (headToFootAxis(props.so
       </div>
     </details>
     <div v-if="source" class="probe-summary">
-      <span :title="axialProbe ? '当前从头到脚层序' : '定位层序'">层序 {{ headToFootSlice ? `${headToFootSlice.index} / ${headToFootSlice.count}` : '—' }}</span>
+      <span :title="axialProbe ? '当前阅片层序' : '定位层序'">层序 {{ headToFootSlice ? `${headToFootSlice.index} / ${headToFootSlice.count}` : '—' }}</span>
       <span>像素 {{ probe?.inside && probe.value !== null ? number(probe.value, 4) : '—' }}</span>
     </div>
   </section>

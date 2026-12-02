@@ -18,6 +18,22 @@ class ImageInput:
     provenance: dict
 
 
+def result_display_intensity(job, item: dict) -> dict:
+    """Use the calibration recorded when the displayed CT artifact was created."""
+    metadata = item.get('metadata') or {}
+    space = metadata.get('intensity_space')
+    if item.get('kind') != 'ct' or space not in (None, 'unknown', 'ct_raw'):
+        return {'space': space or 'unknown'}
+    provenance = metadata.get('input_provenance') or {}
+    snapshot = (job.input_snapshot or {}).get('series', {}).get('ct') or {}
+    if snapshot.get('series_id') != item.get('series_id'):
+        snapshot = {}
+    if provenance.get('source_format') == 'dicom' or snapshot.get('archive_path'):
+        return {'space': 'ct_hu'}
+    settings = provenance.get('intensity') or (snapshot.get('model_input_metadata') or {}).get('intensity') or {}
+    return {**settings, 'space': space if space == 'ct_raw' else settings.get('space', 'unknown')}
+
+
 def load_input(context: PipelineContext, kind: str, target_space: str | None = None) -> ImageInput:
     volume = context.volumes[kind]
     if kind == 'pet':

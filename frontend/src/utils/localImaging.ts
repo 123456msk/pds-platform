@@ -30,9 +30,17 @@ async function prefix(blob: Blob, compression: 'raw' | 'gzip' | 'store', limit =
   }
   const inflater = compression === 'gzip' ? new Gunzip(accept) : new Inflate(accept)
   // Limit compressed input too: unsupported/corrupt headers fall back to server review.
-  for (let offset = 0; offset < Math.min(blob.size, 2 * HEADER_LIMIT) && used < limit; offset += 16384) {
-    const chunk = await bytes(blob, offset, 16384)
-    inflater.push(chunk, !partial && offset + chunk.length === blob.size)
+  const inputLimit = Math.min(blob.size, 2 * HEADER_LIMIT)
+  const chunkSize = 16 * 1024
+  // ZIP members are separate Blob slices. Batch the disk reads while keeping
+  // each call to the inflater bounded, including for highly compressed headers.
+  const readSize = compression === 'raw' ? 128 * 1024 : chunkSize
+  for (let offset = 0; offset < inputLimit && used < limit; offset += readSize) {
+    const batch = await bytes(blob, offset, Math.min(readSize, inputLimit - offset))
+    for (let index = 0; index < batch.length && used < limit; index += chunkSize) {
+      const chunk = batch.subarray(index, index + chunkSize)
+      inflater.push(chunk, !partial && offset + index + chunk.length === blob.size)
+    }
   }
   return output.subarray(0, used)
 }
@@ -129,11 +137,19 @@ async function* zipEntries(file: File, maxEntries: number, audit?: ZipAudit) {
   if (count > maxEntries) throw new Error('Too many ZIP entries')
   const directoryOffset = offset, spans: { start: number; end: number }[] = []
   const utf8 = new TextDecoder('utf-8', { fatal: true })
+  let directoryWindow = new Uint8Array(0), windowStart = 0
+  const directoryBytes = async (start: number, length: number) => {
+    if (start < windowStart || start + length > windowStart + directoryWindow.length) {
+      directoryWindow = await bytes(file, start, Math.max(64 * 1024, length))
+      windowStart = start
+    }
+    return directoryWindow.subarray(start - windowStart, start - windowStart + length)
+  }
   for (let index = 0; index < count; index++) {
-    const h = data(await bytes(file, offset, 46))
+    const h = data(await directoryBytes(offset, 46))
     if (h.getUint32(0, true) !== 0x02014b50) throw new Error('Invalid ZIP entry')
     const nameSize = h.getUint16(28, true), extraSize = h.getUint16(30, true)
-    const fields = await bytes(file, offset + 46, nameSize + extraSize)
+    const fields = await directoryBytes(offset + 46, nameSize + extraSize)
     const nameBytes = fields.subarray(0, nameSize), flags = h.getUint16(8, true)
     let name: string
     try { name = utf8.decode(nameBytes) }
@@ -164,14 +180,16 @@ async function* zipEntries(file: File, maxEntries: number, audit?: ZipAudit) {
     }
     if (directory || ignored) continue
     if (flags & 1) { yield { name, content: undefined }; continue }
-    const local = data(await bytes(file, position, 30)), method = h.getUint16(10, true)
+    const localBytes = await bytes(file, position, audit?.direct ? 30 + nameSize : 30)
+    const local = data(localBytes), method = h.getUint16(10, true)
     if (local.getUint32(0, true) !== 0x04034b50) throw new Error('Invalid ZIP local header')
     const start = position + 30 + local.getUint16(26, true) + local.getUint16(28, true)
     if (start + packed > file.size) throw new Error('ZIP entry exceeds file size')
     if (audit?.direct) {
-      const localName = await bytes(file, position + 30, local.getUint16(26, true))
+      const localName = localBytes.subarray(30, 30 + local.getUint16(26, true))
       audit.direct = (method === 0 || method === 8) && (method !== 0 || packed === size)
         && local.getUint16(6, true) === flags && local.getUint16(8, true) === method
+        && local.getUint16(26, true) === nameSize
         && localName.length === nameBytes.length && localName.every((byte, index) => byte === nameBytes[index])
         && start + packed <= directoryOffset
       spans.push({ start: position, end: start + packed })

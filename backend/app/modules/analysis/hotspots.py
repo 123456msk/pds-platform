@@ -10,6 +10,7 @@ from time import perf_counter
 from typing import Literal
 from uuid import uuid4
 
+import nibabel as nib
 import numpy as np
 import SimpleITK as sitk
 from PIL import Image
@@ -25,7 +26,7 @@ from app.core.security import audit, db_session, require_roles
 from app.models import AnalysisJob, Examination, now
 from .artifacts import cached_sha256, sha256
 from .contracts import FILE_PREFIX
-from .geometry import same_grid
+from .geometry import same_grid, spatial_image
 from .pet_heatmap import map_heatmap, palette_rgb, render_heatmap_slice
 from .heatmap_targets import locate_targets, render_target_markers, TARGET_METHOD, TARGET_PARAMETERS
 from .regional_pet_reader import load_regional_volume
@@ -141,9 +142,13 @@ def get_hotspots(eid: int, user=Depends(clinical), db=Depends(db_session)):
 
 @router.post('/examinations/{eid}/hotspots', status_code=202)
 def generate_hotspots(eid: int, payload: Generate, request: Request, user=Depends(clinical), db=Depends(db_session)):
+    return queue_heatmap(eid, payload, user, db, request=request)
+
+
+def queue_heatmap(eid, payload, user, db, *, request=None, flow_id=None):
     exam = _exam(db, eid, True)
     from .service import ensure_analysis_idle
-    ensure_analysis_idle(db, eid)
+    ensure_analysis_idle(db, eid, flow_id=flow_id, allow_prediction=True)
     if (exam.workflow or {}).get('archived_report_id'):
         raise HTTPException(409, '请先取消归档')
     job = source_job(db, exam)
@@ -167,7 +172,11 @@ def generate_hotspots(eid: int, payload: Generate, request: Request, user=Depend
         'status': 'queued', 'stage': '等待生成热力图', 'parameters': {}, 'display_mode': 'heatmap',
         'created_at': now().isoformat(), 'lease_until': (now() + timedelta(minutes=10)).isoformat(),
         'created_by': user.id, 'candidates': []}}
-    audit(db, request, user, '生成PSMA摄取热力图', exam.exam_number, f'对齐结果 {job.id}')
+    if flow_id:
+        flow = exam.workflow['one_click']
+        exam.workflow = {**exam.workflow, 'one_click': {**flow, 'heatmap_revision': token}}
+    if request:
+        audit(db, request, user, '生成PSMA摄取热力图', exam.exam_number, f'对齐结果 {job.id}')
     db.commit()
     try:
         run_hotspots.apply_async(args=[eid, token], queue='analysis')
@@ -201,12 +210,18 @@ def target_directory(job, value):
 
 @router.post('/examinations/{eid}/hotspots/targets', status_code=202)
 def prepare_targets(eid: int, payload: LocateTargets, request: Request, user=Depends(clinical), db=Depends(db_session)):
+    return queue_targets(eid, payload, user, db, request=request)
+
+
+def queue_targets(eid, payload, user, db, *, request=None, flow_id=None):
     exam = _exam(db, eid, True)
     value = result_current(db, exam)
     if not value or value.get('display_mode') != 'heatmap' or value.get('revision') != payload.revision:
         raise HTTPException(409, '热力图已更新，请重新加载')
     if 'targets' in value and value.get('targets_status', 'ready') == 'ready':
         return public_view(db, exam)
+    from .service import ensure_analysis_idle
+    ensure_analysis_idle(db, eid, flow_id=flow_id, allow_prediction=True)
     if (exam.workflow or {}).get('archived_report_id'):
         raise HTTPException(409, '检查已归档，不能修改定位结果')
     if value.get('targets_status') in {'pending', 'running'} and targets_lease_active(value):
@@ -215,7 +230,11 @@ def prepare_targets(eid: int, payload: LocateTargets, request: Request, user=Dep
     value.update(targets_status='pending', targets_revision=token, targets_error=None,
                  targets_lease_until=(now() + timedelta(minutes=10)).isoformat())
     exam.workflow = {**exam.workflow, 'hotspots': value}
-    audit(db, request, user, '定位热力图靶点', exam.exam_number, '复用已有热力图，不重新运行模型')
+    if flow_id:
+        flow = exam.workflow['one_click']
+        exam.workflow = {**exam.workflow, 'one_click': {**flow, 'targets_revision': token}}
+    if request:
+        audit(db, request, user, '定位热力图靶点', exam.exam_number, '复用已有热力图，不重新运行模型')
     db.commit()
     try:
         run_targets.apply_async(args=[eid, payload.revision, token], queue='analysis')
@@ -244,9 +263,11 @@ def run_targets(eid, revision, token):
             directory = target_directory(job, value)
             # Reuse the saved continuous volume; neither PET registration nor any
             # model is rerun, and the heatmap/review revisions stay unchanged.
+            started = perf_counter()
             mapped = sitk.ReadImage(str(_inside(directory, 'heatmap.nii')))
             targets = locate_targets(mapped,
                 sitk.ReadImage(str(_inside(directory, 'heatmap-support.nii'))), value['mri_to_pet_lps'])
+            elapsed = round(perf_counter() - started, 3)
             db.expire_all(); exam = _exam(db, eid, True)
             current = result_current(db, exam)
             if (not current or current.get('revision') != revision or current.get('targets_revision') != token
@@ -254,6 +275,7 @@ def run_targets(eid, revision, token):
                 return
             current.update(targets=targets, targets_status='ready', targets_error=None,
                            targets_method=TARGET_METHOD, targets_parameters=TARGET_PARAMETERS,
+                           targets_elapsed_seconds=elapsed,
                            targets_finished_at=now().isoformat(), mri_size=list(mapped.GetSize()))
             exam.workflow = {**exam.workflow, 'hotspots': current}; db.commit()
         except Exception as error:
@@ -328,6 +350,7 @@ def extract_candidates(pet, wg, pz, tz, mri, mri_to_pet, percentile=90, minimum_
 
 
 def _compute(job, directory, parameters):
+    started = perf_counter()
     root = _root(job)
     items = {item['kind']: item for item in job.result.get('alignment', [])}
     if not {'pet', 't2w'}.issubset(items):
@@ -348,13 +371,23 @@ def _compute(job, directory, parameters):
             raise ValueError('对齐产物已变化，请重新保存掩膜或执行对齐')
     transforms = json.loads(_inside(root, paths[-1]).read_text(encoding='utf-8'))
     matrix = np.asarray(transforms['ct_to_pet_lps']) @ np.asarray(transforms['mri_to_ct_lps'])
-    pet = sitk.ReadImage(str(_inside(root, items['pet']['image'])))
-    mri = sitk.ReadImage(str(_inside(root, items['t2w']['image'])))
+    validated = perf_counter()
+    pet_path = _inside(root, items['pet']['image'])
+    pet_shape = nib.load(pet_path).shape
+    if len(pet_shape) != 3 and not (len(pet_shape) == 4 and pet_shape[3] == 1):
+        raise ValueError('热力图仅支持单个 PET 三维体积，请先明确选择 PET 时相')
+    # Preserve the faster sequential ITK decode for standard 3D volumes.
+    pet = spatial_image(pet_path) if len(pet_shape) == 4 else sitk.ReadImage(str(pet_path))
+    mri_path = _inside(root, items['t2w']['image'])
+    mri = spatial_image(mri_path) if len(nib.load(mri_path).shape) == 4 else sitk.ReadImage(str(mri_path))
     pet_mask = sitk.ReadImage(str(_inside(root, items['pet']['masks']['wg'])))
     mri_mask = sitk.ReadImage(str(_inside(root, items['t2w']['masks']['wg'])))
+    loaded = perf_counter()
     mapped, support, metadata = map_heatmap(pet, pet_mask, mri, mri_mask, matrix)
+    mapped_at = perf_counter()
     del pet, pet_mask
     targets = locate_targets(mapped, support, matrix)
+    located = perf_counter()
     directory.mkdir(parents=True, exist_ok=False)
     sitk.WriteImage(mapped, str(directory / 'heatmap.nii'))
     sitk.WriteImage(support, str(directory / 'heatmap-support.nii'))
@@ -365,9 +398,13 @@ def _compute(job, directory, parameters):
     values = pixels[np.isfinite(pixels)]
     window = np.percentile(values, [1, 99]).tolist() if values.size else [0, 1]
     unit = (job.input_snapshot.get('series', {}).get('pet', {}).get('model_input_metadata', {}).get('intensity') or {}).get('space', 'unknown')
+    timings = {'verify_artifacts': round(validated - started, 3), 'read_volumes': round(loaded - validated, 3),
+        'map_heatmap': round(mapped_at - loaded, 3), 'locate_targets': round(located - mapped_at, 3),
+        'prepare_viewer': round(perf_counter() - located, 3)}
     return {'candidates': [], 'display_mode': 'heatmap', **metadata, 'intensity_space': unit,
         'targets': targets, 'targets_status': 'ready', 'targets_revision': uuid4().hex,
         'targets_method': TARGET_METHOD, 'targets_parameters': TARGET_PARAMETERS,
+        'targets_elapsed_seconds': timings['locate_targets'], 'timings_seconds': timings,
         'coordinate_system': 'LPS / mm', 'slices': mri.GetSize()[2], 'mri_size': list(mri.GetSize()),
         'window': window, 'spacing': list(mri.GetSpacing()), 'mri_to_pet_lps': matrix.tolist(),
         'manual_mask_revision': any(bool(items[kind].get('metadata', {}).get('manual_revision')) for kind in ['pet', 't2w']),

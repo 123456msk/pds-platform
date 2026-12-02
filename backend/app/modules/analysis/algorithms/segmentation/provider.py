@@ -37,7 +37,7 @@ class NnUNetProstateSegmenter:
         # prepared_input is an nnU-Net internal tensor snapshot with no
         # clinical value; the published input is mri.nii.gz itself.
         (results_dir / 'prepared_input.nii.gz').unlink(missing_ok=True)
-        context.progress('恢复标准影像网格并保存分割结果')
+        context.progress('MRI 分割：恢复标准网格并保存掩膜')
         for zone in ZONES:
             for suffix, interpolator, dtype in [('_mask', sitk.sitkNearestNeighbor, sitk.sitkUInt8),
                 ('_probability', sitk.sitkLinear, sitk.sitkFloat32)]:

@@ -59,7 +59,7 @@ export function prostateRangeCaption(extent: ProstateSliceRange | null, geometry
   if (start > end || !first || !last) return null
   const from = Math.min(first.index, last.index), to = Math.max(first.index, last.index)
   const label = `前列腺范围 · 第 ${from === to ? from : `${from}–${to}`} 层`
-  return { label, title: `${label}（从头到脚）` }
+  return { label, title: label }
 }
 
 export function useProstateRange(

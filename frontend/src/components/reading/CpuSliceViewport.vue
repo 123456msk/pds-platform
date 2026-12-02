@@ -137,7 +137,7 @@ const prostateRangeGuide = computed(() => {
 })
 const targetSliceLabel = computed(() => {
   const ordinal = props.sliceAxis === headToFootOrder.value?.axis && headToFootSlice(requestedSlice.value, headToFootOrder.value)
-  return ordinal ? `目标切片第 ${ordinal.index} 层（从头到脚）` : `目标切片 ${requestedDisplaySlice.value + 1}`
+  return `目标切片第 ${ordinal ? ordinal.index : requestedDisplaySlice.value + 1} 层`
 })
 const windowCenter = ref(0), windowWidth = ref(1)
 let session: ReadingSession | null = null, controller: AbortController | null = null
@@ -396,6 +396,21 @@ function emitReady() {
     volumeCount: data.volumeCount, frameIndex: currentFrame.value, windowCenter: windowCenter.value,
     windowWidth: windowWidth.value, planeTitle: geometry.value!.title, preview: data.preview, editableAvailable: editableAvailable.value, mode: 'slice' })
 }
+function imageWindow(data: ReadingVolume) {
+  return { center: (data.windowLow + data.windowHigh) / 2, width: Math.max(1, data.windowHigh - data.windowLow) }
+}
+function defaultWindow(source: ReadingSource, data: ReadingVolume) {
+  return source.kind === 'ct' ? { center: 75, width: 350 } : imageWindow(data)
+}
+function calibratedSlice(source: ReadingSource, data: ReadingVolume): ReadingVolume {
+  const intensity = source.image.intensity
+  if (source.kind !== 'ct' || intensity?.space !== 'ct_raw') return data
+  const { slope = 1, intercept = 0 } = intensity
+  if (slope === 1 && intercept === 0) return data
+  const toHU = (value: number) => value * slope + intercept
+  return { ...data, pixels: Float64Array.from(data.pixels, toHU),
+    min: toHU(data.min), max: toHU(data.max), windowLow: toHU(data.windowLow), windowHigh: toHU(data.windowHigh) }
+}
 async function loadDisplay(frame = 0, slice?: number, initial = false) {
   if (!session || !props.source) return
   const serial = ++generation
@@ -408,7 +423,7 @@ async function loadDisplay(frame = 0, slice?: number, initial = false) {
   try {
     usedDicomDecoder ||= Boolean(source.image.dicomFiles?.length)
     const cached = slice !== undefined ? sliceCache.get(`${frame}:${slice}`) : undefined
-    const data = cached ?? await currentSession.load({ mode: 'slice', sliceAxis: props.sliceAxis, frameIndex: frame,
+    const loaded = cached ?? await currentSession.load({ mode: 'slice', sliceAxis: props.sliceAxis, frameIndex: frame,
       sliceIndex: slice, maxPixelBytes: 16 * 1024 * 1024, maxTextureDimension: 4096 }, currentController.signal,
       progress => {
         if (serial !== generation || currentController.signal.aborted) return
@@ -416,18 +431,21 @@ async function loadDisplay(frame = 0, slice?: number, initial = false) {
         emit('progress', progress.loaded)
       })
     if (serial !== generation || currentController.signal.aborted) return
+    const data = cached ?? calibratedSlice(source, loaded)
     applyExternalEdits(source, data)
     applyDrafts(data)
     if (!volume.value || initial) {
       if (source.kind === 'dwi') dwiWindows.clear()
       const saved = getSliceViewState(lastSourceId, props.sliceAxis)
-      windowCenter.value = saved?.center ?? (data.windowLow + data.windowHigh) / 2; windowWidth.value = saved?.width ?? Math.max(1, data.windowHigh - data.windowLow)
+      const display = saved ?? defaultWindow(source, data)
+      windowCenter.value = display.center
+      windowWidth.value = display.width
       zoom = saved?.zoom ?? 1; pan = saved?.pan ? [...saved.pan] : [0, 0]
     } else if (source.kind === 'dwi' && data.frameIndex !== currentFrame.value) {
       dwiWindows.set(currentFrame.value, { center: windowCenter.value, width: windowWidth.value })
-      const saved = dwiWindows.get(data.frameIndex)
-      windowCenter.value = saved?.center ?? (data.windowLow + data.windowHigh) / 2
-      windowWidth.value = saved?.width ?? Math.max(1, data.windowHigh - data.windowLow)
+      const display = dwiWindows.get(data.frameIndex) ?? imageWindow(data)
+      windowCenter.value = display.center
+      windowWidth.value = display.width
     }
     volume.value = data; currentFrame.value = data.frameIndex; sliceIndex.value = data.sliceIndex ?? 0; loadedFileRevision = fileState.value?.revision.value ?? 0
     if (initial) {
@@ -523,11 +541,15 @@ function setWindow(center: number, width: number) {
 }
 function resetCamera() { zoom = 1; pan = [0, 0]; requestRender() }
 function autoWindow() {
-  if (volume.value) setWindow((volume.value.windowLow + volume.value.windowHigh) / 2, Math.max(1, volume.value.windowHigh - volume.value.windowLow))
+  if (!volume.value) return
+  const display = imageWindow(volume.value)
+  setWindow(display.center, display.width)
 }
 function reset() {
-  if (!volume.value) return
-  resetCamera(); autoWindow()
+  if (!volume.value || !props.source) return
+  resetCamera()
+  const display = defaultWindow(props.source, volume.value)
+  setWindow(display.center, display.width)
   setSlice(Math.floor(volume.value.originalDimensions[props.sliceAxis] / 2))
 }
 function localPoint(event: PointerEvent): [number, number] {

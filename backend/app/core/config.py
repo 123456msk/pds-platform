@@ -10,6 +10,8 @@ from sqlalchemy.exc import ArgumentError
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_REDIS_URL = "redis://127.0.0.1:6379/0"
 DEFAULT_MODEL_ROOT = BACKEND_ROOT / "artifacts" / "models"
+DEFAULT_IDLE_MINUTES = 240
+DEFAULT_ABSOLUTE_HOURS = 24
 CENTROID_ALIGNMENT_PROVIDER = "prostate_centroid_v1"
 
 
@@ -125,8 +127,8 @@ class Settings:
     demo_mode: bool = False
     production: bool = False
     cookie_secure: bool = False
-    idle_minutes: int = 30
-    absolute_hours: int = 8
+    idle_minutes: int = DEFAULT_IDLE_MINUTES
+    absolute_hours: int = DEFAULT_ABSOLUTE_HOURS
     redis_url: str = field(default=DEFAULT_REDIS_URL, repr=False)
     analysis_soft_time_limit: int = 14400
     analysis_max_retries: int = 2
@@ -147,8 +149,8 @@ class Settings:
             demo_mode=_boolean("app", "demo_mode", "PDS_DEMO_MODE", False),
             production=production,
             cookie_secure=_boolean("session", "cookie_secure", "PDS_COOKIE_SECURE", production),
-            idle_minutes=_number("session", "idle_minutes", "PDS_IDLE_MINUTES", 30),
-            absolute_hours=_number("session", "absolute_hours", "PDS_ABSOLUTE_HOURS", 8),
+            idle_minutes=_number("session", "idle_minutes", "PDS_IDLE_MINUTES", DEFAULT_IDLE_MINUTES),
+            absolute_hours=_number("session", "absolute_hours", "PDS_ABSOLUTE_HOURS", DEFAULT_ABSOLUTE_HOURS),
             redis_url=_value("redis", "url", "PDS_REDIS_URL", DEFAULT_REDIS_URL),
             analysis_soft_time_limit=_number("analysis", "soft_time_limit", "PDS_ANALYSIS_SOFT_TIME_LIMIT", 14400),
             analysis_max_retries=_number("analysis", "max_retries", "PDS_ANALYSIS_MAX_RETRIES", 2, minimum=0),

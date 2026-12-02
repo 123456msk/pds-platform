@@ -7,7 +7,8 @@ from .core.config import Settings
 
 settings = Settings.from_env()
 
-celery = Celery("pds", broker=settings.redis_url, include=["app.modules.analysis.tasks", "app.modules.imaging.tasks", "app.modules.analysis.hotspots"])
+celery = Celery("pds", broker=settings.redis_url, include=["app.modules.analysis.tasks", "app.modules.imaging.tasks",
+    "app.modules.analysis.hotspots", "app.modules.analysis.one_click"])
 celery.conf.update(
     task_serializer="json",
     result_serializer="json",
@@ -44,7 +45,7 @@ _preload_segmentation = False
 @worker_init.connect
 def _select_segmentation_preload(sender, **kwargs):
     global _preload_segmentation
-    # One resident process owns both segmentation models. Avoid starting
+    # One resident process owns the MRI and CT segmentation models. Avoid starting
     # competing copies in multi-process or imaging workers.
     _preload_segmentation = (sender.app is celery and sender.concurrency == 1
                              and 'analysis' in sender.app.amqp.queues.consume_from)
@@ -61,5 +62,5 @@ def _start_segmentation_preload(**kwargs):
 @worker_shutdown.connect
 def _stop_segmentation_preload(**kwargs):
     if _preload_segmentation:
-        from .modules.analysis.algorithms.segmentation.resident import shutdown
-        shutdown()
+        from .modules.analysis.algorithms.segmentation.resident import stop_worker
+        stop_worker()

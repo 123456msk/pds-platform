@@ -167,12 +167,12 @@ def run_phase(context, providers, phase, previous=None, progress=None, *, stage_
         ranges = providers['localization'].locate(context)
         report('MRI 前列腺分割')
         source = providers['segmentation'].segment(context, ranges)
-        report('校验分割输出')
+        report('MRI 分割：校验分割结果')
         result = {'ranges': asdict(ranges),
             'segmentation': check_masks(source, asdict(source), require_model_topology=True)}
         result['mri_localization'] = saved_mri_localization(source.image, source.masks['wg'], source.series_id)
         if 'ct_segmentation' in providers:
-            report('CT 前列腺自动定位')
+            report('CT 前列腺分割')
             ct_reference, ct_location = providers['ct_segmentation'].segment(context)
             result['ct_segmentation'] = check_masks(ct_reference, asdict(ct_reference), zones=('wg',), require_nonempty=True)
             result['ct_localization'] = ct_location

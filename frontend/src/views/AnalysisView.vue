@@ -2,13 +2,14 @@
 import { computed, reactive, ref, onMounted, onBeforeUnmount } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { View, ArrowRight, Download, Delete } from '@element-plus/icons-vue'
+import { View, Download, Delete, VideoPlay } from '@element-plus/icons-vue'
 import { recordEditingState } from '../utils/recordEditing'
 import { notifyStatisticsUpdated } from '../utils/statisticsUpdates'
 import WorkflowHeader from '../components/WorkflowHeader.vue'
 import AnalysisResultViewer from '../components/AnalysisResultViewer.vue'
+import AnalysisReportPanel from '../components/AnalysisReportPanel.vue'
 import PsmaHotspotsPanel from '../components/PsmaHotspotsPanel.vue'
-import { workflowApi, canEnterAnalysis, type Workflow, type AnalysisClinical, type AnalysisJob, type AnalysisDeletionPlan, type MappedMaskRange } from '../api/workflow'
+import { workflowApi, canEnterAnalysis, isOneClickActive, type Workflow, type AnalysisClinical, type AnalysisJob, type AnalysisDeletionPlan, type MappedMaskRange, type OneClickRun } from '../api/workflow'
 import { useImagingImportsStore } from '../stores/imagingImports'
 
 const clock = ref(Date.now()), submittingPhase = ref('')
@@ -41,30 +42,70 @@ const header = ref<InstanceType<typeof WorkflowHeader>>(), state = ref<Workflow>
 const imports = useImagingImportsStore()
 const analysisAvailable = computed(() => canEnterAnalysis(state.value, imports.activeTasks.some(task => task.examinationId === eid)))
 const models = reactive<Record<string, string>>({})
-const clinical = reactive<AnalysisClinical>({ age: null, psa: null, ft_psa: null })
-const savedClinical = ref<AnalysisClinical>({ ...clinical })
+const savedClinical = ref<AnalysisClinical>({ age: null, psa: null, ft_psa: null })
+// Keep the typed text until save so "0." and "0.0" survive renders and workflow polling.
+const clinical = reactive({ age: savedClinical.value.age, psa: savedClinical.value.psa, ft_psa: '' })
 const savingClinical = ref(false)
+const ftPsaValue = computed(() => {
+  const text = clinical.ft_psa.trim()
+  if (!text) return null
+  const parts = /^(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/.exec(text)
+  if (!parts || !(parts[1] || parts[2])) return undefined
+  const digits = parts[1] + (parts[2] ?? '')
+  const firstNonzero = digits.search(/[1-9]/)
+  if (firstNonzero >= 0) {
+    // Compare with one before any floating-point rounding, even for legacy exponent notation.
+    const order = parts[1].length - firstNonzero - 1 + Number(parts[3] ?? 0)
+    if (order > 0 || (order === 0 && !/^10*$/.test(digits.slice(firstNonzero)))) return undefined
+  }
+  const numeric = Number(text)
+  return String(numeric) === text ? numeric : text
+})
 const clinicalChanges = computed(() => {
   const changes: Partial<AnalysisClinical> = {}
-  for (const key of ['age', 'psa', 'ft_psa'] as const) {
+  for (const key of ['age', 'psa'] as const) {
     if (clinical[key] !== savedClinical.value[key]) changes[key] = clinical[key]
+  }
+  if (ftPsaValue.value !== undefined && clinical.ft_psa !== String(savedClinical.value.ft_psa ?? '')) {
+    changes.ft_psa = ftPsaValue.value
   }
   return changes
 })
-const clinicalDirty = computed(() => Object.keys(clinicalChanges.value).length > 0)
+const clinicalDirty = computed(() => ftPsaValue.value === undefined || Object.keys(clinicalChanges.value).length > 0)
 const phases = ['segmentation', 'alignment', 'prediction']
 const names: Record<string, string> = { segmentation: '前列腺分割', alignment: '跨模态对齐', prediction: '风险评估' }
+const modelLabels: Record<string, string> = { segmentation: '分割模型', alignment: '对齐方法', prediction: '风险预测模型' }
 const descriptions: Record<string, string> = {
-  segmentation: '查看和调整 MRI 全腺及分区掩膜。',
-  alignment: '根据 MRI 和 CT 前列腺质心对齐。MRI 掩膜按各自空间关系映射至本次对齐的 CT、PET、DWI 和 ADC。',
-  prediction: '结合影像特征和临床资料生成评估结果',
+  segmentation: '分割 MRI 全腺及分区，分割 CT 前列腺并计算三维质心。',
+  alignment: '按三维质心对齐。修改后的 MRI 掩膜可重新映射到具备有效空间关系的 CT、PET、DWI 和 ADC。',
+  prediction: '结合 PET 影像特征和已填写的临床资料，生成风险评估及报告草稿。',
 }
+const flowStages = computed(() => (state.value?.model_stages || [])
+  .filter(stage => phases.includes(stage.id))
+  .sort((a, b) => phases.indexOf(a.id) - phases.indexOf(b.id)))
+const hotspotsComplete = ref(false)
+const completedCount = computed(() => phases.filter(phase => complete(state.value?.stages[phase])).length + Number(hotspotsComplete.value))
 const verbs: Record<string, string> = { segmentation: '开始分割', alignment: '开始对齐', prediction: '开始评估' }
-const active = computed(() => Object.values(state.value?.stages || {}).some(job => ['queued', 'running'].includes(job.status)))
+const automatic = computed(() => isOneClickActive(state.value?.one_click))
+const active = computed(() => automatic.value || Object.values(state.value?.stages || {}).some(job => ['queued', 'running'].includes(job.status)))
 const locked = computed(() => recordReadonly.value || !analysisAvailable.value || active.value || state.value?.archived || busy.value || savingClinical.value)
+const oneClickPhases: Record<OneClickRun['phase'], string> = {
+  segmentation: '前列腺分割', alignment: '质心对齐', prediction: '风险评估',
+  hotspots: '生成 PSMA 热图', targets: '定位靶点', report: '生成报告草稿',
+}
+const oneClickPending = computed(() => submittingPhase.value === 'one-click' || automatic.value)
+const modelSelectionReady = computed(() => phases.every(phase => {
+  const stage = state.value?.model_stages.find(item => item.id === phase)
+  return stage?.options.some(option => option.id === models[phase] && option.ready)
+}))
 const segmentationCentroid = computed(() => {
   const job = state.value?.stages.segmentation
   return job?.status === 'succeeded' ? centroidLabel(job.result.mri_localization?.centroid_lps_mm) : ''
+})
+const segmentationCoverage = computed(() => {
+  const job = state.value?.stages.segmentation
+  const range = job?.result.mri_localization?.head_to_foot_range
+  return complete(job) && range?.index_base === 1 && range.order === 'head_to_foot' ? mappedCoverageLabel(range) : ''
 })
 const alignmentCoverage = computed(() => mappedCoverage(state.value?.stages.alignment))
 const alignmentPetWarning = computed(() => petAlignmentWarning(state.value?.stages.alignment))
@@ -108,8 +149,31 @@ function centroidLabel(point?: [number, number, number] | null) {
   const [x, y, z] = point.map(coordinate => coordinate.toFixed(1))
   return `X ${x} / Y ${y} / Z ${z}`
 }
+// Earlier jobs store their original progress text alongside each measured duration.
+const legacySegmentationLabels: Record<string, string> = {
+  '加载分割运行环境与模型': 'MRI 分割：加载运行环境与模型',
+  '分割模型已就绪': 'MRI 分割：模型已就绪',
+  '准备完整 T2WI': 'MRI 全腺：准备 T2WI',
+  '加载前列腺分割模型': 'MRI 全腺：加载模型',
+  '生成前列腺分区输入': 'MRI 分区：生成分区输入',
+  '加载分区模型': 'MRI 分区：加载模型',
+  '分割后处理与空间恢复': 'MRI 分割：后处理与空间恢复',
+  '恢复标准影像网格并保存分割结果': 'MRI 分割：恢复标准网格并保存掩膜',
+  '校验分割输出': 'MRI 分割：校验分割结果',
+  'CT 前列腺自动定位': 'CT 前列腺分割',
+  '定位 CT 前列腺起始层': 'CT 全腺：准备分割输入',
+  'CT701：读取 CT 影像': 'CT 全腺：读取 CT 影像',
+  'CT701：加载模型权重': 'CT 全腺：加载模型',
+  'CT701：准备推理体积': 'CT 全腺：准备模型输入',
+  'CT701：将定位掩膜恢复到原网格': 'CT 全腺：恢复掩膜至原网格',
+  'CT701：计算前列腺起始层与质心': 'CT 全腺：计算三维质心',
+  'CT701：保存定位参考掩膜': 'CT 全腺：保存分割掩膜',
+  '校验 CT 前列腺定位结果': 'CT 全腺：校验分割结果',
+}
 function progressLabel(phase: string, label?: string) {
-  return phase === 'segmentation' && label?.startsWith('CT ') ? '准备分割结果' : label
+  if (phase !== 'segmentation' || !label) return label
+  return legacySegmentationLabels[label] ?? label.replace(/^完整前列腺：/, 'MRI 全腺：')
+    .replace(/^前列腺分区：/, 'MRI 分区：').replace(/^CT701：/, 'CT 全腺：')
 }
 function mappedCoverageLabel(range?: MappedMaskRange) {
   if (!range || !Number.isInteger(range.start) || !Number.isInteger(range.end) || range.start < 1 || range.end < range.start) return ''
@@ -132,14 +196,14 @@ function petAlignmentWarning(job?: AnalysisJob) {
 function rangeLabel(job: AnalysisJob, kind: 'mri' | 'ct') {
   const native = job.ranges?.[kind === 'mri' ? 'mri_range' : 'ct_range'], recorded = native?.head_to_foot_range
   if (recorded?.index_base === 1 && recorded.order === 'head_to_foot' && Number.isInteger(recorded.start)
-    && Number.isInteger(recorded.end) && recorded.start >= 1 && recorded.end >= recorded.start) return `${recorded.start}–${recorded.end}（从头到脚）`
+    && Number.isInteger(recorded.end) && recorded.start >= 1 && recorded.end >= recorded.start) return `${recorded.start}–${recorded.end}`
   if (native && Number.isInteger(native.start) && Number.isInteger(native.end) && native.start >= 0 && native.end >= native.start)
     return `${native.start}–${native.end}（原始索引，从 0 开始）`
   return '未记录'
 }
 function acceptClinical(value: Workflow['clinical']) {
   const next = { age: value.age ?? null, psa: value.psa ?? null, ft_psa: value.ft_psa ?? null }
-  Object.assign(clinical, next)
+  Object.assign(clinical, next, { ft_psa: String(next.ft_psa ?? '') })
   savedClinical.value = next
 }
 
@@ -148,7 +212,7 @@ function clinicalNumber(value: string): number | null {
 }
 
 async function saveClinical() {
-  if (locked.value || !clinicalDirty.value) return
+  if (locked.value || !clinicalDirty.value || ftPsaValue.value === undefined) return
   savingClinical.value = true
   try {
     const saved = await workflowApi.saveClinical(eid, clinicalChanges.value)
@@ -160,6 +224,34 @@ async function saveClinical() {
   } finally {
     savingClinical.value = false
   }
+}
+
+async function startOneClick() {
+  if (locked.value || !state.value || !modelSelectionReady.value || ftPsaValue.value === undefined) return
+  busy.value = true
+  submittingPhase.value = 'one-click'
+  try {
+    if (clinicalDirty.value) {
+      const updated = await workflowApi.saveClinical(eid, clinicalChanges.value)
+      acceptClinical(updated.clinical)
+    }
+    const run = await workflowApi.action<OneClickRun>(eid, 'analysis/one-click', {
+      segmentation: models.segmentation, alignment: models.alignment, prediction: models.prediction,
+    })
+    state.value.one_click = run
+    if (run.status === 'succeeded') ElMessage.success('本次检查已有完整结果，可打开诊断报告')
+    else if (isOneClickActive(run)) ElMessage.success('一键分析已提交，可离开页面后再查看进度')
+  } catch (error) {
+    ElMessage.error((error as Error).message)
+  } finally {
+    await header.value?.refresh()
+    submittingPhase.value = ''
+    busy.value = false
+  }
+}
+
+function openReport() {
+  void router.push(route.path.replace(/\/analysis$/, '/report'))
 }
 
 onBeforeRouteLeave(async () => {
@@ -278,94 +370,113 @@ async function retryCleanup() {
 </script>
 
 <template>
+  <div class="analysis-workspace">
   <WorkflowHeader ref="header" current="analysis" @loaded="loaded" />
   <template v-if="state">
     <section v-if="!analysisAvailable" class="content-panel review-required" role="status"><div><h2>请先完成全部影像核查</h2><p>影像导入、转换与核查完成后，才能继续分析。</p></div><ElButton type="primary" @click="router.push(route.path.replace(/\/analysis$/, ''))">返回影像核查</ElButton></section>
     <template v-else>
-    <section class="content-panel analysis-panel" aria-labelledby="clinical-heading">
-      <div class="section-heading">
-        <div><h2 id="clinical-heading">资料填写</h2><p id="clinical-hint">年龄、PSA 和 f/tPSA 可稍后补填，可以先进行分割和对齐。</p></div>
-      </div>
-      <ElForm label-position="top" :disabled="locked" class="clinical-form" @submit.prevent="saveClinical">
-        <div class="clinical-fields">
+      <section class="content-panel clinical-panel" aria-labelledby="clinical-heading">
+        <div class="clinical-heading"><h2 id="clinical-heading">资料填写</h2><span>选填</span></div>
+        <ElForm :disabled="locked" class="clinical-form" @submit.prevent="saveClinical">
           <ElFormItem label="年龄（岁）">
-            <ElInput :model-value="clinical.age ?? ''" type="number" inputmode="numeric" min="0" max="130" step="1" placeholder="未填写" aria-describedby="clinical-hint"
+            <ElInput :model-value="clinical.age ?? ''" type="number" inputmode="numeric" min="0" max="130" step="1" placeholder="未填写"
               @update:model-value="clinical.age = clinicalNumber($event)" />
           </ElFormItem>
           <ElFormItem label="PSA（ng/mL）">
-            <ElInput :model-value="clinical.psa ?? ''" type="number" inputmode="decimal" min="0" step="any" placeholder="0" aria-describedby="clinical-hint"
+            <ElInput :model-value="clinical.psa ?? ''" type="number" inputmode="decimal" min="0" step="any" placeholder="未填写"
               @update:model-value="clinical.psa = clinicalNumber($event)" />
           </ElFormItem>
-          <ElFormItem label="f/tPSA（游离 / 总 PSA，0–1）">
-            <ElInput :model-value="clinical.ft_psa ?? ''" type="number" inputmode="decimal" min="0" max="1" step="any" placeholder="0" aria-describedby="clinical-hint"
-              @update:model-value="clinical.ft_psa = clinicalNumber($event)" />
+          <ElFormItem label="f/tPSA（0–1）" title="游离 PSA / 总 PSA">
+            <ElInput v-model="clinical.ft_psa" inputmode="decimal" placeholder="例如 0.16"
+              :aria-invalid="ftPsaValue === undefined" :aria-describedby="ftPsaValue === undefined ? 'ft-psa-error' : undefined" />
           </ElFormItem>
-        </div>
-        <div class="clinical-actions">
-          <ElButton type="primary" plain native-type="submit" :disabled="locked || !clinicalDirty" :loading="savingClinical">保存资料</ElButton>
-          <p v-if="clinicalDirty" role="status">资料有未保存的修改。</p>
-        </div>
-      </ElForm>
-    </section>
-    <section class="content-panel analysis-panel" aria-labelledby="imaging-analysis-heading">
-    <div class="section-heading"><div><h2 id="imaging-analysis-heading">影像分析</h2><p>完成当前步骤后即可开始下一步。</p></div></div>
-    <div class="stage-grid">
-      <section v-for="(stage, index) in state.model_stages" :key="stage.id" class="stage content-panel" :class="{ current: state.stages[stage.id]?.status === 'running', complete: complete(state.stages[stage.id]) }">
-        <div class="stage-heading"><div class="stage-title"><span class="stage-number">{{ index + 1 }}</span><h3>{{ names[stage.id] || stage.name }}</h3></div><ElTag :type="statusType(state.stages[stage.id])" size="small">{{ statusText(state.stages[stage.id]) }}</ElTag></div>
-        <p class="stage-description">{{ descriptions[stage.id] }}</p>
-        <label class="model-label" :for="'model-' + stage.id">{{ stage.id === 'segmentation' ? '分割模型' : stage.id === 'alignment' ? '对齐方法' : '风险预测' }}</label>
-        <ElSelect :id="'model-' + stage.id" v-model="models[stage.id]" :disabled="locked" :aria-label="names[stage.id]"><ElOption v-for="option in stage.options" :key="option.id" :value="option.id" :label="option.name + ' · V' + option.version" :disabled="!option.ready" /></ElSelect>
-        <div class="stage-state">
-          <template v-if="['queued', 'running'].includes(state.stages[stage.id]?.status || '')">
-            <p>{{ progressLabel(stage.id, state.stages[stage.id]?.stage) }}</p>
-            <div class="task-pulse" role="status" aria-label="任务正在执行，当前阶段没有可用的百分比"><i /></div>
-          </template>
-          <ElAlert v-else-if="state.stages[stage.id]?.error" :title="state.stages[stage.id]!.error" type="error" :closable="false" />
-          <p v-else-if="state.stage_states?.[stage.id]?.reason && state.stage_states[stage.id]?.status !== 'not_started'" class="state-hint">{{ state.stage_states[stage.id]?.reason }}</p>
-          <p v-else-if="stage.id === 'prediction' && state.stages[stage.id]?.status === 'succeeded'">评估结果已生成</p>
-          <p v-else-if="blockedReason(stage.id)" class="state-hint">{{ blockedReason(stage.id) }}</p>
-          <p v-else>{{ complete(state.stages[stage.id]) ? '结果已生成' : '影像就绪，可以开始' }}</p>
-          <div v-if="stage.id === 'segmentation' && segmentationCentroid" class="stage-results">
-            <h4>质心坐标（LPS，mm）</h4>
-            <dl><dt>MRI 质心</dt><dd>{{ segmentationCentroid }}</dd></dl>
+          <div class="clinical-actions">
+            <ElButton type="primary" plain native-type="submit" :disabled="locked || !clinicalDirty || ftPsaValue === undefined" :loading="savingClinical">保存资料</ElButton>
+            <p v-if="ftPsaValue === undefined" id="ft-psa-error" role="alert">f/tPSA 请输入 0 到 1 之间的数值，例如 0.16。</p>
+            <p v-else-if="clinicalDirty" role="status">资料有未保存的修改。</p>
           </div>
-          <template v-if="stage.id === 'alignment'">
-            <div v-if="alignmentCoverage.length" class="stage-results">
-              <h4>映射掩膜覆盖范围（从头到脚）</h4>
-              <dl>
-                <template v-for="{ modality, label } in alignmentCoverage" :key="modality">
-                  <dt>{{ modality }}</dt><dd>{{ label }}</dd>
-                </template>
-              </dl>
+        </ElForm>
+      </section>
+      <div class="analysis-columns">
+      <section class="content-panel analysis-flow" aria-labelledby="imaging-analysis-heading">
+        <header class="flow-heading">
+          <h2 id="imaging-analysis-heading">分析流程</h2>
+          <div class="flow-header-actions">
+            <span class="flow-progress">{{ completedCount }} / 4 项已完成</span>
+            <ElButton type="primary" :icon="VideoPlay" :loading="oneClickPending" :disabled="locked || !modelSelectionReady || ftPsaValue === undefined || !!state.one_click_blocker"
+              @click="startOneClick">{{ oneClickPending ? '一键分析进行中' : '一键分析并生成报告' }}</ElButton>
+          </div>
+        </header>
+        <p v-if="automatic && state.one_click" class="run-status" role="status">
+          {{ state.one_click.status === 'queued' ? '已排队' : '正在执行' }} · {{ oneClickPhases[state.one_click.phase] }}
+        </p>
+        <ElAlert v-else-if="state.one_click_blocker" class="run-failure" type="warning" show-icon :closable="false"
+          title="暂时无法一键分析" :description="state.one_click_blocker" />
+        <ElAlert v-else-if="state.one_click?.status === 'failed'" class="run-failure" type="error" show-icon :closable="false"
+          :title="'一键分析未完成 · ' + oneClickPhases[state.one_click.phase]" :description="state.one_click.error || '可再次点击一键分析继续。'" />
+        <div class="stage-grid">
+          <section v-for="stage in flowStages" :key="stage.id" class="flow-card"
+            :class="{ 'is-active': ['queued','running'].includes(state.stages[stage.id]?.status || ''), 'is-complete': complete(state.stages[stage.id]), 'is-failed': state.stages[stage.id]?.status === 'failed' }">
+            <div class="flow-card-heading">
+              <span class="flow-number">0{{ phases.indexOf(stage.id) + 1 }}</span>
+              <h3 class="flow-card-title">{{ stage.id === 'alignment' ? '质心对齐' : names[stage.id] }}</h3>
+              <span class="flow-status">{{ state.stages[stage.id] ? statusText(state.stages[stage.id]) : '待运行' }}</span>
+              <p class="flow-description">{{ descriptions[stage.id] }}</p>
             </div>
-            <ElAlert v-if="alignmentPetWarning" title="PET 掩膜未生成" :description="alignmentPetWarning" type="warning" :closable="false" />
-          </template>
-        </div>
-        <div v-if="state.stages[stage.id]" class="execution-info">
-          <span>{{ device(state.stages[stage.id]) }}</span><span>{{ elapsed(state.stages[stage.id]) }}</span>
-          <details v-if="state.stages[stage.id]?.execution?.stages?.length" class="stage-timing">
-            <summary>分阶段耗时</summary>
-            <ul :aria-label="`${names[stage.id]}分阶段耗时`">
-              <li v-for="(item, n) in state.stages[stage.id]?.execution?.stages" :key="n">
-                <span>{{ progressLabel(stage.id, item.stage) }}</span><time :datetime="`PT${item.seconds}S`">{{ phaseDuration(item.seconds) }}</time>
-              </li>
-            </ul>
-          </details>
-        </div>
-        <div class="stage-actions">
-          <ElButton v-if="['queued', 'running'].includes(state.stages[stage.id]?.status || '')" type="danger" plain
-            :disabled="recordReadonly" @click="cancel(state.stages[stage.id]!)">取消任务</ElButton>
-          <template v-else>
-            <ElButton v-if="state.stages[stage.id]?.status === 'succeeded'" type="primary" :icon="View"
-              @click="openResult(state.stages[stage.id]!)">{{ stage.id === 'prediction' ? '查看结果' : '查看与调整' }}</ElButton>
-            <ElButton :type="state.stages[stage.id]?.status === 'succeeded' ? 'default' : 'primary'"
-              :disabled="!canRun(stage.id)" :loading="submittingPhase === stage.id" @click="run(stage.id)">{{ submittingPhase === stage.id ? '正在提交' : state.stages[stage.id] ? '重新执行' : verbs[stage.id] }}</ElButton>
-          </template>
+            <div class="model-field">
+              <label :for="'model-' + stage.id">{{ modelLabels[stage.id] }}</label>
+              <ElSelect :id="'model-' + stage.id" v-model="models[stage.id]" :disabled="locked" :aria-label="modelLabels[stage.id]">
+                <ElOption v-for="option in stage.options" :key="option.id" :value="option.id" :label="option.name + ' · V' + option.version" :disabled="!option.ready" />
+              </ElSelect>
+            </div>
+            <div class="stage-state">
+              <p v-if="['queued', 'running'].includes(state.stages[stage.id]?.status || '')" role="status">{{ progressLabel(stage.id, state.stages[stage.id]?.stage) }}</p>
+              <ElAlert v-else-if="state.stages[stage.id]?.error" :title="state.stages[stage.id]!.error" type="error" :closable="false" />
+              <p v-else-if="state.stage_states?.[stage.id]?.reason && state.stage_states[stage.id]?.status !== 'not_started'" class="state-hint">{{ state.stage_states[stage.id]?.reason }}</p>
+              <p v-else-if="stage.id === 'prediction' && state.stages[stage.id]?.status === 'succeeded'">评估结果已生成</p>
+              <p v-else-if="blockedReason(stage.id)" class="state-hint">{{ blockedReason(stage.id) }}</p>
+              <div v-if="stage.id === 'segmentation' && (segmentationCoverage || segmentationCentroid)" class="stage-results">
+                <div v-if="segmentationCoverage" class="result-line"><strong>MRI 全腺覆盖</strong><span class="range-chip">{{ segmentationCoverage }}</span></div>
+                <div v-if="segmentationCentroid" class="result-line"><strong>MRI 质心（LPS，mm）</strong><span>{{ segmentationCentroid }}</span></div>
+              </div>
+              <template v-if="stage.id === 'alignment'">
+                <div v-if="alignmentCoverage.length" class="stage-results">
+                  <strong>映射掩膜覆盖</strong>
+                  <div class="range-list"><span v-for="{ modality, label } in alignmentCoverage" :key="modality" class="range-chip">{{ modality }} {{ label }}</span></div>
+                </div>
+                <ElAlert v-if="alignmentPetWarning" title="PET 掩膜未生成" :description="alignmentPetWarning" type="warning" :closable="false" />
+              </template>
+            </div>
+            <div class="flow-card-footer">
+              <div v-if="state.stages[stage.id]" class="execution-info">
+                <span class="device-name">{{ device(state.stages[stage.id]) }}</span><span>{{ elapsed(state.stages[stage.id]) }}</span>
+                <details v-if="state.stages[stage.id]?.execution?.stages?.length" class="stage-timing">
+                  <summary>分阶段耗时</summary>
+                  <ul :aria-label="`${names[stage.id]}分阶段耗时`">
+                    <li v-for="(item, n) in state.stages[stage.id]?.execution?.stages" :key="n">
+                      <span>{{ progressLabel(stage.id, item.stage) }}</span><time :datetime="`PT${item.seconds}S`">{{ phaseDuration(item.seconds) }}</time>
+                    </li>
+                  </ul>
+                </details>
+              </div>
+              <div class="stage-actions">
+                <ElButton v-if="['queued', 'running'].includes(state.stages[stage.id]?.status || '')" type="danger" plain
+                  :disabled="recordReadonly" @click="cancel(state.stages[stage.id]!)">取消任务</ElButton>
+                <template v-else>
+                  <ElButton v-if="state.stages[stage.id]?.status === 'succeeded'" type="primary" :icon="View"
+                    plain @click="openResult(state.stages[stage.id]!)">{{ stage.id === 'prediction' ? '查看结果' : stage.id === 'alignment' ? '查看对齐' : '查看分割' }}</ElButton>
+                  <ElButton :type="state.stages[stage.id]?.status === 'succeeded' ? 'default' : 'primary'"
+                    :disabled="!canRun(stage.id)" :loading="submittingPhase === stage.id" @click="run(stage.id)">{{ submittingPhase === stage.id ? '正在提交' : state.stages[stage.id] ? '重新执行' : verbs[stage.id] }}</ElButton>
+                </template>
+              </div>
+            </div>
+          </section>
+          <PsmaHotspotsPanel :examination-id="eid" :alignment-job="state.stages.alignment"
+            :one-click="state.one_click" :original-series="state.selected_series" @completion-change="hotspotsComplete = $event" />
         </div>
       </section>
-    </div>
-    </section>
-    <PsmaHotspotsPanel :examination-id="eid" :alignment-job="state.stages.alignment" :original-series="state.selected_series" />
+      <AnalysisReportPanel :workflow="state" :hotspots-ready="hotspotsComplete" @open="openReport" />
+      </div>
     </template>
     <details class="content-panel history-panel" @toggle="historyOpened = historyOpened || ($event.currentTarget as HTMLDetailsElement).open">
       <summary class="history-heading"><h2>分析记录</h2></summary>
@@ -378,7 +489,7 @@ async function retryCleanup() {
           <span v-if="row.ranges?.ct_range">CT {{ rangeLabel(row, 'ct') }}</span>
         </div>
         <div v-if="phaseOf(row) === 'alignment' && row.result.mapped_mask_ranges" class="history-ranges">
-          <strong>映射掩膜覆盖范围 · 从头到脚</strong>
+          <strong>映射掩膜覆盖范围</strong>
           <span v-for="{ modality, label } in mappedCoverage(row)" :key="modality">{{ modality }} {{ label }}</span>
         </div>
         <p v-if="phaseOf(row) === 'alignment' && petAlignmentWarning(row)">PET 掩膜未生成。{{ petAlignmentWarning(row) }}</p>
@@ -386,8 +497,8 @@ async function retryCleanup() {
       </div>
     </details>
     <div v-if="pendingCleanup.length" class="cleanup-notice"><span>{{ pendingCleanup.length }} 条已删除记录的结果文件尚待清理</span><ElButton link type="primary" :disabled="recordReadonly" :loading="cleaning" @click="retryCleanup">重试清理</ElButton></div>
-    <div class="page-actions content-panel"><ElButton @click="router.push(route.path.replace(/\/analysis$/, ''))">返回影像核查</ElButton><ElButton type="primary" :icon="ArrowRight" :disabled="!state.cards[2]?.enabled" @click="router.push(route.path.replace(/\/analysis$/, '/report'))">进入诊断报告</ElButton></div>
   </template>
+  </div>
   <ElDialog v-model="deleteVisible" title="删除分析记录" width="min(560px, 94vw)" append-to-body :close-on-click-modal="!deleting" :close-on-press-escape="!deleting" :show-close="!deleting">
     <template v-if="deletion">
       <ElAlert v-for="reason in deletion.reasons" :key="reason" :title="reason" type="warning" :closable="false" class="deletion-warning" />
@@ -409,27 +520,149 @@ async function retryCleanup() {
 .review-required{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:16px;padding:22px}
 .history-actions{display:flex;align-items:center;gap:12px;white-space:nowrap}.history-actions .el-button+.el-button{margin-left:0}.cleanup-notice{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 18px;margin-top:12px;border:1px solid #f0dfb7;background:#fffbef;border-radius:8px;font-size:13px;color:#8a6523}.deletion-warning{margin-bottom:12px}.deletion-jobs{max-height:250px;overflow:auto;margin:14px 0;border:1px solid #e7edf3;border-radius:8px}.deletion-jobs>div{display:flex;flex-direction:column;gap:6px;padding:12px 14px}.deletion-jobs>div+div{border-top:1px solid #edf0f4}.deletion-jobs strong{display:flex;justify-content:space-between;gap:10px;font-size:14px}.deletion-jobs small{font-size:12px;font-weight:400;color:#8793a4}.deletion-jobs span{font-size:12px;color:#77869a;overflow-wrap:anywhere}
 
-h2{font-size:18px;margin:0}h3{font-size:16px;margin:0}p{font-size:13px;color:#7a879a;line-height:1.6;margin:7px 0}.analysis-panel,.history-panel{padding:22px}.section-heading,.stage-heading,.page-actions,.result-meta{display:flex;align-items:center;justify-content:space-between;gap:16px}
-.analysis-panel + .analysis-panel { margin-top: 20px; }
-.clinical-form { margin-top: 12px; }
-.clinical-fields { display: grid; grid-template-columns: minmax(0, .6fr) repeat(2, minmax(0, 1fr)); gap: 16px; max-width: 720px; }
-.clinical-fields .el-form-item { margin-bottom: 12px; }
-.clinical-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
-.clinical-actions p { margin: 0; }
-.stage-results { margin: 12px 0 0; padding: 10px 12px; border: 1px solid #e8edf4; border-radius: 8px; background: #f7f9fc; }
-.stage-results h4 { margin: 0; color: #334155; font-size: 13px; }
-.stage-results dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 12px; margin: 8px 0 0; color: #5d7189; font-size: 12px; }
-.stage-results dt { font-weight: 500; }
-.stage-results dd { margin: 0; font-variant-numeric: tabular-nums; }
-.stage-results + .el-alert { margin-top: 8px; }
-.stage-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));align-items:start;gap:16px;margin-top:14px}.stage{padding:20px;display:flex;flex-direction:column;min-width:0;border-top:3px solid #dce5ef}.stage.current{border-top-color:#2467b2}.stage.complete{border-top-color:#26927c}.stage-title{display:flex;align-items:center;gap:10px}.stage-number{display:grid;place-items:center;width:28px;height:28px;flex-shrink:0;background:#edf4fc;color:#2467b2;border-radius:50%;font-weight:600}.stage-description{min-height:40px;margin:14px 0}.model-label{font-size:12px;color:#667085;margin:0 0 7px}.stage-state{min-height:65px;padding:15px 0}.stage-state :deep(.el-alert){align-items:flex-start}.stage-state p{overflow-wrap:anywhere}.stage-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;border-top:1px solid #edf0f4;padding-top:16px}.stage-actions .el-button+.el-button{margin-left:0}.history-panel{margin-top:20px}.history-panel .section-heading .el-select{width:160px}.history-table{margin-top:16px}.artifact-list{padding:12px 24px;display:flex;flex-wrap:wrap;gap:10px 18px;background:#f8fafc}.artifact-list p{width:100%;margin:0}.artifact-list a{display:flex;gap:5px;align-items:center;color:#2467b2;font-size:12px;overflow-wrap:anywhere}.artifact-list span{font-size:12px;color:#8a98a9}.artifact-list .history-error{color:#b54747}.page-actions{padding:16px 22px;margin-top:18px}.result-content{max-height:calc(88dvh - 150px);overflow:auto;min-width:0}.result-meta{flex-wrap:wrap;overflow-wrap:anywhere}.prediction{display:flex;flex-wrap:wrap;align-items:center;gap:8px}.prediction strong{margin-left:0}.result-meta{font-size:12px;color:#7a879a}.prediction{padding:20px;background:#eff6ff;border-radius:8px;margin-top:16px}.prediction strong{font-size:28px;color:#2467b2;margin-left:16px}@media(max-width:1100px){.stage-grid{grid-template-columns:1fr}.stage-description{min-height:0;margin:10px 0}.stage-state{min-height:0}.stage .el-select{max-width:500px}}@media(max-width:650px){.clinical-fields{grid-template-columns:1fr;gap:0}.section-heading{align-items:flex-start}.analysis-panel,.history-panel{padding:16px}.stage{padding:16px}.stage-title{gap:7px}.history-panel .section-heading .el-select{width:130px}}
+h2{font-size:18px;margin:0}h3{font-size:16px;margin:0}p{font-size:13px;color:#7a879a;line-height:1.6;margin:7px 0}.history-panel{padding:22px}.section-heading,.result-meta{display:flex;align-items:center;justify-content:space-between;gap:16px}
+.history-panel{margin-top:20px}.history-panel .section-heading .el-select{width:160px}.history-table{margin-top:16px}.artifact-list{padding:12px 24px;display:flex;flex-wrap:wrap;gap:10px 18px;background:#f8fafc}.artifact-list p{width:100%;margin:0}.artifact-list a{display:flex;gap:5px;align-items:center;color:#2467b2;font-size:12px;overflow-wrap:anywhere}.artifact-list span{font-size:12px;color:#8a98a9}.artifact-list .history-error{color:#b54747}.result-content{max-height:calc(88dvh - 150px);overflow:auto;min-width:0}.result-meta{flex-wrap:wrap;overflow-wrap:anywhere}.prediction{display:flex;flex-wrap:wrap;align-items:center;gap:8px}.prediction strong{margin-left:0}.result-meta{font-size:12px;color:#7a879a}.prediction{padding:20px;background:#eff6ff;border-radius:8px;margin-top:16px}.prediction strong{font-size:28px;color:#2467b2;margin-left:16px}@media (max-width: 650px) {
+  .section-heading { align-items: flex-start; }
+  .history-panel { padding: 16px; }
+  .history-panel .section-heading .el-select { width: 130px; }
+}
+.history-heading{cursor:pointer;color:#334155}.history-heading h2{display:inline-block;margin-left:6px}.history-content{margin-top:14px}
+.clinical-panel, .analysis-flow {
+  color: #183952;
+  border: 1px solid #cedee9;
+  border-radius: 10px;
+}
+.analysis-workspace { container-type: inline-size; }
+.analysis-columns { display: grid; grid-template-columns: minmax(0, 1fr) clamp(260px, 20%, 324px); gap: 18px; align-items: start; }
+.analysis-columns > .report-preview { position: sticky; top: 16px; }
+.flow-header-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px 18px; }
+.run-status { margin-top: 14px; color: #225e95; }
+.run-failure { margin-top: 14px; }
+@container (max-width: 1060px) {
+  .analysis-columns { grid-template-columns: minmax(0, 1fr); }
+  .analysis-columns > .report-preview { position: static; }
+}
+.clinical-panel { padding: 20px 24px; margin-bottom: 16px; }
+.clinical-heading { display: flex; align-items: baseline; gap: 8px; margin-bottom: 16px; }
+.clinical-heading span { color: #5c7388; font-size: 12px; }
+.clinical-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 32px; max-width: 740px; }
+.clinical-form .el-form-item { display: grid; grid-template-columns: 8em minmax(0, 1fr); align-items: center; gap: 8px; margin: 0; }
+.clinical-form :deep(.el-form-item__label) { display: block; height: auto; padding: 0; color: #486179; text-align: left; line-height: 1.5; }
+.clinical-actions { grid-column: 1 / -1; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.clinical-actions p { margin: 0; color: #92651c; }
+@container (max-width: 650px) {
+  .clinical-panel { padding: 16px; }
+  .clinical-form { grid-template-columns: minmax(0, 1fr); }
+}
+@container (max-width: 380px) {
+  .clinical-form .el-form-item { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+}
+.analysis-flow { container-type: inline-size; padding: clamp(16px, 2vw, 28px); }
+.flow-heading { display: flex; align-items: center; gap: 12px; justify-content: space-between; flex-wrap: wrap; }
+.flow-heading h2 { font-size: 21px; }
+.flow-progress { color: #48647c; font-size: 13px; font-variant-numeric: tabular-nums; }
+.stage-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; margin-top: 20px; }
+.model-field { display: grid; grid-template-columns: 6em minmax(0, 1fr); align-items: center; gap: 10px; min-height: 42px; padding: 2px 6px 2px 14px; background: #f8fafc; border: 1px solid #dfe7ef; border-radius: 10px; font-size: 14px; }
+.model-field:focus-within { outline: 2px solid #4885c0; outline-offset: 1px; }
+.model-field :deep(.el-select__wrapper) { padding-left: 0; background: transparent; box-shadow: none; font-size: inherit; }
+.model-field label { color: #48647c; line-height: 24px; }
+.stage-results { color: #48647c; font-size: 13px; }
+.stage-state p { margin: 9px 0 0; color: #536a7e; overflow-wrap: anywhere; }
+.stage-state :deep(.el-alert) { margin-top: 8px; }
+.stage-results { display: grid; gap: 10px; margin-top: 16px; padding: 14px; background: #f8fafc; border: 1px solid #e8eef4; border-radius: 10px; }
+.result-line, .range-list { display: flex; align-items: baseline; gap: 6px 10px; flex-wrap: wrap; }
+.result-line { justify-content: space-between; }
+.stage-results strong { font-weight: 500; }
+.range-chip { padding: 2px 7px; border-radius: 5px; border: 1px solid #bce2da; background: #f3fbf9; color: #23665d; font-variant-numeric: tabular-nums; }
+@container (max-width: 720px) {
+  .stage-grid { grid-template-columns: minmax(0, 1fr); }
+}
+@container (max-width: 380px) {
+  .model-field { grid-template-columns: minmax(0, 1fr); gap: 5px; }
+}
+.execution-info { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; min-width: 0; color: #536b82; font-size: 12px; }
+.device-name { padding: 4px 7px; border-radius: 5px; background: #f0f4f8; overflow-wrap: anywhere; }
+.stage-timing summary { cursor: pointer; color: #2467a8; }
+.stage-timing[open], .execution-info:has(.stage-timing[open]) { flex-basis: 100%; }
+.stage-timing ul { list-style: none; padding: 0; margin: 7px 0 0; }
+.stage-timing li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px 16px; padding: 5px 0; border-bottom: 1px solid #edf0f4; }
+.stage-timing li:last-child { border: 0; }
+.stage-timing time { font-variant-numeric: tabular-nums; }
+.stage-actions { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-left: auto; }
 </style>
 
-
-
-
-<style scoped>
-.history-heading{cursor:pointer;color:#334155}.history-heading h2{display:inline-block;margin-left:6px}.history-content{margin-top:14px}
-.stage-timing{width:100%}.stage-timing summary{cursor:pointer;color:#43566f}.stage-timing ul{list-style:none;padding:0;margin:7px 0 0}.stage-timing li{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px 16px;line-height:1.6;padding:5px 0;border-bottom:1px solid #edf0f4}.stage-timing li:last-child{border-bottom:0}.stage-timing time{white-space:nowrap;font-variant-numeric:tabular-nums}
-.execution-info{display:flex;flex-wrap:wrap;gap:8px 16px;font-size:12px;color:#627185;margin:10px 0}.task-pulse{height:6px;background:#e7edf4;overflow:hidden;border-radius:3px}.task-pulse i{display:block;width:25%;height:100%;background:#477aa9;animation:task-moving 1.6s ease-in-out infinite}@keyframes task-moving{from{transform:translateX(-100%)}to{transform:translateX(400%)}}@media(prefers-reduced-motion:reduce){.task-pulse i{animation:none}}
+<style>
+/* The model stages and the PSMA panel share the same workflow card layout. */
+.analysis-flow .flow-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 320px;
+  box-sizing: border-box;
+  padding: clamp(18px, 1.6vw, 26px);
+  border: 1px solid #cbdce7;
+  border-radius: 15px;
+  background: #fff;
+}
+.analysis-flow .flow-card-heading {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-areas: 'number title status' 'number description description';
+  gap: 3px 12px;
+  margin-bottom: 18px;
+  align-items: start;
+}
+.analysis-flow .flow-card-title { grid-area: title; margin: 0; align-self: center; color: #163954; font-size: 18px; line-height: 1.4; }
+.analysis-flow .flow-number {
+  grid-area: number; display: grid; place-items: center; width: 34px; height: 34px; border-radius: 8px;
+  border: 1px solid #d5e4f7; background: #f1f6fd; color: #245fab;
+  font-size: 13px; font-weight: 700; font-variant-numeric: tabular-nums;
+}
+.analysis-flow .flow-status { grid-area: status; display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; color: #526d83; background: #f5f7fa; border: 1px solid #dce4eb; border-radius: 20px; font-size: 12px; }
+.analysis-flow .flow-status::before { content: ''; width: 7px; height: 7px; flex: none; border-radius: 50%; background: currentColor; }
+.analysis-flow .is-complete .flow-status { color: #16785e; background: #eefaf4; border-color: #b8e7ce; }
+.analysis-flow .is-active .flow-status { color: #2365a3; background: #eff6ff; border-color: #c7dcf3; }
+.analysis-flow .is-failed .flow-status { color: #a33e3a; background: #fff4f3; border-color: #f0cfcb; }
+.analysis-flow .flow-description { grid-area: description; margin: 0; color: #4b657a; font-size: 14px; line-height: 1.6; }
+.analysis-flow .flow-card-footer {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  margin-top: auto; padding-top: 15px; border-top: 1px solid #e4ebf1;
+}
+.analysis-flow .stage-state:not(:empty), .analysis-flow .psma-result:not(:empty) { margin-bottom: 16px; }
+@container (width > 720px) {
+  /* Neighbouring cards share tracks for heading, model, results, timing and actions. */
+  .analysis-flow .flow-card {
+    display: grid;
+    grid-row: span 5;
+    grid-template-rows: subgrid;
+    row-gap: 0;
+  }
+  .analysis-flow .flow-card-heading { grid-row: 1; align-self: start; }
+  .analysis-flow .model-field { grid-row: 2; align-self: start; }
+  .analysis-flow .stage-state, .analysis-flow .psma-result { grid-row: 3; }
+  .analysis-flow .stage-state { display: flex; flex-direction: column; }
+  .analysis-flow .stage-results { flex-grow: 1; align-content: start; }
+  .analysis-flow .flow-card-footer {
+    display: grid;
+    grid-row: 4 / span 2;
+    grid-template-rows: subgrid;
+    row-gap: 8px;
+    justify-content: stretch;
+    align-items: start;
+    margin-top: 0;
+  }
+  .analysis-flow .execution-info, .analysis-flow .psma-duration { grid-row: 1; }
+  .analysis-flow .execution-info {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    align-items: baseline;
+  }
+  .analysis-flow .device-name { justify-self: start; }
+  .analysis-flow .stage-timing[open] { grid-column: 1 / -1; }
+  .analysis-flow .stage-actions, .analysis-flow .psma-actions { grid-row: 2; align-self: end; }
+}
+@container (max-width: 720px) {
+  .analysis-flow .flow-card { min-height: 250px; }
+}
+.analysis-flow .flow-card-footer .el-button + .el-button { margin-left: 0; }
 </style>

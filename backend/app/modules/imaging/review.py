@@ -5,6 +5,10 @@ from app.core import storage
 SUPPORTED_TYPES = {'T2WI', 'DWI', 'ADC', 'CT', 'PET'}
 
 
+def supports_analysis_shape(shape, *, allow_multiple_frames):
+    return len(shape) == 3 or (len(shape) == 4 and (shape[3] == 1 or allow_multiple_frames))
+
+
 def review_issue(series) -> str:
     if series.parse_status != 'ready':
         return series.error or '影像仍在解析，请等待处理完成'
@@ -14,7 +18,7 @@ def review_issue(series) -> str:
         return series.conversion_error or '影像仍在转换，请等待处理完成'
     try:
         shape = nib.load(str(storage.absolute_path(series.volume_id, series.nifti_path))).shape
-        if len(shape) != 3 and not (series.series_type == 'DWI' and len(shape) == 4):
+        if not supports_analysis_shape(shape, allow_multiple_frames=series.series_type == 'DWI'):
             return '影像维度不支持，请核对序列'
         if any(size <= 0 for size in shape):
             return '影像没有有效切片'

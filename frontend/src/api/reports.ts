@@ -5,17 +5,18 @@ export type ReportCase = 'unselected' | 'malignant_without_biopsy' | 'benign_wit
 export type AnalysisEvidence = {alignment_job_id:number|null;hotspot_revision:string|null;prediction_job_id:number|null}
 export type ReportContent = Record<typeof reportFields[number][0], string> & { format?:'simple-v1'|'legacy'; ai_demo?: boolean; case_type?:ReportCase;decision_basis?:string;patient_summary?:string;follow_up?:string;hotspot_revision?:string;analysis_evidence?:AnalysisEvidence|null;analysis_snapshot_token?:string }
 export interface ReportTarget { id:string;slice:number;mri_index:number[];target_lps_mm:number[];pet_lps_mm:number[];peak_value:number;volume_mm3:number;included:boolean }
-export interface AiDraft { targets_status?:string;prediction_at?:string|null; mode: 'patient_results'; source: string; notice: string; snapshot_token?:string;display_mode?:'heatmap'|'candidates'; heatmap?:{range:[number,number];default_slice:number;empty_signal:boolean;size?:number[]|null};targets?:ReportTarget[]; lesion_count: number; coordinate_system: string; probability_percent:number|null;recommended_case:ReportCase;recommendation_basis:string;evidence:{alignment_job_id:number|null;hotspot_revision:string|null;prediction_job_id:number|null};lesions: { slice?:number; id: string; location: string; suspicion: string;suspicion_label:string;volume_mm3:number;peak_value:number; target_lps_mm: number[] }[]; suggestions: Partial<ReportContent> }
+export interface AiDraft { targets_status?:string;prediction_at?:string|null; mode: 'patient_results'; source: string; notice: string; snapshot_token?:string;display_mode?:'heatmap'|'candidates'; heatmap?:{revision?:string;range:[number,number];default_slice:number;empty_signal:boolean;size?:number[]|null};targets?:ReportTarget[]; lesion_count: number; coordinate_system: string; probability_percent:number|null;recommended_case:ReportCase;recommendation_basis:string;evidence:{alignment_job_id:number|null;hotspot_revision:string|null;prediction_job_id:number|null};lesions: { slice?:number; id: string; location: string; suspicion: string;suspicion_label:string;volume_mm3:number;peak_value:number; target_lps_mm: number[] }[]; suggestions: Partial<ReportContent> }
 
 type Actor = { id: number; name: string; at: string }
 export interface ClinicalReport {
+  created_at?: string | null
   auto_filled?: boolean
   evidence_stale?:boolean
   recommendation?:AiDraft
   id: number | null; status: string; revision: number; risk_level: string; archived: boolean
   document: ReportContent & { author?: Actor; reviewer?: Actor; finalized?: Actor; ai_result?: AiDraft }
   operator?: { id: number; name: string; department: string }
-  patient: { psa?: number|null; ft_psa?:number|null; name: string; sex: string; age: number|null; patient_number: string; exam_number: string; exam_date: string }
+  patient: { psa?: number|null; ft_psa?:number|string|null; name: string; sex: string; age: number|null; patient_number: string; exam_number: string; exam_date: string }
   history: { revision: number; action: string; actor: Actor; reason: string; before: unknown; after: { document: Partial<ReportContent>; status: string; risk_level: string } }[]
 }
 export type ReportAction = 'save' | 'finalize' | 'submit' | 'approve' | 'return' | 'amend'

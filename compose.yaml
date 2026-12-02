@@ -1,0 +1,108 @@
+x-backend: &backend
+  image: pds-platform-backend:${PDS_BACKEND_MODE:-full}-${PDS_TORCH_FLAVOR:-cpu}
+  restart: unless-stopped
+  init: true
+  environment:
+    PDS_DATABASE_URL: "mysql+pymysql://pds:${PDS_MYSQL_PASSWORD:?Set PDS_MYSQL_PASSWORD in .env}@db:3306/pds?charset=utf8mb4"
+    PDS_REDIS_URL: redis://redis:6379/0
+    PDS_ENV: ${PDS_ENV:-development}
+    PDS_COOKIE_SECURE: ${PDS_COOKIE_SECURE:-false}
+    PDS_IMAGING_ROOT: /data/imaging
+    PDS_MODEL_ROOT: /models
+    PDS_NATIVE_TEMP: /data/tmp
+    PDS_READING_CACHE: /data/tmp/pds-reading-cache
+    TMPDIR: /data/tmp
+  volumes:
+    - type: bind
+      source: ${PDS_IMAGING_DIR:-./.runtime/docker/imaging}
+      target: /data/imaging
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${PDS_MODELS_DIR:-./backend/artifacts/models}
+      target: /models
+      read_only: true
+      bind:
+        create_host_path: false
+    - pds_tmp:/data/tmp
+  depends_on:
+    db:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+
+services:
+  db:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: pds
+      MYSQL_USER: pds
+      MYSQL_PASSWORD: "${PDS_MYSQL_PASSWORD:?Set PDS_MYSQL_PASSWORD in .env}"
+      MYSQL_ROOT_PASSWORD: "${PDS_MYSQL_ROOT_PASSWORD:?Set PDS_MYSQL_ROOT_PASSWORD in .env}"
+    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_0900_ai_ci"]
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=\"$$MYSQL_PASSWORD\" mysql -h 127.0.0.1 -u \"$$MYSQL_USER\" \"$$MYSQL_DATABASE\" -e 'SELECT 1' >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      start_period: 30s
+      retries: 30
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  api:
+    <<: *backend
+    build:
+      context: .
+      dockerfile: deploy/docker/Dockerfile.backend
+      args:
+        BACKEND_MODE: ${PDS_BACKEND_MODE:-full}
+        TORCH_FLAVOR: ${PDS_TORCH_FLAVOR:-cpu}
+    command: ["python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8200"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8200/api/health', timeout=3).close()"]
+      interval: 5s
+      timeout: 5s
+      start_period: 20s
+      retries: 24
+
+  imaging:
+    <<: *backend
+    pull_policy: never
+    command: ["python", "-m", "celery", "-A", "app.celery_app:celery", "worker", "--loglevel=info", "--queues=imaging", "--hostname=imaging@%h", "--concurrency=1"]
+    stop_grace_period: 5m
+
+  analysis:
+    <<: *backend
+    pull_policy: never
+    command: ["python", "-m", "celery", "-A", "app.celery_app:celery", "worker", "--loglevel=info", "--queues=analysis", "--hostname=analysis@%h", "--concurrency=1"]
+    shm_size: "2gb"
+    stop_grace_period: 5m
+
+  web:
+    build:
+      context: .
+      dockerfile: deploy/docker/Dockerfile.web
+    restart: unless-stopped
+    ports:
+      - "${PDS_BIND_ADDRESS:-127.0.0.1}:${PDS_WEB_PORT:-8080}:80"
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  mysql_data:
+  redis_data:
+  pds_tmp:

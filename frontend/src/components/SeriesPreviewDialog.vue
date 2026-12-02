@@ -151,7 +151,7 @@ defineExpose({ open })
     <div class="preview-heading">
       <ElSelect v-if="rows.length > 1" v-model="selected" aria-label="查看序列"><ElOption v-for="row in rows" :key="row.id" :value="row.id" :label="row.series_description || row.series_type" /></ElSelect>
       <strong v-else>{{ current?.series_description || current?.series_type || '暂无可查看影像' }}</strong>
-      <div class="preview-position"><DwiFrameControl :source="source" :frame-index="frameIndex" :disabled="loading || frameIndex === undefined" @select="viewport?.setFrame($event)" /><span v-if="source && count">从头到脚层序 {{ index }} / {{ count }}</span><span v-if="originalSlice">原始层号 {{ originalSlice.instance }}<template v-if="originalSlice.frame"> · 帧 {{ originalSlice.frame }}</template></span></div>
+      <div class="preview-position"><DwiFrameControl :source="source" :frame-index="frameIndex" :disabled="loading || frameIndex === undefined" @select="viewport?.setFrame($event)" /><span v-if="source && count">阅片层序 {{ index }} / {{ count }}</span><span v-if="originalSlice">原始层号 {{ originalSlice.instance }}<template v-if="originalSlice.frame"> · 帧 {{ originalSlice.frame }}</template></span></div>
     </div>
     <ElAlert v-if="error" :title="error" type="warning" :closable="false" />
     <div class="preview-canvas">
@@ -163,7 +163,7 @@ defineExpose({ open })
     <div v-if="choosingRange" class="range-picker">
       <div><span>起始层序</span><ElInputNumber v-model="start" :min="1" :max="count || undefined" :disabled="!rangeAvailable" controls-position="right" /><ElButton :disabled="loading || !rangeAvailable" @click="start = index">使用当前层</ElButton></div>
       <div><span>结束层序</span><ElInputNumber v-model="end" :min="1" :max="count || undefined" :disabled="!rangeAvailable" controls-position="right" /><ElButton :disabled="loading || !rangeAvailable" @click="end = index">使用当前层</ElButton></div>
-      <p v-if="rangeAvailable">按从头到脚层序选择，包含首尾层。</p><p v-if="start > end" class="range-error">起始层序不能大于结束层序</p>
+      <p v-if="rangeAvailable">按阅片层序选择，包含首尾层。</p><p v-if="start > end" class="range-error">起始层序不能大于结束层序</p>
     </div>
     <template #footer><ElButton @click="visible = false">关闭</ElButton><ElButton v-if="choosingRange" type="primary" :disabled="!validRange" @click="useRange">使用此范围</ElButton><ElButton v-else type="primary" :disabled="!source" @click="openWorkspace">进入阅片工作台</ElButton></template>
   </ElDialog>

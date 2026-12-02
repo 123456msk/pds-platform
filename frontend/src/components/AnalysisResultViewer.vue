@@ -58,7 +58,7 @@ onBeforeUnmount(() => { version++ })
       <div class="result-series">
         <ElRadioGroup v-model="kind">
           <ElRadioButton v-for="view in sources" :key="view.id" :value="view.kind">
-            {{ view.stage === 'segmentation' && view.kind === 'ct' ? 'CT 定位参考掩膜' : labels[view.kind] }}
+            {{ view.stage === 'segmentation' && view.kind === 'ct' ? 'CT 分割参考掩膜' : labels[view.kind] }}
           </ElRadioButton>
         </ElRadioGroup>
         <span v-if="rangeCaption" class="range-caption" :title="rangeCaption.title">{{ rangeCaption.label }}</span>
@@ -73,7 +73,7 @@ onBeforeUnmount(() => { version++ })
       <Viewport v-if="source" ref="viewport" :source="source" :prostate-range="prostateRange" layout="axial" tool="navigate" :zone="1" :brush-size="5" :opacity="opacity" :visible-zones="zones" :visible-mask-ids="visibleMasks" :show-grid="false" :color-map="source.kind === 'pet' ? 'pet-hot' : 'grayscale'" @ready="loaded" @position="position" @probe="probe = $event" @loading="imageBusy = $event" @error="error = $event; ready = false" />
     </div>
     <div class="sliders">
-      <div class="slice-number"><label>从头到脚层序</label><ElInputNumber v-if="ready" :model-value="index" :min="1" :max="total" :controls="false" @update:model-value="jump" /><span v-else>—</span><span>/ {{ total }}</span><span v-if="originalSlice">原始层号 {{ originalSlice.instance }}</span></div>
+      <div class="slice-number"><label>层序</label><ElInputNumber v-if="ready" :model-value="index" :min="1" :max="total" :controls="false" @update:model-value="jump" /><span v-else>—</span><span>/ {{ total }}</span><span v-if="originalSlice">原始层号 {{ originalSlice.instance }}</span></div>
       <div><label>Mask 透明度</label><ElSlider v-model="opacity" :min="0" :max="1" :step=".05" /></div>
     </div>
   </div>

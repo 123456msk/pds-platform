@@ -1,0 +1,49 @@
+FROM python:3.11-slim-bookworm AS base
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates fonts-wqy-zenhei libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
+FROM base AS dependencies
+ARG BACKEND_MODE=full
+ARG TORCH_FLAVOR=cpu
+WORKDIR /build
+COPY backend/requirements.txt backend/requirements-web.txt deploy/docker/constraints-ai.txt ./
+RUN python -m venv /opt/pds
+ENV PATH="/opt/pds/bin:$PATH"
+RUN set -eu; \
+    case "$BACKEND_MODE" in \
+      full) \
+        case "$TORCH_FLAVOR" in cpu|cu126) ;; *) exit 2 ;; esac; \
+        apt-get update; \
+        apt-get install -y --no-install-recommends build-essential; \
+        python -m pip install --no-cache-dir 'setuptools==81.0.0' wheel 'numpy==1.26.2'; \
+        python -m pip install --no-cache-dir --no-build-isolation --no-deps 'PyRadiomics==3.0.1'; \
+        python -m pip install --no-cache-dir --index-url "https://download.pytorch.org/whl/$TORCH_FLAVOR" 'torch==2.12.0'; \
+        python -m pip install --no-cache-dir -c constraints-ai.txt -r requirements.txt; \
+        python -c 'import MedProIO, nnunetv2, radiomics, torch'; \
+        ;; \
+      web) python -m pip install --no-cache-dir -r requirements-web.txt ;; \
+      *) echo "BACKEND_MODE must be full or web" >&2; exit 2 ;; \
+    esac; \
+    python -m pip check
+
+# Use the same native wheel channel for torchvision, a transitive nnU-Net
+# dependency. A PyPI CUDA build cannot load extensions against CPU PyTorch.
+RUN if [ "$BACKEND_MODE" = "full" ]; then \
+      python -m pip install --no-cache-dir --no-deps --force-reinstall \
+        --index-url "https://download.pytorch.org/whl/$TORCH_FLAVOR" 'torchvision==0.27.0' \
+      && python -c 'import torchvision; from nnunetv2.inference.predict_from_raw_data import nnUNetPredictor' \
+      && python -m pip check; \
+    fi
+
+FROM base AS runtime
+ENV PATH="/opt/pds/bin:$PATH" HOME=/home/pds
+RUN groupadd --gid 10001 pds \
+    && useradd --uid 10001 --gid pds --create-home pds \
+    && install -d -o pds -g pds /data/imaging /data/tmp
+COPY --from=dependencies /opt/pds /opt/pds
+WORKDIR /srv/pds
+COPY backend/app ./app
+COPY deploy/docker/bootstrap_db.py ./bootstrap_db.py
+USER pds

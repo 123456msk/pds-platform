@@ -3,7 +3,7 @@ import { randomId } from '../randomId'
 import type { Vec3 } from './types'
 import { getMaskDraft, LEGACY_MASK_ID } from './maskDrafts'
 import { releaseNiftiFile } from './niftiCache'
-import { getReadingCacheScope } from './loadVolume'
+import { getReadingCacheScope, stagedReadingCacheKey } from './loadVolume'
 import type { SliceEditSnapshot } from './sliceEditHistory'
 import { externalGeometry, getExternalEdits, getExternalMaskEdits, snapshotExternalMaskEdits, restoreExternalMaskEdits, clearBakedExternalEdits } from './externalMasks'
 import { MASK_WORK_DIRECTORY, maskFileState, maskWorkingSource, registerMaskWorkFile, commitMaskFileOperation, releaseMaskWorkFiles, ensureMaskWorkspace, isMaskFileStateCurrent } from './maskFiles'
@@ -44,6 +44,8 @@ async function produce(source:ReadingSource,ids:string[],delta:Vec3,state:Return
   const maskChanges=Object.fromEntries(ids.map(id=>[id,merge(getExternalMaskEdits(source,id),getMaskDraft(source.id,id).history.getChanges())]))
   if(!isMaskFileStateCurrent(source.id,state))throw new DOMException('掩膜处理已取消','AbortError')
   const signal=state.lifecycle.signal,paths=ids.map(()=>`${Date.now()}-${randomId()}.nii`),stageKeys=ids.map(()=>'mask-move-'+randomId())
+  const sharedStages = Object.fromEntries(working.masks.filter(mask => ids.includes(mask.id || mask.zone))
+    .map(mask => [mask.id || mask.zone, buffered ? undefined : stagedReadingCacheKey(mask)]))
   return new Promise<{files:{id:string;file:File;path:string}[];movedVoxels:number;clippedVoxels:number;glandExtent?:ProstateSliceRange}>((resolve,reject)=>{
     const worker=new Worker(new URL('./maskMove.worker.ts',import.meta.url),{type:'module'})
     let settled=false
@@ -66,7 +68,7 @@ async function produce(source:ReadingSource,ids:string[],delta:Vec3,state:Return
       resolve(data)
     }
     worker.onerror=event=>fail(new Error(event.message||'掩膜处理器启动失败'))
-    try{worker.postMessage({source:readingSourceTransport(working),geometry,axialAxis:headToFootAxis(source.image.geometry)?.axis,displayCounts,ids:[...ids],delta:[...delta],paths,stageKeys,changes,maskChanges,directory:MASK_WORK_DIRECTORY,buffered,cacheScope:getReadingCacheScope()})}catch(error){fail(error)}
+    try{worker.postMessage({source:readingSourceTransport(working),geometry,axialAxis:headToFootAxis(source.image.geometry)?.axis,displayCounts,ids:[...ids],delta:[...delta],paths,stageKeys,sharedStages,changes,maskChanges,directory:MASK_WORK_DIRECTORY,buffered,cacheScope:getReadingCacheScope()})}catch(error){fail(error)}
   })
 }
 /** Disk-backed whole-mask transaction; undo retains File handles and only existing brush deltas. */
@@ -114,7 +116,15 @@ export async function translateMask(source:ReadingSource,selected:string|readonl
 /** Bake current brush edits for the patient multipart revision without changing the viewport baseline. */
 export async function editedPatientMaskFiles(source:ReadingSource){
   const ids=source.masks.map(mask=>mask.id||mask.zone)
-  const state=maskFileState(source.id),output=await produce(source,ids,[0,0,0],state)
+  const state = maskFileState(source.id)
+  // The move already wrote full-resolution, aligned files. A later brush edit
+  // still needs baking, including any saved edits retained over those files.
+  const moved = ids.map(zone => ({ zone, file: state.files.get(zone) }))
+  if (moved.length && source.masks.every(mask => mask.id) && moved.every((item): item is { zone: string; file: File } =>
+    !!item.file && !getMaskDraft(source.id, item.zone).history.getChanges().length)) {
+    return moved
+  }
+  const output = await produce(source,ids,[0,0,0],state)
   if(!isMaskFileStateCurrent(source.id,state)){releaseMaskWorkFiles(output.files.map(item=>item.file));throw new DOMException('掩膜处理已取消','AbortError')}
   return output.files.map(item=>({zone:item.id,file:item.file}))
 }

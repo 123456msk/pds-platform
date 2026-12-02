@@ -162,7 +162,7 @@ async function command(value: string) {
         <button v-if="!readingWorkspace && !compactViewport" class="sidebar-collapse" @click="toggleCollapse" :aria-label="collapsed ? '展开导航' : '折叠导航'"><ElIcon><ArrowRight v-if="collapsed" /><ArrowLeft v-else /></ElIcon><span v-if="!collapsed">收起导航</span></button>
         <div v-if="!readingWorkspace && !compactViewport" class="sidebar-resizer" @mousedown="startDrag" :class="{ dragging }" />
       </ElAside>
-      <ElMain class="app-content">
+      <ElMain class="app-content" :class="{ 'examination-content': !!route.params.examinationId && !readingWorkspace }">
         <div v-if="recordReadonly" class="record-editing-notice" role="status">
           <span v-if="editingStatus === 'acquiring'">正在确认编辑权限…</span>
           <span v-else-if="editingStatus === 'lost'">编辑保护已中断，本页仅供查看。请刷新页面后再编辑。</span>
@@ -177,6 +177,13 @@ async function command(value: string) {
 </template>
 
 <style scoped>
+.examination-content { scrollbar-gutter: stable; }
+.examination-content > .route-content,
+.examination-content > .record-editing-notice { width: 100%; max-width: 2120px; min-width: 0; margin-inline: auto; }
+@media (min-width: 1680px) {
+  .examination-content > .route-content,
+  .examination-content > .record-editing-notice { width: calc(100% - clamp(48px, 5vw, 120px)); }
+}
 .reading-focused { height: 100dvh; min-height: 0; overflow: hidden; }
 .sidebar-brand{display:grid;place-items:center;flex-shrink:0;width:100%;height:48px;padding:0;margin:0 0 13px;border:0;background:transparent;cursor:pointer}.sidebar-brand :deep(.brand-symbol){width:34px;height:34px}.reading-focused .app-sidebar{padding-top:12px;padding-bottom:10px}.reading-focused .app-sidebar>.el-menu{min-height:0;overflow-y:auto;overflow-x:hidden;scrollbar-width:thin}
 .reading-focused .app-body { height: 100dvh; }

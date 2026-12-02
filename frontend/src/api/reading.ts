@@ -54,6 +54,7 @@ export interface ReadingImage {
   diffusion_b_values?: (number | null)[]
   byte_size: number
   decoded_byte_size?: number
+  intensity?: { space?: string; slope?: number; intercept?: number }
   geometry?: ReadingGeometry
   slice_provenance?: ReadingSliceProvenance | null
 }

@@ -4,13 +4,14 @@ import { ArrowRight, MoreFilled } from '@element-plus/icons-vue'
 import { useRoute } from 'vue-router'
 import { ApiError } from '../api/client'
 import { hotspotsApi, type HotspotResult } from '../api/hotspots'
-import type { AnalysisJob } from '../api/workflow'
+import { isOneClickActive, type AnalysisJob, type OneClickRun } from '../api/workflow'
 import { recordEditingState } from '../utils/recordEditing'
 import { notifyStatisticsUpdated } from '../utils/statisticsUpdates'
 import { usePsmaRegion } from '../utils/reading/psmaRegion'
 import PsmaRegionViewer from './PsmaRegionViewer.vue'
 
-const props = defineProps<{ examinationId: number; alignmentJob?: AnalysisJob; originalSeries?: Record<string, number | null> }>()
+const props = defineProps<{ examinationId: number; alignmentJob?: AnalysisJob; originalSeries?: Record<string, number | null>; oneClick?: OneClickRun | null }>()
+const emit = defineEmits<{ 'completion-change': [complete: boolean] }>()
 const route = useRoute()
 const result = ref<HotspotResult>(), busy = ref(false), error = ref('')
 const readerOpen = ref(false), targetsBusy = ref(false), targetsError = ref('')
@@ -33,9 +34,37 @@ const regionNotice = computed(() => {
 })
 const targetsRunning = computed(() => result.value?.targets_status === 'running'
   || result.value?.targets_status === 'pending' && !!result.value.targets_revision)
-const editable = computed(() => !recordEditingState.readonly.value && !!result.value?.can_generate)
+const complete = computed(() => ready.value && targetsReady.value)
+const processing = computed(() => busy.value || running.value || (ready.value && (targetsBusy.value || targetsRunning.value)))
+const statusText = computed(() => {
+  if (!result.value) return error.value ? '读取失败' : '读取中'
+  if (busy.value) return '提交中'
+  if (complete.value) return '已完成'
+  if (ready.value) {
+    if (targetIssue.value) return '靶点定位失败'
+    return processing.value ? '靶点定位中' : '待定位靶点'
+  }
+  if (result.value.retry_available) return '待重试'
+  if (running.value) return result.value.status === 'queued' ? '排队中' : '生成热力图中'
+  if (result.value.status === 'failed') return '热力图失败'
+  if (result.value.status === 'stale' || legacy.value) return '待更新'
+  return '待运行'
+})
+watch(complete, value => emit('completion-change', value), { immediate: true })
+const automatic = computed(() => isOneClickActive(props.oneClick))
+const automaticHotspots = computed(() => automatic.value && ['hotspots', 'targets', 'report'].includes(props.oneClick!.phase))
+const editable = computed(() => !automatic.value && !recordEditingState.readonly.value && !!result.value?.can_generate)
 const canGenerate = computed(() => editable.value && !running.value && !busy.value && !targetsBusy.value)
 const imageRevision = computed(() => ready.value ? result.value?.revision : undefined)
+const timingLabels: Record<string, string> = {
+  verify_artifacts: '校验对齐产物', read_volumes: '读取影像与掩膜', map_heatmap: '映射 PET 摄取',
+  locate_targets: '定位靶点', prepare_viewer: '准备阅片影像',
+}
+const timings = computed(() => {
+  const values = { ...result.value?.timings_seconds }
+  if (result.value?.targets_elapsed_seconds != null) values.locate_targets = result.value.targets_elapsed_seconds
+  return Object.entries(timingLabels).flatMap(([key, label]) => values[key] != null ? [{ label, seconds: values[key] }] : [])
+})
 const source = computed(() => ({
   examinationId: props.examinationId, revision: imageRevision.value, legacy: () => result.value,
   initialTarget: () => targets.value.find(target => target.id === route.query.target),
@@ -73,7 +102,7 @@ function accept(value: HotspotResult) {
 }
 function poll() {
   clearPoll()
-  if (!disposed && (running.value || targetsRunning.value)) pollTimer = setTimeout(load, 1500)
+  if (!disposed && (running.value || targetsRunning.value || automaticHotspots.value)) pollTimer = setTimeout(load, 1500)
 }
 async function load() {
   clearPoll()
@@ -145,39 +174,61 @@ watch(() => `${props.examinationId}:${props.alignmentJob?.id ?? ''}:${props.alig
   readerOpen.value = false; targetsError.value = ''; requestedTargets.clear(); result.value = undefined; error.value = ''
   void load()
 }, { immediate: true })
+watch(() => [props.oneClick?.id, props.oneClick?.phase, props.oneClick?.status] as const, (next, previous) => {
+  if (next.some((value, index) => value !== previous[index])) void load()
+})
 onBeforeUnmount(() => {
   disposed = true; ++context; ++loadGeneration; clearPoll()
 })
 </script>
 <template>
-  <section class="content-panel psma-heatmap">
-    <div class="psma-summary">
-      <div>
-        <h2>PSMA 摄取与靶点</h2>
-        <p v-if="busy" role="status">正在提交热力图任务…</p>
-        <p v-else-if="ready">查看完整 MRI、PET 及前列腺内的摄取热力图<span v-if="targetsReady"> · {{ targets.length }} 个靶点</span></p>
-        <p v-else-if="running" role="status">{{ result?.stage || '正在生成热力图' }}</p>
-        <p v-else-if="alignmentJob?.result.pet_alignment_status === 'reference_unverified'">{{ alignmentJob.result.pet_alignment_reason }}</p>
-        <p v-else-if="result?.status === 'stale'">对齐或前列腺轮廓已更新，请重新生成。</p>
-        <p v-else-if="legacy">当前结果为旧版热点，请生成连续热力图。</p>
-        <p v-else-if="result?.can_generate">生成前列腺区域的 PET 摄取图和靶点。</p>
-        <p v-else>完成跨模态对齐后即可查看。</p>
+  <section class="flow-card psma-card"
+    :class="{ 'is-complete': complete, 'is-active': processing, 'is-failed': !!error || result?.status === 'failed' || !!targetIssue }"
+    aria-labelledby="psma-heading">
+    <div class="flow-card-heading">
+      <span class="flow-number">04</span>
+      <h3 id="psma-heading" class="flow-card-title">PSMA 摄取与靶点</h3>
+      <span class="flow-status" role="status">{{ statusText }}</span>
+      <p class="flow-description">生成前列腺内的 PSMA 摄取热图，标出供医生复核的候选高摄取区域。</p>
+    </div>
+    <div class="psma-result">
+      <p v-if="ready">热力图已生成<span v-if="targetsReady"> · {{ targets.length }} 个靶点</span></p>
+      <p v-else-if="running" role="status">{{ result?.stage || '正在生成热力图' }}</p>
+      <p v-else-if="result?.status === 'stale'">对齐或前列腺轮廓已更新，请重新生成。</p>
+      <p v-else-if="legacy">当前结果为旧版热点，请生成连续热力图。</p>
+      <p v-else-if="alignmentJob?.result.pet_alignment_status === 'reference_unverified'">{{ alignmentJob.result.pet_alignment_reason || 'CT 与 PET 的空间关系尚未核验。' }}</p>
+      <p v-else-if="alignmentJob?.result.pet_alignment_status === 'mask_outside_fov'">映射掩膜位于 PET 视野外，请核对对齐结果。</p>
+      <p v-else-if="result && !result.alignment_job_id">等待质心对齐完成</p>
+      <ElAlert v-if="error || result?.status === 'failed' || (ready && targetIssue)" :title="error || targetIssue || result?.error || '热力图生成失败'" type="error" :closable="false" />
+      <ElAlert v-else-if="result?.retry_available" title="任务长时间未完成，可重新生成。" type="warning" :closable="false" />
+    </div>
+    <div class="flow-card-footer">
+      <div v-if="result?.elapsed_seconds != null || timings.length" class="psma-duration">
+        <span v-if="result?.elapsed_seconds != null">生成耗时 {{ result.elapsed_seconds }} 秒</span>
+        <details v-if="timings.length" class="psma-timing">
+          <summary>分阶段耗时</summary>
+          <ul>
+            <li v-for="{ label, seconds } in timings" :key="label">
+              <span>{{ label }}</span><time :datetime="`PT${seconds}S`">{{ seconds }} 秒</time>
+            </li>
+          </ul>
+        </details>
       </div>
       <div class="psma-actions">
         <template v-if="ready">
           <ElButton type="primary" :icon="ArrowRight" :disabled="!source.revision || busy" @click="openReader">查看影像与靶点</ElButton>
+          <ElButton v-if="targetIssue && editable" text type="primary" :disabled="targetsBusy || targetsRunning || busy" @click="requestTargets">重试靶点定位</ElButton>
           <ElDropdown v-if="editable" trigger="click" @command="generate(true)">
             <ElButton :icon="MoreFilled" :disabled="!canGenerate" aria-label="更多操作" />
             <template #dropdown><ElDropdownMenu><ElDropdownItem command="regenerate">重新计算</ElDropdownItem></ElDropdownMenu></template>
           </ElDropdown>
         </template>
-        <ElButton v-else-if="result?.can_generate" type="primary" :loading="busy || running" :disabled="!canGenerate" @click="generate()">
-          {{ result.status === 'failed' || result.retry_available ? '重试生成' : '生成热力图' }}
+        <ElButton v-else-if="error && !result" @click="load">重新加载</ElButton>
+        <ElButton v-else type="primary" :loading="busy || running" :disabled="!canGenerate" @click="generate()">
+          {{ result?.status === 'failed' || result?.retry_available ? '重试生成' : '生成热图与靶点' }}
         </ElButton>
       </div>
     </div>
-    <ElAlert v-if="error || result?.status === 'failed'" :title="error || result?.error || '热力图生成失败'" type="error" :closable="false" />
-    <ElAlert v-else-if="result?.retry_available" title="任务长时间未完成，可重新生成。" type="warning" :closable="false" />
   </section>
 
   <ElDialog
@@ -225,12 +276,17 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.psma-heatmap{padding:18px 22px;margin:20px 0}
-.psma-summary,.psma-actions{display:flex;align-items:center;gap:12px}
-.psma-summary{justify-content:space-between;flex-wrap:wrap}
-.psma-summary h2{font-size:16px;margin:0}
-.psma-summary p{font-size:13px;color:#607186;margin:6px 0 0}
-.psma-heatmap .el-alert{margin-top:14px}
+.psma-result p { margin: 0 0 10px; color: #50677c; font-size: 13px; }
+.psma-result .el-alert { margin: 0 0 10px; }
+.psma-duration { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 10px; min-width: 0; font-size: 12px; color: #536b82; }
+.psma-timing summary { cursor: pointer; color: #2467a8; }
+.psma-timing[open], .psma-duration:has(.psma-timing[open]) { flex-basis: 100%; }
+.psma-timing ul { list-style: none; padding: 0; margin: 7px 0 0; }
+.psma-timing li { display: flex; justify-content: space-between; gap: 8px 16px; padding: 5px 0; border-bottom: 1px solid #edf0f4; }
+.psma-timing li:last-child { border: 0; }
+.psma-timing time { font-variant-numeric: tabular-nums; }
+.psma-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-left: auto; }
+.psma-actions .el-button + .el-button { margin-left: 0; }
 :global(.psma-region-dialog.el-dialog){padding:0;margin:0;min-height:100dvh}
 :global(.psma-region-dialog .el-dialog__header){position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);padding:0;margin:0}
 :global(.psma-region-dialog .el-dialog__body){padding:0}

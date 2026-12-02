@@ -23,6 +23,7 @@ watch(reportScroller, (root, _, onCleanup) => {
   }
   const observer = new ResizeObserver(updateBounds)
   observer.observe(root)
+  if (reportSheet.value) observer.observe(reportSheet.value)
   updateBounds()
   onCleanup(() => observer.disconnect())
 }, {flush:'post'})
@@ -49,14 +50,19 @@ const aiResult = ref<AiDraft>()
 const audience=ref<'doctor'|'patient'>('doctor')
 const caseLabels={unselected:'待医生确认',malignant_without_biopsy:'免穿刺恶性',benign_without_biopsy:'免穿刺良性',biopsy_recommended:'建议穿刺'}
 const patientExplanation:Record<string,string>={unselected:'本次检查结果尚待医生综合评估。',malignant_without_biopsy:'医生综合本次影像与临床资料，判断高度怀疑恶性并决定目前不进行穿刺。影像分析不等同于病理确诊，请按医生安排继续诊疗。',benign_without_biopsy:'医生综合检查和临床资料，目前判断倾向良性，暂不进行穿刺。仍需按计划复查，变化时重新评估。',biopsy_recommended:'医生建议通过穿刺进一步明确组织性质。可疑影像不等于已经确诊癌症，请与医生确认后续安排。'}
-const openedAt = new Date().toISOString()
 const risk = ref('unknown'), busy = ref(false), error = ref(''), saved = ref(''), reason = ref('')
 const simple = computed(() => content.value.format === 'simple-v1')
-const labels: Record<string, string> = { draft:'待完成', pending_review:'待完成', returned:'待完成', confirmed:'已完成', save:'保存', submit:'完成报告', finalize:'完成报告', approve:'完成报告', return:'继续编辑', amend:'继续编辑' }
+const labels: Record<string, string> = { draft:'报告草稿', pending_review:'待审核', returned:'待修改', confirmed:'已完成', sync_analysis:'同步影像分析', save:'保存', submit:'完成报告', finalize:'完成报告', approve:'完成报告', return:'继续编辑', amend:'继续编辑' }
 const editable = computed(() => !archive && !recordEditingState.readonly.value && !record.value?.archived && ['draft','returned','pending_review'].includes(record.value?.status || 'draft'))
 const dirty = computed(() => !!record.value && JSON.stringify([content.value,risk.value]) !== saved.value)
 const unsaved = computed(() => dirty.value)
 const locked = computed(() => busy.value || recordEditingState.readonly.value || !!record.value?.archived)
+const canLocate = computed(() => {
+  const source = aiResult.value?.evidence
+  const current = record.value?.recommendation?.evidence
+  return !!source?.hotspot_revision && source.hotspot_revision === current?.hotspot_revision
+    && source.alignment_job_id === current.alignment_job_id && aiResult.value?.display_mode === 'heatmap'
+})
 function accept(value: ClinicalReport) {
   record.value = value
   content.value = createReportContent(value.document)
@@ -64,6 +70,8 @@ function accept(value: ClinicalReport) {
   if (value.document.format === 'simple-v1' && editable.value) {
     aiResult.value = value.recommendation
     content.value.analysis_snapshot_token = value.recommendation?.snapshot_token || ''
+  } else if (value.archived || value.status === 'confirmed') {
+    aiResult.value = value.document.ai_result
   } else {
     aiResult.value = value.document.ai_result || value.recommendation
   }
@@ -71,7 +79,8 @@ function accept(value: ClinicalReport) {
 }
 async function reload() { if(dirty.value){try{await ElMessageBox.confirm('重新加载会放弃当前未保存的内容。','重新加载报告',{confirmButtonText:'重新加载',cancelButtonText:'继续编辑'})}catch{return}} busy.value=true; try { accept(await reportsApi.get(eid)) } catch(e) { error.value=(e as Error).message } finally { busy.value=false } }
 function workflowLoaded(value: Workflow) {
-  const previousReset = state.value?.report_reset_revision || 0
+  const previous = state.value
+  const previousReset = previous?.report_reset_revision || 0
   state.value = value
   if ((value.report_reset_revision || 0) > previousReset && record.value) {
     // Deletion invalidates even an open report editor; do not keep old prose or
@@ -79,6 +88,17 @@ function workflowLoaded(value: Workflow) {
     record.value = undefined; content.value = createReportContent(); aiResult.value = undefined
     risk.value = 'unknown'
     void reload()
+    return
+  }
+  if (!previous || !record.value || busy.value) return
+  const changed = (value.report?.id ?? null) !== record.value.id
+    || (value.report?.revision != null && value.report.revision !== record.value.revision)
+  if (changed) {
+    if (dirty.value) {
+      error.value = '报告已有新版本，本页保留了当前编辑内容。请核对后重新加载。'
+    } else {
+      void reload()
+    }
   }
 }
 async function act(action: ReportAction) {
@@ -140,31 +160,53 @@ onBeforeRouteLeave(async()=>{if(!unsaved.value)return true;try{await ElMessageBo
 <template>
   <div class="report-page" :class="{'has-stepper':simple && record}">
   <WorkflowHeader ref="header" :current="archive?'archive':'report'" @loaded="workflowLoaded"/>
+  <header class="report-toolbar">
+    <h1>诊断报告</h1>
+    <div class="header-actions">
+      <ElRadioGroup v-model="audience" size="small" aria-label="报告版本"><ElRadioButton value="doctor">医生版</ElRadioButton><ElRadioButton value="patient">患者版</ElRadioButton></ElRadioGroup>
+      <ElButton :disabled="busy || !record || ((!record.id || dirty) && !editable)" @click="exportPdf">导出 PDF</ElButton>
+    </div>
+  </header>
   <div class="report-workspace" :class="{'has-progress':simple && record}">
   <aside v-if="simple && record" ref="reportNavigation" class="report-progress" aria-label="报告进度" />
   <section ref="reportSheet" class="report-sheet" aria-label="报告内容" tabindex="0" v-loading="busy">
     <header class="sheet-header">
-      <h1>前列腺多模态影像报告 · {{audience==='doctor'?'医生版':'患者版'}}</h1>
-      <div class="header-actions"><ElRadioGroup v-model="audience" size="small"><ElRadioButton value="doctor">医生版</ElRadioButton><ElRadioButton value="patient">患者版</ElRadioButton></ElRadioGroup><span v-if="record?.archived || record?.status==='confirmed'" class="status-pill" :class="{complete:record?.status==='confirmed'}">{{record?.archived?'已归档':labels[record?.status||'draft']}}</span><ElButton :disabled="busy || !record || ((!record.id || dirty) && !editable)" @click="exportPdf">导出 PDF</ElButton></div>
-      <div class="report-meta"><span>报告编号 <b>{{record?.patient.exam_number || '—'}}</b></span><span>生成时间 {{time(record?.document.author?.at || openedAt)}}</span><span>版本 {{record?.id ? record.revision : 0}}</span></div>
+      <p v-if="content.facility" class="facility-name">{{ content.facility }}</p>
+      <h2>前列腺多模态影像报告</h2>
+      <div class="report-meta"><span>{{audience==='doctor'?'医生版':'患者版'}}</span><span>报告编号 {{record?.patient.exam_number || '—'}}</span><span v-if="record?.id">第 {{record.revision}} 版</span></div>
     </header>
     <div class="sheet-body">
       <ElAlert v-if="error" :title="error" type="error" :closable="false" show-icon/><ElButton v-if="error" class="retry" @click="reload">重新加载</ElButton>
       <template v-if="record">
         <ElAlert v-if="record.evidence_stale" title="报告引用的影像分析或模型结果已更新，请重新编辑、引用并确认。旧报告暂不能导出或归档。" type="warning" :closable="false"/>
         <ElAlert v-if="content.ai_demo" title="此报告含历史样例内容，不能直接作为正式报告。" type="warning" :closable="false"><ElButton v-if="editable" @click="clearSample">清空样例内容</ElButton></ElAlert>
-        <SimpleReportSections v-if="simple" :patient="record.patient" :result="aiResult" :navigation-target="reportNavigation" :scroll-root="reportScroller"
-          :can-locate="!record.evidence_stale && aiResult?.display_mode==='heatmap'" />
+        <SimpleReportSections v-if="simple" :patient="record.patient" :document="content" :result="aiResult" :navigation-target="reportNavigation" :scroll-root="reportScroller"
+          :audience="audience" :confirmed="record.status === 'confirmed'" :can-locate="canLocate">
+          <template #opinion>
+            <ElForm v-if="audience === 'doctor' && editable" label-position="top" :disabled="locked" class="report-form">
+              <ElFormItem label="诊断意见"><ElInput v-model="content.impression" type="textarea" :autosize="{minRows:2,maxRows:10}" maxlength="6000" placeholder="填写医生综合判断" /></ElFormItem>
+              <div class="clinical-grid">
+                <ElFormItem label="给患者的说明"><ElInput v-model="content.patient_summary" type="textarea" :autosize="{minRows:2,maxRows:6}" maxlength="4000" /></ElFormItem>
+                <ElFormItem label="随访安排"><ElInput v-model="content.follow_up" type="textarea" :autosize="{minRows:2,maxRows:6}" maxlength="4000" /></ElFormItem>
+              </div>
+            </ElForm>
+            <dl v-else class="opinion-readout">
+              <div><dt>诊断意见</dt><dd>{{content.impression || '待医生填写'}}</dd></div>
+              <div v-if="content.patient_summary"><dt>给患者的说明</dt><dd>{{content.patient_summary}}</dd></div>
+              <div><dt>随访安排</dt><dd>{{content.follow_up || '待医生填写'}}</dd></div>
+            </dl>
+          </template>
+        </SimpleReportSections>
         <template v-else>
         <div class="identity-grid">
           <div><span>姓名</span><strong>{{record.patient.name}}</strong></div><div><span>性别 / 年龄</span><strong>{{({male:'男',female:'女',unknown:'未记录'} as Record<string,string>)[record.patient.sex] || record.patient.sex}} / {{ formatPatientAge(record.patient.age) }}</strong></div><div><span>检查日期</span><strong>{{record.patient.exam_date}}</strong></div><div><span>病历号</span><strong>{{content.record_number || record.patient.patient_number}}</strong></div>
         </div>
         <section class="report-section summary-section">
-          <div class="section-heading"><h2>报告摘要</h2><span>OVERVIEW</span></div>
+          <div class="section-heading"><h2>报告摘要</h2></div>
           <div class="summary-grid">
             <div class="summary-card"><span>检查项目</span><strong>{{content.examination_item || '待填写'}}</strong></div>
             <div class="summary-card"><span>{{aiResult?.display_mode === 'heatmap' ? '摄取分布' : '病灶标记'}}</span><strong>{{aiResult?.display_mode === 'heatmap' ? '连续热力图' : aiResult ? aiResult.lesion_count + ' 处' : '见影像所见'}}</strong></div>
-            <div class="summary-card"><span>报告医师</span><strong>{{record.document.author?.name || record.operator?.name || '当前账号'}}</strong></div>
+            <div class="summary-card"><span>报告医师</span><strong>{{record.document.author?.name || '待医生填写'}}</strong></div>
             <div class="summary-card"><span>所属科室</span><strong>{{content.department || '待填写'}}</strong></div>
           </div>
         </section>
@@ -184,7 +226,7 @@ onBeforeRouteLeave(async()=>{if(!unsaved.value)return true;try{await ElMessageBo
             <ElFormItem label="复查与随访安排"><ElInput v-model="content.follow_up" type="textarea" :autosize="{minRows:2,maxRows:6}" maxlength="4000" placeholder="复查项目、时间和需要提前就诊的情况"/></ElFormItem>
           </section>
           <section class="report-section">
-            <div class="section-heading"><h2>检查信息</h2><span>EXAMINATION</span></div>
+            <div class="section-heading"><h2>检查信息</h2></div>
             <div class="details-grid">
               <ElFormItem label="医疗机构"><ElInput v-model="content.facility" maxlength="150" placeholder="填写医疗机构名称"/></ElFormItem>
               <ElFormItem label="科室"><ElInput v-model="content.department" maxlength="100" placeholder="所属科室"/></ElFormItem>
@@ -194,7 +236,7 @@ onBeforeRouteLeave(async()=>{if(!unsaved.value)return true;try{await ElMessageBo
             <div class="clinical-grid"><ElFormItem label="临床资料"><ElInput v-model="content.clinical_info" type="textarea" :autosize="{minRows:2,maxRows:8}" maxlength="4000" placeholder="填写临床资料、病史及检查目的"/></ElFormItem><ElFormItem label="检查方法"><ElInput v-model="content.technique" type="textarea" :autosize="{minRows:2,maxRows:8}" maxlength="4000" placeholder="填写扫描序列及检查方法"/></ElFormItem></div>
           </section>
           <section class="report-section">
-            <div class="section-heading"><h2>影像所见</h2><span>FINDINGS</span></div>
+            <div class="section-heading"><h2>影像所见</h2></div>
             <ElInput v-model="content.findings" aria-label="影像所见" type="textarea" :autosize="{minRows:5,maxRows:20}" maxlength="12000" placeholder="填写影像所见、摄取分布及临床相关表现"/>
           </section>
           <section v-if="aiResult?.display_mode === 'heatmap' && content.analysis_evidence && aiResult.targets?.length" class="report-section">
@@ -208,31 +250,31 @@ onBeforeRouteLeave(async()=>{if(!unsaved.value)return true;try{await ElMessageBo
             <p class="source-note">靶点用于高摄取区域定位，需医生核对；不表示恶性等级或穿刺决定。</p>
           </section>
           <section class="report-section impression-section">
-            <div class="section-heading"><h2>诊断意见</h2><span>IMPRESSION</span></div>
+            <div class="section-heading"><h2>诊断意见</h2></div>
             <ElInput v-model="content.impression" aria-label="诊断意见" type="textarea" :autosize="{minRows:3,maxRows:12}" maxlength="6000" placeholder="填写诊断意见"/>
             <div class="risk-field"><span>医生评估风险</span><ElSelect v-model="risk" aria-label="医生评估风险"><ElOption v-for="item in [{value:'unknown',label:'待评估'},{value:'low',label:'低风险'},{value:'medium',label:'中风险'},{value:'high',label:'高风险'}]" :key="item.value" v-bind="item"/></ElSelect></div>
           </section>
           <section class="report-section">
-            <div class="section-heading"><h2>诊疗建议</h2><span>RECOMMENDATIONS</span></div>
+            <div class="section-heading"><h2>诊疗建议</h2></div>
             <ElInput v-model="content.recommendations" aria-label="诊疗建议" type="textarea" :autosize="{minRows:3,maxRows:12}" maxlength="4000" placeholder="填写进一步检查、诊疗或随访建议"/>
           </section>
         </ElForm>
         </template>
         <footer class="sheet-footer">
-          <div class="signatures"><div><span>报告医师</span><strong>{{record.document.author?.name || record.operator?.name || '当前账号'}}</strong></div><div><span>完成时间</span><strong>{{record.document.finalized?.at || record.document.reviewer?.at ? time(record.document.finalized?.at || record.document.reviewer?.at) : '待完成'}}</strong></div><div><span>检查编号</span><strong>{{record.patient.exam_number}}</strong></div></div>
+          <div class="signatures"><div><span>报告医师</span><strong>{{record.document.author?.name || '待医生填写'}}</strong></div><div v-if="record.created_at"><span>生成时间</span><strong>{{time(record.created_at)}}</strong></div><div v-if="record.document.finalized?.at || record.document.reviewer?.at"><span>完成时间</span><strong>{{time(record.document.finalized?.at || record.document.reviewer?.at)}}</strong></div><div><span>状态</span><strong>{{ record.archived ? '已归档' : labels[record.status] }}</strong></div></div>
           <p v-if="content.ai_demo" class="source-note">样例数据，非患者实际分析结果；靶点坐标未绑定真实影像。</p>
           <div class="report-actions" :class="{fixed:simple}" :style="simple ? actionBarStyle : undefined" aria-label="报告操作">
             <span class="save-state" :class="{unsaved:unsaved}">{{dirty?'内容已填入，尚未保存':record.id?'修改已保存':'待保存'}}</span>
             <div class="action-buttons">
               <template v-if="!archive">
                 <ElButton :disabled="!editable || locked" @click="act('save')">保存</ElButton>
-                <ElButton type="primary" :disabled="!editable || locked || (simple && (aiResult?.probability_percent == null || aiResult.targets_status !== 'ready'))" @click="act('finalize')">{{ simple ? '提交' : '完成报告' }}</ElButton>
+                <ElButton type="primary" :disabled="!editable || locked || (simple && (aiResult?.probability_percent == null || aiResult.targets_status !== 'ready'))" @click="act('finalize')">完成报告</ElButton>
                 <ElButton v-if="record.status==='confirmed'&&!record.archived" :disabled="locked" @click="act('amend')">重新编辑报告</ElButton>
               </template>
               <ElButton v-else-if="!record.archived && record.status!=='confirmed'" :disabled="busy" @click="router.push(route.path.replace(/\/archive$/,'/report'))">编辑报告</ElButton>
               <ElButton v-if="record.archived" type="primary" :disabled="busy||recordEditingState.readonly.value" @click="unarchiveReport">取消归档并编辑</ElButton>
               <ElButton v-else-if="archive" type="primary" :disabled="locked||unsaved||!state?.cards[3]?.enabled" @click="archiveReport">确认归档</ElButton>
-              <ElButton v-else :disabled="busy||unsaved||!state?.cards[3]?.enabled" @click="router.push(route.path.replace(/\/report$/,'/archive'))">归档</ElButton>
+              <ElButton v-else-if="state?.cards[3]?.enabled" :disabled="busy||unsaved" @click="router.push(route.path.replace(/\/report$/,'/archive'))">归档</ElButton>
             </div>
           </div>
         </footer>
@@ -244,18 +286,77 @@ onBeforeRouteLeave(async()=>{if(!unsaved.value)return true;try{await ElMessageBo
   </div>
 </template>
 <style scoped>
-/* The document expands with the page; the chapter navigation and action bar stay available. */
-:global(.app-content:has(.report-page.has-stepper)){padding-bottom:0}
-.report-page.has-stepper .report-sheet{margin-bottom:0;padding-bottom:90px}
-.report-page.has-stepper .report-workspace{align-items:start}
-.report-progress{max-height:calc(100dvh - 200px);overflow-y:auto}
-.report-actions.fixed{position:fixed;bottom:0;z-index:50;box-sizing:border-box;min-height:76px;margin:0;padding:16px 24px;background:#fff;border:1px solid #dfe6ed;border-radius:0 0 12px 12px;box-shadow:none}
-.report-sheet:focus-visible{outline:2px solid #3172b5;outline-offset:2px}
-.patient-version p{white-space:pre-wrap;line-height:1.9}.recommendation{font-size:13px;line-height:1.7;color:#526579}.patient-version h3{font-size:15px;margin-top:24px}
+.report-page { --paper-ink: #193951; --paper-rule: #d1dee7; --paper-margin: clamp(16px, 2.4vw, 40px); color: var(--paper-ink); }
+.report-toolbar, .header-actions, .section-heading, .report-actions, .action-buttons, .signatures { display: flex; align-items: center; flex-wrap: wrap; }
+.report-toolbar { justify-content: space-between; gap: 10px 18px; margin: 0 0 16px; }
+.report-toolbar h1 { margin: 0; font-size: clamp(21px, 2vw, 28px); line-height: 1.25; }
+.header-actions { gap: 8px; }
+.report-workspace { width: 100%; }
+.report-workspace.has-progress { display: grid; grid-template-columns: minmax(0, 1fr) clamp(188px, 19%, 280px); grid-template-areas: "paper progress"; align-items: start; gap: clamp(12px, 1.3vw, 22px); }
+.report-progress { grid-area: progress; position: sticky; top: 16px; min-width: 0; max-height: calc(100dvh - 120px); overflow-y: auto; }
+.report-sheet { grid-area: paper; box-sizing: border-box; min-width: 0; width: 100%; padding: 0 var(--paper-margin) 14px; background: #fff; border: 1px solid #c8d8e4; border-top: 3px solid #527a99; border-radius: 5px; }
+.report-sheet:focus-visible { outline: 2px solid #3172b5; outline-offset: 2px; }
+.has-stepper .report-sheet { padding-bottom: 82px; }
+.sheet-header { padding: clamp(18px, 2vw, 28px) 0 14px; text-align: center; border-bottom: 2px solid #37546b; }
+.sheet-header h2 { margin: 0; font-size: clamp(20px, 2vw, 28px); line-height: 1.45; letter-spacing: .06em; overflow-wrap: anywhere; }
+.facility-name { margin: 0 0 5px; font-size: 13px; letter-spacing: .08em; color: #466783; }
+.report-meta { display: flex; align-items: baseline; justify-content: center; flex-wrap: wrap; gap: 5px 12px; margin-top: 7px; font-size: 12px; line-height: 1.5; color: #516e84; }
+.report-meta span { overflow-wrap: anywhere; }
+.report-meta span + span::before { content: '·'; margin-right: 12px; }
+.sheet-body { min-width: 0; }
+.sheet-body > .el-alert { margin: 14px 0; }
+.sheet-footer { margin-top: 14px; border-top: 1px solid var(--paper-rule); padding-top: 14px; }
+.signatures { justify-content: flex-end; gap: 6px 18px; font-size: 12px; line-height: 1.75; }
+.signatures > div { display: inline-flex; gap: 7px; align-items: baseline; }
+.signatures span, .source-note, .report-form :deep(.el-form-item__label) { color: #526d81; }
+.signatures strong { font-weight: 500; overflow-wrap: anywhere; }
+.report-actions { justify-content: space-between; gap: 8px 18px; padding: 12px 0 0; }
+.report-actions.fixed { position: fixed; bottom: 0; z-index: 20; box-sizing: border-box; min-height: 58px; padding: 10px var(--paper-margin); background: #fff; border: 1px solid var(--paper-rule); }
+.action-buttons { gap: 8px; }
+.action-buttons .el-button { margin: 0; }
+.save-state { font-size: 12px; color: #536e7d; }
+.save-state.unsaved { color: #876221; }
+.history { margin-top: 12px; }
+.history :deep(.el-collapse-item__header) { min-height: 36px; height: auto; color: #48667e; }
+.history article { padding: 12px 0; border-bottom: 1px solid var(--paper-rule); }
+.history article span { margin-left: 16px; color: #536c82; }
+.history dl { overflow-wrap: anywhere; background: #f4f7f9; padding: 14px; max-height: 360px; overflow: auto; }
+.history dt { font-weight: 600; }
+.history dd { margin: 4px 0 12px; white-space: pre-wrap; }
+.history summary { cursor: pointer; }
+.retry { margin: 12px 0; }
 
-
-.report-workspace{max-width:1360px;margin:0 auto;width:100%}.report-workspace.has-progress{display:grid;grid-template-columns:192px minmax(0,1fr);gap:24px;max-width:none;align-items:start}.report-progress{position:sticky;top:20px;min-width:0;align-self:start}.report-sheet{width:100%;min-width:0;max-width:1360px;margin:0 0 32px;background:#fff;border:1px solid #dfe6ed;border-radius:12px;box-shadow:0 12px 36px #223d5610;color:#213548;overflow:hidden}.sheet-header{padding:30px 34px 22px;border-bottom:1px solid #e9edf2;display:flex;align-items:center;justify-content:space-between;gap:20px;flex-wrap:wrap;background:linear-gradient(115deg,#fbfdff,#fff)}h1{font-size:23px;font-weight:650;margin:0;letter-spacing:.5px;color:#172d40}.header-actions{display:flex;gap:16px;align-items:center}.status-pill{font-size:12px;color:#768a9a;background:#f1f4f7;border:1px solid #e4eaf0;border-radius:20px;padding:5px 12px}.status-pill.complete{color:#237b69;background:#edf8f4;border-color:#d6ebe3}.report-meta{display:flex;flex-wrap:wrap;gap:10px 28px;width:100%;font-size:11px;color:#8293a2}.report-meta b{font-weight:400;color:#536b7e;margin-left:6px}.sheet-body{padding:26px 34px 0}.identity-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));border:1px solid #e6ebf0;border-radius:7px;overflow:hidden}.identity-grid>div{display:flex;gap:16px;padding:15px 17px;border-right:1px solid #e6ebf0;min-width:0;background:#fafbfd}.identity-grid>div:last-child{border:0}.identity-grid span{color:#7b8c9c;font-size:12px;white-space:nowrap}.identity-grid strong{font-size:13px;font-weight:500;overflow-wrap:anywhere}.report-section{margin-top:28px}.section-heading{display:flex;gap:12px;align-items:center;border-bottom:1px solid #edf0f4;padding-bottom:12px;margin-bottom:16px}.section-heading:before{content:'';display:block;width:3px;height:15px;background:#327c99;border-radius:2px}.section-heading h2{font-size:15px;font-weight:650;margin:0;letter-spacing:.4px}.section-heading>span{font-size:9px;letter-spacing:1.5px;color:#a0aebb;margin-left:auto}.summary-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}.summary-card{border:1px solid #e8edf1;border-radius:7px;padding:15px 18px;background:#f8fafb;min-width:0}.summary-card>span{font-size:11px;color:#8393a2;display:block;margin-bottom:8px}.summary-card strong{font-size:14px;font-weight:550;overflow-wrap:anywhere}.details-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px}.clinical-grid{display:grid;grid-template-columns:1fr 1fr;gap:18px}.report-form :deep(.el-form-item__label){font-size:12px;color:#748797;margin-bottom:7px}.report-form :deep(.el-form-item){margin-bottom:12px}.report-form :deep(.el-input__wrapper){box-shadow:0 0 0 1px #e3e9ef inset;background:#fcfdfe;border-radius:6px;padding:4px 12px}.report-form :deep(.el-textarea__inner){box-shadow:0 0 0 1px #e3e9ef inset;border-radius:7px;padding:14px 16px;line-height:1.95;font-size:13px;color:#334b60;background:#fcfdfe;resize:vertical}.report-form :deep(.el-textarea__inner:focus),.report-form :deep(.el-input__wrapper.is-focus){box-shadow:0 0 0 1px #5296b1 inset;background:white}.report-form :deep(.is-disabled .el-textarea__inner),.report-form :deep(.is-disabled .el-input__inner){color:#42576a;-webkit-text-fill-color:#42576a}.risk-field{display:flex;align-items:center;gap:20px;margin-top:14px}.risk-field>span{font-size:12px;color:#748797}.risk-field .el-select{width:150px}.sheet-footer{margin-top:32px;border-top:1px solid #e5ebf1;padding-top:22px}.signatures{display:grid;grid-template-columns:1fr 1fr 1.3fr;gap:20px}.signatures span{display:block;font-size:11px;color:#8c9ba8;margin-bottom:8px}.signatures strong{font-size:12px;font-weight:500;overflow-wrap:anywhere}.source-note{text-align:center;color:#8b98a4;font-size:11px;line-height:1.7;margin:24px 0 12px}.report-actions{display:flex;gap:12px;align-items:center;justify-content:space-between;margin:24px -34px 0;padding:18px 34px;background:#fafcfd;border-top:1px solid #edf1f5}.action-buttons{display:flex;gap:10px;flex-wrap:wrap}.action-buttons .el-button{margin:0}.save-state{font-size:11px;color:#7d9290}.save-state.unsaved{color:#9b8252}.report-sheet :deep(.el-button--primary){--el-button-bg-color:#235a73;--el-button-border-color:#235a73;--el-button-hover-bg-color:#30748f;--el-button-hover-border-color:#30748f}.history{border-top:0;margin-top:0}.history :deep(.el-collapse-item__header){font-size:12px;color:#7d8e9d}.history article{padding:12px 0;border-bottom:1px solid #edf0f4}.history article span{margin-left:18px;color:#718096}.history dl{overflow-wrap:anywhere;background:#f8fafc;padding:14px;max-height:360px;overflow:auto}.history dt{font-weight:600}.history dd{margin:4px 0 12px;white-space:pre-wrap}details{margin-top:10px}.retry{margin:12px 0}
-@media(max-width:1000px){.details-grid,.identity-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.identity-grid>div{border-bottom:1px solid #e6ebf0}.summary-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.identity-grid>div:nth-child(2){border-right:0}}
-@media(max-width:760px){.report-page.has-stepper .report-workspace{display:block}.report-progress{top:0;z-index:5;margin-bottom:14px;max-height:none}.report-actions.fixed{min-height:76px;padding:12px 18px;gap:8px}.report-page.has-stepper .report-sheet{padding-bottom:118px}}
-@media(max-width:640px){.sheet-header{padding:22px 18px;gap:16px}.sheet-body{padding:18px 18px 0}h1{font-size:18px}.header-actions{width:100%;justify-content:flex-end}.report-meta{gap:8px;font-size:10px}.identity-grid>div{padding:12px 10px;gap:8px}.clinical-grid,.details-grid{grid-template-columns:1fr}.summary-grid{gap:8px}.summary-card{padding:12px}.section-heading>span{font-size:8px;letter-spacing:.5px}.signatures{grid-template-columns:1fr 1fr}.signatures>div:last-child{grid-column:1/-1}.report-actions{margin:20px -18px 0;padding:16px 18px;align-items:flex-start;flex-direction:column}.action-buttons{width:100%;justify-content:flex-end}.history article span{display:block;margin:8px 0}}
+.identity-grid, .summary-grid, .details-grid, .clinical-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 22px; }
+.identity-grid { padding: 14px 0; border-bottom: 1px solid var(--paper-rule); }
+.identity-grid > div, .summary-card { display: grid; grid-template-columns: 6em minmax(0, 1fr); align-items: baseline; gap: 8px; }
+.identity-grid span, .summary-card > span, .risk-field > span { color: #526d81; font-size: 13px; }
+.identity-grid strong, .summary-card strong { font-size: 14px; font-weight: 500; overflow-wrap: anywhere; }
+.report-section { margin: 18px 0; }
+.section-heading { gap: 8px 14px; margin-bottom: 8px; }
+.section-heading > span { color: #526d81; font-size: 12px; }
+.section-heading h2, .patient-version h2, .patient-version h3 { margin: 0; font-size: 16px; }
+.patient-version p, .recommendation, .opinion-readout dd { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.7; }
+.recommendation, .source-note { font-size: 13px; }
+.opinion-readout { display: grid; gap: 10px; margin: 0; }
+.opinion-readout dt { color: #526d81; font-size: 13px; }
+.opinion-readout dd { margin: 3px 0 0; }
+.report-form :deep(.el-form-item) { margin-bottom: 12px; }
+.report-form :deep(.el-form-item__label) { margin-bottom: 5px; font-size: 13px; }
+.report-form :deep(.el-textarea__inner) { padding: 8px 12px; line-height: 1.7; }
+.risk-field { display: flex; align-items: center; gap: 14px; margin-top: 12px; }
+.risk-field .el-select { width: 150px; }
+@media (max-width: 900px) {
+  .report-workspace.has-progress { grid-template-columns: minmax(0, 1fr); grid-template-areas: "progress" "paper"; }
+  .report-progress { position: static; max-height: none; }
+}
+@media (max-width: 640px) {
+  .has-stepper .report-sheet { padding-bottom: 105px; }
+  .report-toolbar { margin-bottom: 12px; }
+  .header-actions { gap: 6px; }
+  .report-meta { gap: 4px 8px; font-size: 11px; }
+  .report-meta span + span::before { margin-right: 8px; }
+  .identity-grid, .summary-grid, .details-grid, .clinical-grid { grid-template-columns: minmax(0, 1fr); }
+  .signatures { justify-content: flex-start; }
+  .history article span { display: block; margin: 6px 0; }
+}
 </style>

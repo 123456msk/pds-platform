@@ -1,0 +1,4 @@
+# Use the transitive dependencies that accompany the current nnU-Net runtime.
+acvl-utils==0.2.6
+dynamic-network-architectures==0.4.4
+scikit-image==0.26.0

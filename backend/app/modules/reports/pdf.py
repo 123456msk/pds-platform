@@ -29,7 +29,10 @@ def font():
 def local_time(value):
     if not value:
         return '未记录'
-    return datetime.fromisoformat(value.replace('Z', '+00:00')).astimezone(timezone(timedelta(hours=8))).strftime('%Y-%m-%d %H:%M')
+    stamp = datetime.fromisoformat(value.replace('Z', '+00:00'))
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return stamp.astimezone(timezone(timedelta(hours=8))).strftime('%Y-%m-%d %H:%M')
 
 
 def render_report(record, audience='doctor', target_images=None):
@@ -68,7 +71,7 @@ def render_report(record, audience='doctor', target_images=None):
         story.extend([p('基本信息', heading),
                       p(f"tPSA：{str(psa) + ' ng/mL' if psa is not None else '未提供'}　　f/tPSA：{ratio if ratio is not None else '未提供'}")])
         probability = result.get('probability_percent')
-        story.extend([p('AI 分析报告', heading), p(f'模型预测的前列腺癌概率 {probability:.2f}%' if probability is not None else '待风险评估')])
+        story.extend([p('风险评估', heading), p(f'模型预测的前列腺癌概率 {probability:.2f}%' if probability is not None else '待风险评估')])
         if result.get('prediction_at'):
             story.append(p('分析时间：' + local_time(result['prediction_at']), small))
         entries = result.get('targets' if heatmap else 'lesions') or []
@@ -79,10 +82,17 @@ def render_report(record, audience='doctor', target_images=None):
             story.append(p('本次分析未生成靶点'))
         else:
             story.append(p(f'共 {len(entries)} 个靶点'))
-            for item in entries:
-                coords = ', '.join(f'{v:.1f}' for v in item['target_lps_mm'])
-                layer = str(item['slice'] + 1) if item.get('slice') is not None else '未记录'
-                story.append(p(f"{item['id']}　分析 MRI 第 {layer} 层　LPS ({coords}) mm　峰值摄取 {item['peak_value']:.2f}"))
+            if audience == 'doctor':
+                for item in entries:
+                    coords = ', '.join(f'{v:.1f}' for v in item['target_lps_mm'])
+                    layer = str(item['slice'] + 1) if item.get('slice') is not None else '未记录'
+                    story.append(p(f"{item['id']}　分析 MRI 第 {layer} 层　LPS ({coords}) mm　峰值摄取 {item['peak_value']:.2f}"))
+            else:
+                story.append(p('供医生结合其他检查复核。'))
+        story.extend([p('医生意见', heading), p(doc.get('impression') or '待医生填写')])
+        if doc.get('patient_summary'):
+            story.extend([p('给患者的说明', heading), p(doc['patient_summary'])])
+        story.extend([p('随访安排', heading), p(doc.get('follow_up') or '待医生填写')])
     else:
         story.extend([p('医生确认的报告情况', heading), p(CASE_LABELS.get(case_type, '待医生确认'))])
         fields = ([('examination_item','检查项目'), ('clinical_info','临床资料'), ('technique','检查方法'),
@@ -119,34 +129,34 @@ def render_report(record, audience='doctor', target_images=None):
             target_table.setStyle(TableStyle([('VALIGN',(0,0),(-1,-1),'TOP'),('BACKGROUND',(0,0),(-1,0),colors.HexColor('#edf2f6')),
                 ('LINEBELOW',(0,0),(-1,-1),.3,colors.HexColor('#d9e1e7')),('BOTTOMPADDING',(0,0),(-1,-1),7)]))
             story.extend([target_table, p('热点为摄取候选，映射位置经医生核对；不等同于病理诊断。',small)])
-        if target_images:
-            from PIL import Image
-            image_heatmap = any(item.get('display_mode') == 'heatmap' for item, _ in target_images)
-            story.append(p('PSMA 摄取热力图' if image_heatmap else '热点定位图' if audience == 'doctor' else '影像标记说明', heading))
-            for offset in range(0, len(target_images), 2):
-                cells = []
-                for target, payload in target_images[offset:offset+2]:
-                    with Image.open(BytesIO(payload)) as image:
-                        width, height = image.size
-                    scale = min(78*mm/width, 70*mm/height)
-                    caption = ((f"{target['target_id']} · " if target.get('target_id') else '') + f"前列腺 Mask 内摄取分布 · T2WI 第 {target['slice']+1} 层" if target.get('display_mode') == 'heatmap'
-                               else f"{target['id']} · T2WI 第 {target['slice']+1} 层")
-                    cell = [PdfImage(BytesIO(payload), width=width*scale, height=height*scale), p(caption, small)]
-                    if target.get('display_mode') == 'heatmap':
-                        if target.get('empty_signal'):
-                            cell.append(p('当前范围内没有可显示的有效摄取信号，不代表排除病变。', small))
-                        else:
-                            limits = target.get('heatmap_range')
-                            interval = f"（{limits[0]:.4g} 至 {limits[1]:.4g}）" if limits and len(limits) == 2 else ''
-                            cell.append(p(f'蓝、青、绿、黄、红对应源 PET 摄取值由低至高{interval}；未换算为 SUV。', small))
-                    cells.append(cell)
-                if len(cells) == 1:
-                    cells.append('')
-                images = Table([cells], colWidths=[85*mm,85*mm])
-                images.setStyle(TableStyle([('VALIGN',(0,0),(-1,-1),'TOP')]))
-                story.append(images)
-            story.append(p('颜色展示前列腺 Mask 内的连续 PET 摄取分布，不代表病灶分级或病理确诊。' if image_heatmap
-                           else '彩色区域是经医生核对的 PET 摄取热点位置，不表示病理确诊。',small))
+    if target_images:
+        from PIL import Image
+        image_heatmap = any(item.get('display_mode') == 'heatmap' for item, _ in target_images)
+        story.append(p('PSMA 摄取热力图' if image_heatmap else '热点定位图' if audience == 'doctor' else '影像标记说明', heading))
+        for offset in range(0, len(target_images), 2):
+            cells = []
+            for target, payload in target_images[offset:offset+2]:
+                with Image.open(BytesIO(payload)) as image:
+                    width, height = image.size
+                scale = min(78*mm/width, 70*mm/height)
+                caption = ((f"{target['target_id']} · " if target.get('target_id') else '') + f"前列腺 Mask 内摄取分布 · T2WI 第 {target['slice']+1} 层" if target.get('display_mode') == 'heatmap'
+                           else f"{target['id']} · T2WI 第 {target['slice']+1} 层")
+                cell = [PdfImage(BytesIO(payload), width=width*scale, height=height*scale), p(caption, small)]
+                if target.get('display_mode') == 'heatmap':
+                    if target.get('empty_signal'):
+                        cell.append(p('当前范围内没有可显示的有效摄取信号，不代表排除病变。', small))
+                    else:
+                        limits = target.get('heatmap_range')
+                        interval = f"（{limits[0]:.4g} 至 {limits[1]:.4g}）" if limits and len(limits) == 2 else ''
+                        cell.append(p(f'蓝、青、绿、黄、红对应源 PET 摄取值由低至高{interval}；未换算为 SUV。', small))
+                cells.append(cell)
+            if len(cells) == 1:
+                cells.append('')
+            images = Table([cells], colWidths=[85*mm,85*mm])
+            images.setStyle(TableStyle([('VALIGN',(0,0),(-1,-1),'TOP')]))
+            story.append(images)
+        story.append(p('颜色展示前列腺 Mask 内的连续 PET 摄取分布，不代表病灶分级或病理确诊。' if image_heatmap
+                       else '彩色区域是经医生核对的 PET 摄取热点位置，不表示病理确诊。',small))
     author = doc.get('author', {})
     finalized = doc.get('finalized') or doc.get('reviewer') or {}
     story.extend([Spacer(1, 7*mm), p(f"报告医师：{author.get('name', '未记录')}　　报告时间：{local_time(author.get('at'))}"),

@@ -1,6 +1,7 @@
 """Reviewed inputs, stage gates and unified examination state."""
 import secrets
 from copy import deepcopy
+from decimal import Decimal
 from typing import Literal
 from types import SimpleNamespace
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -8,11 +9,12 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from app.core.security import require_roles, db_session, audit
-from app.models import Examination, ImagingSeries, ImagingStudy, AnalysisJob, Report, now
+from app.models import Examination, ImagingSeries, ImagingStudy, ImportJob, AnalysisJob, Report, now
 from app.modules.patients.dashboard import prediction_age_current
 from . import service, providers, tasks
 from .schemas import AnalysisInput, SliceRange, ClinicalInput
 from .api import job_view
+from .one_click import FlowModels, start as start_flow, visible_flow
 from app.modules.imaging.importing import clear_classification_notice
 from app.modules.imaging.review import review_issue
 
@@ -33,11 +35,25 @@ def choices(db, exam):
     return readiness['series'], readiness['selected_series'], readiness['problems']
 
 
+def centroid_pet_reference_problem(rows, selected, alignment=None):
+    if (alignment and alignment.status == 'succeeded'
+            and alignment.result.get('pet_alignment_status', 'aligned') == 'aligned'
+            and any(item.get('kind') == 'pet' for item in alignment.result.get('alignment') or [])):
+        return ''
+    ids = {selected.get('ct'), selected.get('pet')}
+    if None in ids:
+        return ''
+    references = [(row.get('geometry') or {}).get('reference_id') for row in rows if row['id'] in ids]
+    if len(references) == 2 and (not references[0] or references[0] != references[1]):
+        return 'CT 与 PET 缺少已核验的共同坐标系。一键分析需要 PET 掩膜，请使用同次检查、带共同坐标系的 PET/CT DICOM。仍可分步进行前列腺分割和 MRI→CT 对齐。'
+    return ''
+
+
 def _workflow_jobs(db, examination_id):
     # DICOM snapshots contain every source instance. The workflow uses only
     # stage ancestry and range geometry, not the multi-megabyte input archive.
     snapshot_keys = ('phase', 'workflow_revision', 'clinical_revision', 'clinical', 'clinical_defaulted', 'parent_job_id', 'parent_mask_revision',
-                     'historical_import', 'spatial_contract', 'mri_range', 'ct_range')
+                     'historical_import', 'spatial_contract', 'mri_range', 'ct_range', 'dwi_series_id', 'adc_series_id')
     names = ('id', 'job_no', 'patient_id', 'examination_id', 'modality', 'status', 'progress', 'volume_id', 'output_path',
              'stage', 'attempts', 'error', 'created_at', 'started_at', 'finished_at', 'provider_snapshot', 'result')
     statement = select(*(getattr(AnalysisJob, name) for name in names),
@@ -150,9 +166,9 @@ def state(db, exam):
     prediction_complete = prediction is not None and prediction.status == 'succeeded'
     report_ready = bool(report and not readiness['active_imports'] and not any(job.status in service.ACTIVE for job in jobs)
                         and (report.job_id is None or bool((report.document or {}).get('finalized')) or (prediction_complete and not problems)))
-    if report_ready:
-        from app.modules.reports.ai_draft import report_evidence_current
-        report_ready = report_evidence_current(db, exam, report, chain=chain)
+    from app.modules.reports.ai_draft import report_evidence_current
+    evidence_current = report_evidence_current(db, exam, report, chain=chain)
+    report_ready = report_ready and evidence_current
     archived = bool(report and report.status == 'confirmed' and workflow.get('archived_report_id') == report.id and report_ready)
     label = '待导入' if not rows else '待核查' if problems else '待分析'
     if prediction_complete:
@@ -182,7 +198,10 @@ def state(db, exam):
         'report_reset_revision': workflow.get('report_reset', {}).get('revision', 0),
         'model_stages': [], 'stages': {k: job_view(v, refresh_mri_position=k == 'segmentation') for k,v in chain.items()},
         'jobs': history, 'stage_states': stages_info,
-        'report': {'id': report.id, 'status': report.status, 'summary': report.summary, 'risk_level': report.risk_level} if report else None,
+        'one_click': visible_flow(exam, chain, report),
+        'one_click_blocker': centroid_pet_reference_problem(rows, selected, chain.get('alignment')),
+        'report': {'id': report.id, 'status': report.status, 'summary': report.summary, 'risk_level': report.risk_level,
+                   'revision': report.revision, 'evidence_stale': not evidence_current} if report else None,
         'cards': [{'key':'images','title':'影像导入与核查','status':'已核查' if not problems else label if label in ['待导入','待核查'] else '待核查','enabled':True},
             {'key':'analysis','title':'影像分析','status':'已完成' if prediction_complete else label if chain else '待分析','enabled':not problems},
             {'key':'report','title':'诊断报告','status':{'confirmed':'已完成','pending_review':'草稿','returned':'草稿','draft':'草稿'}.get(report.status,'草稿') if report else '待编写','enabled':True},
@@ -213,9 +232,9 @@ def workflow_with_models(db, exam, settings):
 
 def centroid_input_problem(result):
     if not result.get('ct_segmentation'):
-        return '这是旧版分割结果，请重新执行前列腺分割以生成 CT 定位参考掩膜'
+        return '这是旧版分割结果，请重新执行前列腺分割以生成 CT 分割参考掩膜'
     if not (result.get('mri_localization') and result.get('ct_localization')):
-        return '请在前列腺分割中核对 MRI 全腺和 CT 定位参考掩膜，以确定两边的质心'
+        return '请在前列腺分割中核对 MRI 全腺掩膜和 CT 分割参考掩膜，以确定两边的质心'
     return ''
 
 
@@ -236,6 +255,13 @@ def provider_input_problem(db, selected: dict, phase: str, provider_id: str) -> 
     return ''
 
 
+def _clinical_value_changed(name, previous, value):
+    if name == 'ft_psa' and previous is not None and value is not None:
+        # A formatting-only edit also persists, without invalidating the risk assessment.
+        return Decimal(str(previous)) != Decimal(str(value))
+    return previous != value
+
+
 def update_clinical(exam, payload: ClinicalInput):
     workflow = exam.workflow or {}
     previous = workflow.get('clinical') or {}
@@ -244,7 +270,7 @@ def update_clinical(exam, payload: ClinicalInput):
     if age_changed:
         exam.patient.age = payload.age
         exam.patient.updated_at = now()
-    changed = age_changed or any(previous.get(name) != value for name, value in values.items())
+    changed = age_changed or any(_clinical_value_changed(name, previous.get(name), value) for name, value in values.items())
     exam.workflow = {**workflow, 'clinical': values,
                      'clinical_revision': workflow.get('clinical_revision', 0) + int(changed)}
 
@@ -262,26 +288,47 @@ def save_clinical(eid: int, payload: ClinicalInput, request: Request, user=Depen
 
 
 @router.post('/examinations/{eid}/workflow/confirm-series')
-def confirm_all(eid:int, request:Request, user=Depends(clinical), db:Session=Depends(db_session)):
-    exam=examination(db,eid,True)
-    service.ensure_analysis_idle(db,eid)
+def confirm_series(
+    eid: int,
+    request: Request,
+    modality: Literal['MRI', 'CT', 'PET'] | None = None,
+    series_type: Literal['T2WI', 'DWI', 'ADC', 'CT', 'PET', 'other'] | None = None,
+    user=Depends(clinical),
+    db: Session = Depends(db_session),
+):
+    exam = examination(db, eid, True)
+    service.ensure_analysis_idle(db, eid)
     if (exam.workflow or {}).get('archived_report_id'):
-        raise HTTPException(409,'检查已归档')
-    rows=db.scalars(select(ImagingSeries).join(ImagingStudy).where(ImagingStudy.examination_id==eid)).all()
+        raise HTTPException(409, '检查已归档')
+    active_import = db.scalar(select(ImportJob.id).where(
+        ImportJob.examination_id == eid, ImportJob.status.in_(service.ACTIVE_IMPORTS)).limit(1))
+    if active_import:
+        raise HTTPException(409, '影像正在导入，请等待导入结束后再核查')
+    query = select(ImagingSeries).join(ImagingStudy).where(ImagingStudy.examination_id == eid)
+    if modality is not None:
+        query = query.where(ImagingSeries.modality == modality)
+    if series_type is not None:
+        query = query.where(ImagingSeries.series_type == series_type)
+    scope = ' / '.join(dict.fromkeys(value for value in (modality, series_type) if value))
+    rows = db.scalars(query).all()
     if not rows:
+        if scope:
+            raise HTTPException(409, f'{scope} 暂无可核查序列')
         raise HTTPException(409, '暂无可核查序列，请先完成影像导入')
-    count=0
-    items=[]
+    count = 0
+    items = []
     for row in rows:
         issue = review_issue(row)
         status = 'blocked' if issue else 'already_confirmed' if row.review_status == 'confirmed' else 'confirmed'
         if status == 'confirmed':
-            row.review_status='confirmed'; count+=1
+            row.review_status = 'confirmed'
+            count += 1
             clear_classification_notice(row)
         items.append({'series_id': row.id, 'status': status, 'reason': issue})
     if count:
-        exam.workflow={**(exam.workflow or {}),'revision':(exam.workflow or {}).get('revision',0)+1}
-    audit(db,request,user,'一键核查',exam.exam_number,f'确认 {count} 个序列')
+        workflow = exam.workflow or {}
+        exam.workflow = {**workflow, 'revision': workflow.get('revision', 0) + 1}
+    audit(db, request, user, f'核查 {scope}' if scope else '一键核查', exam.exam_number, f'确认 {count} 个序列')
     db.commit()
     return {'confirmed':count, 'already_confirmed':sum(item['status']=='already_confirmed' for item in items),
         'skipped':sum(item['status']=='blocked' for item in items), 'items':items}
@@ -296,16 +343,24 @@ class StageInput(BaseModel):
     ct_range: SliceRange | None=None
 
 
+@router.post('/examinations/{eid}/analysis/one-click', status_code=202)
+def one_click(eid:int, payload:FlowModels, request:Request, user=Depends(clinical), db:Session=Depends(db_session)):
+    return start_flow(db, eid, payload.model_dump(), user, request)
+
+
 @router.post('/examinations/{eid}/analysis/stages',status_code=201)
 def start_stage(eid:int,payload:StageInput,request:Request,user=Depends(clinical),db:Session=Depends(db_session)):
+    return submit_stage(eid, payload, request.app.state.settings, user, db, request=request)
+
+
+def submit_stage(eid, payload, settings, user, db, *, request=None, flow_id=None):
     exam=examination(db,eid,True)
-    service.ensure_analysis_idle(db,eid)
+    service.ensure_analysis_idle(db,eid,flow_id=flow_id)
     if (exam.workflow or {}).get('archived_report_id'):
         raise HTTPException(409,'检查已归档')
     _,selected,problems=choices(db,exam)
     if problems:
         raise HTTPException(409,'；'.join(problems))
-    settings=request.app.state.settings
     spec=providers.REGISTRY[payload.phase].get(payload.provider_id)
     if spec is None:
         raise HTTPException(422,'未登记的模型')
@@ -397,7 +452,14 @@ def start_stage(eid:int,payload:StageInput,request:Request,user=Depends(clinical
     snapshot['run_dir'] = run_dir or job_no
     job=AnalysisJob(job_no=job_no,patient_id=exam.patient_id,
         examination_id=eid,modality='MRI + CT + PET',created_by=user.id,input_snapshot=snapshot,provider_snapshot=identity,result={},volume_id='v01')
-    db.add(job);audit(db,request,user,'启动分步分析',exam.exam_number,payload.phase);db.commit()
+    db.add(job)
+    if flow_id:
+        db.flush()
+        flow = exam.workflow['one_click']
+        exam.workflow = {**exam.workflow, 'one_click': {**flow, 'phase': payload.phase, 'job_id': job.id}}
+    if request:
+        audit(db,request,user,'启动分步分析',exam.exam_number,payload.phase)
+    db.commit()
     try:
         sent=tasks.dispatch(job.id);db.refresh(job);job.celery_task_id=sent.id or '';db.commit()
     except Exception:

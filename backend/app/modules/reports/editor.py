@@ -13,6 +13,7 @@ from app.models import Examination, Patient, Report, ImportJob, now
 
 router = APIRouter(tags=['报告编辑'])
 clinical = require_roles('doctor', 'admin')
+EXAMINATION_ITEM = 'AI多模态前列腺癌诊断'
 
 
 class AnalysisEvidence(BaseModel):
@@ -73,6 +74,53 @@ def context(db, exam):
             'patient_number': patient.patient_number, 'exam_number': exam.exam_number,
             'exam_date': str(exam.exam_date), 'modalities': exam.modalities}
 
+def sync_analysis_draft(db, exam, user):
+    """Store completed analysis in the current draft, under the caller's examination lock."""
+    from .ai_draft import build_draft
+
+    report = current_report(db, exam)
+    if report is None:
+        raise HTTPException(409, '风险评估报告尚未生成')
+    doc = deepcopy(report.document or {})
+    generated = build_draft(db, exam)
+    if generated.get('probability_percent') is None or generated.get('targets_status') != 'ready':
+        raise HTTPException(409, '当前风险评估与靶点结果尚未就绪')
+    if (doc.get('analysis_evidence') == generated['evidence'] and doc.get('ai_result') == generated
+            and doc.get('analysis_snapshot_token') == generated['snapshot_token']):
+        return report
+    if (report.status != 'draft' or (exam.workflow or {}).get('archived_report_id')
+            or (doc and doc.get('format') != 'simple-v1')):
+        # Older snapshots predate the heatmap preview URL. Bind them by their
+        # original evidence and contents before reusing a doctor's report.
+        previous = deepcopy(doc.get('ai_result') or {})
+        current = deepcopy(generated)
+        previous.pop('snapshot_token', None)
+        current.pop('snapshot_token', None)
+        if previous.get('heatmap') and 'revision' not in previous['heatmap'] and current.get('heatmap'):
+            current['heatmap'].pop('revision', None)
+        if doc.get('analysis_evidence') == generated['evidence'] and previous == current:
+            return report
+        raise HTTPException(409, '当前报告已由医生编辑或签发，未绑定本次完整分析结果。请打开诊断报告核对后更新。')
+    if not doc:
+        doc = Document(format='simple-v1', record_number=exam.patient.patient_number,
+                       examination_item=EXAMINATION_ITEM,
+                       department=getattr(user, 'department', '') or '',
+                       clinical_info=exam.notes or '').model_dump()
+    before = {'document': deepcopy(report.document or {}), 'status': report.status, 'risk_level': report.risk_level}
+    doc.update(ai_result=generated, analysis_evidence=generated['evidence'],
+               analysis_snapshot_token=generated['snapshot_token'],
+               hotspot_revision=generated['evidence']['hotspot_revision'] or '', patient=context(db, exam))
+    report.document = doc
+    report.updated_at = now()
+    report.revision += 1
+    report.history = [*(report.history or []), {
+        'revision': report.revision, 'action': 'sync_analysis',
+        'actor': {'id': user.id, 'name': user.display_name, 'at': report.updated_at.isoformat() + 'Z'},
+        'reason': '一键分析已更新风险评估与靶点',
+        'before': before, 'after': {'document': deepcopy(doc), 'status': report.status, 'risk_level': report.risk_level},
+    }]
+    return report
+
 
 def view(db, exam, report, user=None):
     document = deepcopy((report.document or {}) if report else {})
@@ -80,6 +128,8 @@ def view(db, exam, report, user=None):
                         impression=report.summary if report else '').model_dump()
     if not report or (report.status == 'draft' and not document):
         defaults['format'] = 'simple-v1'
+        defaults['impression'] = ''
+        defaults['examination_item'] = EXAMINATION_ITEM
     if not report or report.status in {'draft', 'returned', 'pending_review'}:
         for key, value in {'department': getattr(user, 'department', ''), 'facility': getattr(user, 'facility', '') or os.getenv('PDS_REPORT_FACILITY', ''), 'clinical_info': exam.notes or ''}.items():
             if not document.get(key): defaults[key] = value
@@ -95,7 +145,8 @@ def view(db, exam, report, user=None):
     operator = {'id': user.id, 'name': user.display_name, 'department': getattr(user, 'department', '')} if user else None
     return {'auto_filled': auto_filled, 'evidence_stale': not report_evidence_current(db, exam, report), 'recommendation': generated, 'operator': operator, 'id': report.id if report else None, 'status': report.status if report else 'draft',
             'revision': report.revision if report else (exam.workflow or {}).get('report_reset', {}).get('revision', 0), 'risk_level': report.risk_level if report else 'unknown',
-            'document': {**defaults, **document}, 'patient': document.get('patient') or context(db, exam),
+            'created_at': (report.created_at.isoformat() + 'Z') if report and report.created_at else None,
+            'document': {**defaults, **document}, 'patient': (document.get('patient') if report and report.status == 'confirmed' else None) or context(db, exam),
             'history': report.history or [] if report else [], 'archived': bool((exam.workflow or {}).get('archived_report_id'))}
 
 
@@ -255,7 +306,7 @@ def export_pdf(eid: int, request: Request, revision: int = Query(..., ge=0), aud
     from .pdf import render_report
     images = []
     linked = (report.document or {}).get('analysis_evidence')
-    if (report.document or {}).get('format') != 'simple-v1' and linked and linked.get('hotspot_revision'):
+    if linked and linked.get('hotspot_revision'):
         from app.modules.analysis.hotspots import preview, result_current
         from .ai_draft import report_hotspot_revision
         hotspots = result_current(db, exam)

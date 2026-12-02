@@ -120,12 +120,21 @@ def serve():
         output = Path(request['output'])
         progress_file = Path(request['progress'])
         output.mkdir(parents=True, exist_ok=True)
-        with (output / 'inference.log').open('w', encoding='utf-8') as log, redirect_stdout(log), redirect_stderr(log):
+        is_ct = request.get('modality') == 'ct'
+        log_path = output / ('ct701_inference.log' if is_ct else 'inference.log')
+        with log_path.open('w', encoding='utf-8') as log, redirect_stdout(log), redirect_stderr(log):
             try:
                 def progress(stage):
                     report_progress(progress_file, stage)
 
-                if request.get('warmup'):
+                if is_ct:
+                    from . import ct_runner
+                    workspace = Path(request['workspace']).resolve()
+                    if request.get('warmup'):
+                        result = {'ok': True, 'device': ct_runner.warmup(Path(request['weights']).resolve(), workspace)}
+                    else:
+                        result = {'ok': True, 'runtime': ct_runner._run(request['ct_input'], workspace, progress)}
+                elif request.get('warmup'):
                     device = warmup(Path(request['weights']).resolve(), Path(request['workspace']).resolve(), progress)
                     result = {'ok': True, 'device': device}
                 else:

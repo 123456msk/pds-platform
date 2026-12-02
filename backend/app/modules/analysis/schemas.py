@@ -1,5 +1,8 @@
 """Public analysis inputs use zero-based, inclusive spatial slice ranges."""
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from decimal import Decimal, InvalidOperation
+from typing import Annotated
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 
 class SliceRange(BaseModel):
@@ -20,7 +23,23 @@ class ClinicalInput(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     age: int | None = Field(default=None, ge=0, le=130, strict=True)
     psa: float | None = Field(default=None, ge=0)
-    ft_psa: float | None = Field(default=None, ge=0, le=1, description="游离 PSA / 总 PSA 比值，填写 0–1")
+    ft_psa: (
+        Annotated[float, Field(strict=True, ge=0, le=1)]
+        | Annotated[str, StringConstraints(strip_whitespace=True, pattern=r'^(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$')]
+        | None
+    ) = Field(default=None, description="游离 PSA / 总 PSA 比值，填写 0–1。使用十进制字符串可保留完整小数位。")
+
+    @field_validator('ft_psa')
+    @classmethod
+    def check_ratio_text(cls, value):
+        if isinstance(value, str):
+            try:
+                ratio = Decimal(value)
+            except InvalidOperation:
+                raise ValueError('f/tPSA 需要有效的十进制数值') from None
+            if not 0 <= ratio <= 1:
+                raise ValueError('f/tPSA 的范围为 0–1')
+        return value
 
 
 class AnalysisInput(BaseModel):

@@ -2,10 +2,11 @@
 from pathlib import Path
 import nibabel as nib
 from fastapi import HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 from app.core import storage
 from app.models import AnalysisJob, Examination, ImagingSeries, ImagingStudy, ImportJob, Patient
+from app.modules.imaging.review import supports_analysis_shape
 from app.modules.imaging.storage import model_input_metadata, public_metadata
 from .artifacts import (
     VerifiedArtifacts, cached_sha256, copy_with_digest, current_cached_digest, file_version,
@@ -19,9 +20,17 @@ ACTIVE_IMPORTS = ('uploading', 'queued', 'parsing', 'converting')
 REVIEW_REQUIRED = '请先完成本次检查的全部影像核查'
 
 
-def ensure_analysis_idle(db: Session, examination_id: int):
-    active = db.scalar(select(func.count()).select_from(AnalysisJob).where(
-        AnalysisJob.examination_id == examination_id, AnalysisJob.status.in_(ACTIVE)))
+def ensure_analysis_idle(db: Session, examination_id: int, *, flow_id=None, allow_prediction=False):
+    exam = db.get(Examination, examination_id)
+    flow = ((exam.workflow or {}).get('one_click') or {}) if exam else {}
+    if flow.get('status') in ACTIVE and flow.get('id') != flow_id:
+        raise HTTPException(409, '一键分析正在执行，请等待流程结束后再修改')
+    check = select(func.count()).select_from(AnalysisJob).where(
+        AnalysisJob.examination_id == examination_id, AnalysisJob.status.in_(ACTIVE))
+    if allow_prediction:
+        phase = AnalysisJob.input_snapshot['phase'].as_string()
+        check = check.where(or_(phase.is_(None), phase != 'prediction'))
+    active = db.scalar(check)
     if active:
         raise HTTPException(409, 'AI 分析正在排队或执行，请等待结束或取消后再修改影像')
 
@@ -49,7 +58,7 @@ def snapshot_inputs(db: Session, exam: Examination, payload: AnalysisInput) -> d
         if not image.is_file():
             raise HTTPException(409, f'{kind.upper()} 模型输入缺失，请重新转换')
         shape = list(nib.load(str(image)).shape)
-        if len(shape) != 3 and not (len(shape) == 4 and (kind == 'dwi' or shape[3] == 1)):
+        if not supports_analysis_shape(shape, allow_multiple_frames=kind == 'dwi'):
             raise HTTPException(422, f'{kind.upper()} 需要 3D 影像，DWI 可使用 4D 影像')
         metadata = model_input_metadata(series)
         if not metadata.get('geometry', {}).get('spatial_verified'):
@@ -141,7 +150,7 @@ def available_inputs(db: Session, examination_id: int) -> list[dict]:
             'parse_status': series.parse_status,
             'can_analyze': series.series_type in SERIES_TYPES.values() and series.review_status == 'confirmed'
                 and series.parse_status == 'ready' and series.conversion_status == 'ready'
-                and (len(shape) == 3 or (len(shape) == 4 and series.series_type == 'DWI'))
+                and supports_analysis_shape(shape, allow_multiple_frames=series.series_type == 'DWI')
                 and all(size > 0 for size in shape) and bool(geometry.get('spatial_verified'))
                 and geometry.get('canonical_orientation') == 'LPI',
             'geometry': geometry, 'model_input_metadata': public_metadata(metadata)})

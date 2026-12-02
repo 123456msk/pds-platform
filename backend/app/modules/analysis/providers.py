@@ -39,7 +39,7 @@ REGISTRY = {
         ('segmentation/**/checkpoint_final.pth', 'segmentation/**/plans.json', 'segmentation/**/dataset.json'), ('torch', 'nnunetv2', 'MedProIO'), name='前列腺 nnU-Net', description='输出完整前列腺、外周带、移行带三个 mask', artifact_counts={'segmentation/**/checkpoint_final.pth': 2})},
     CT_SEGMENTATION: {CT_SEGMENTER_ID: ProviderSpec(CT_SEGMENTER_ID, '1.0.0', BASE + '.segmentation.ct_provider:Ct701ProstateSegmenter',
         CT701_ARTIFACTS, ('torch', 'nnunetv2', 'dynamic_network_architectures'), name='CT Dataset701',
-        description='由 CT 参考掩膜确定前列腺起始位置', nifti_intensities={'ct': ('ct_hu', 'ct_raw')}, output_masks=('wg',))},
+        description='分割 CT 前列腺，计算用于质心对齐的三维质心', nifti_intensities={'ct': ('ct_hu', 'ct_raw')}, output_masks=('wg',))},
     'alignment': {
         CENTROID_ALIGNMENT_PROVIDER: ProviderSpec(CENTROID_ALIGNMENT_PROVIDER, '1.0.0',
             BASE + '.alignment.centroid:CentroidProstateAlignment', dependencies=('SimpleITK',),
@@ -111,6 +111,29 @@ def snapshot(settings: Settings, selection: dict | None = None, stages=None) -> 
             'spatial_contract': spec.spatial_contract, 'output_masks': spec.output_masks,
             'artifacts': {path.relative_to(settings.model_root).as_posix(): cached_sha256(path) for path in files}}
     return result
+
+
+def equivalent_renamed_snapshot(settings, selection, recorded, stages):
+    """Allow display-version renames only for the exact registered implementation and files."""
+    specs = configured(settings, selection)
+    for stage in stages:
+        old = recorded.get(stage) or {}
+        spec = specs[stage]
+        if old.get('id') != spec.id:
+            return False
+        if old.get('version') != spec.version and (
+                _ARCHIVED.get((stage, spec.id, old.get('version'))) != replace(spec, version=old.get('version'))):
+            return False
+        if availability(settings, spec):
+            return False
+    expected = snapshot(settings, selection, stages=stages)
+    for stage in stages:
+        old, current = recorded[stage], expected[stage]
+        if any(old.get(key) != current[key] for key in ('configuration', 'spatial_contract', 'artifacts')):
+            return False
+        if tuple(old.get('output_masks') or ()) != tuple(current['output_masks']):
+            return False
+    return True
 
 
 def resolve_snapshot(settings: Settings, recorded: dict, stages=None):

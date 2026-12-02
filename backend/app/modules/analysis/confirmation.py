@@ -15,7 +15,7 @@ def validate_for_confirmation(job):
     sources = [result.get('segmentation')] if phase == 'segmentation' else result.get('alignment', [])
     if phase == 'segmentation' and 'ct_segmentation' in result:
         if not (result.get('mri_localization') and result.get('ct_localization')):
-            raise HTTPException(409, '请先核对 MRI 全腺和 CT 定位参考掩膜，确保两边都能计算质心')
+            raise HTTPException(409, '请先核对 MRI 全腺掩膜和 CT 分割参考掩膜，确保两边都能计算质心')
         sources.append(result['ct_segmentation'])
     artifacts = {entry['path']: entry['sha256'] for entry in result.get('artifacts', [])}
     root = storage.absolute_path(job.volume_id, job.output_path)

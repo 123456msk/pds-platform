@@ -216,26 +216,30 @@ def store_nifti(db, series: ImagingSeries, exam: Examination, source: Path, crea
             created_paths.append(original)
             shutil.copyfileobj(handle, out)
         series.relative_path = storage.relative_path(series.volume_id, original)
-        db.add(ImagingFile(
+        file_record = ImagingFile(
             series_id=series.id, study_id=series.study_id, filename=source.name,
-            file_size=source.stat().st_size, file_hash=imaging.sha256_file(source), file_format="nifti",
+            file_size=original.stat().st_size, file_format="nifti",
             volume_id=series.volume_id, relative_path=series.relative_path,
-        ))
+        )
+        db.add(file_record)
     target = root / "nifti" / f"{series_name(series)}_lpi_v3.nii.gz"
     with timing.measure("nifti_conversion") if timing is not None else nullcontext():
         try:
             if target.exists():
                 raise imaging.ParseError("模型输入文件已存在，未覆盖")
             from .standardization import standardize
-            with _native_temp() as directory:
-                output = Path(directory) / "image.nii.gz"
-                metadata = standardize(source, output, {'source_format': 'nifti',
-                    'intensity': _default_nifti_intensity(series.modality),
-                    'original_file_sha256': imaging.sha256_file(source)})
-                with target.open("xb") as out, output.open("rb") as handle:
-                    created_paths.append(target)
-                    shutil.copyfileobj(handle, out)
-            _verify_generated_nifti(target, metadata)
+            with tempfile.TemporaryDirectory(prefix=".nifti-", dir=target.parent) as directory:
+                output = Path(directory) / target.name
+                metadata = standardize(original, output, {'source_format': 'nifti',
+                    'intensity': _default_nifti_intensity(series.modality)})
+                file_record.file_hash = metadata['standardization']['source_sha256']
+                metadata['original_file_sha256'] = file_record.file_hash
+                _verify_generated_nifti(output, metadata)
+                if os.name == "nt":
+                    output.rename(target)
+                else:
+                    os.link(output, target)
+                created_paths.append(target)
             metadata_target = model_input_metadata_path(target)
             with metadata_target.open('x', encoding='utf-8') as handle:
                 created_paths.append(metadata_target)
@@ -243,6 +247,8 @@ def store_nifti(db, series: ImagingSeries, exam: Examination, source: Path, crea
             series.nifti_path = storage.relative_path(series.volume_id, target)
             series.conversion_status, series.conversion_error = "ready", ""
         except Exception as error:
+            if not file_record.file_hash:
+                file_record.file_hash = imaging.sha256_file(original)
             series.nifti_path, series.conversion_status = "", "failed"
             series.conversion_error = f"NIfTI 准备失败：{error}"[:480]
             if target in created_paths:

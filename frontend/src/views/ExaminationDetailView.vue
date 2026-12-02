@@ -6,7 +6,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { patientsApi } from '../api/patients'
 import { imagingApi } from '../api/imaging'
 import WorkflowHeader from '../components/WorkflowHeader.vue'
-import { workflowApi, canEnterAnalysis, type Workflow } from '../api/workflow'
+import { workflowApi, canEnterAnalysis, isOneClickActive, type Workflow } from '../api/workflow'
 import ImagingImportDialog from '../components/ImagingImportDialog.vue'
 import SeriesPreviewDialog from '../components/SeriesPreviewDialog.vue'
 import ImagingSeriesPanel from '../components/ImagingSeriesPanel.vue'
@@ -19,7 +19,8 @@ import type { ExaminationRecord, ImagingSeriesRecord, ImagingSummary, Modality, 
 
 const workflowHeader = ref<InstanceType<typeof WorkflowHeader>>()
 const workflowState = ref<Workflow>()
-const confirming = ref(false)
+const reviewingGroup = ref<string | null>(null)
+const confirming = computed(() => reviewingGroup.value !== null)
 const reviewIssues = ref<Record<number, string>>({})
 const preview = ref<InstanceType<typeof SeriesPreviewDialog>>()
 const previewLoading = ref('')
@@ -38,19 +39,31 @@ async function viewGroup(group: ModalityGroup) {
   finally { if (request === previewRequest) previewLoading.value = '' }
 }
 async function refreshReview() { reviewIssues.value = {}; await Promise.all([load(true), workflowHeader.value?.refresh()]) }
-async function confirmAll() {
-  if (!canConfirm.value) return
-  confirming.value = true
+async function confirmSeries(group?: ModalityGroup) {
+  if (!canConfirm.value || (group && groupReviewed(group) !== false)) return
+  const eid = examinationId.value
+  reviewingGroup.value = group?.key ?? 'all'
   try {
-    const result = await workflowApi.action<{ confirmed: number; already_confirmed: number; skipped: number; items: { series_id: number; status: string; reason: string }[] }>(examinationId.value, 'workflow/confirm-series')
-    reviewIssues.value = Object.fromEntries(result.items.filter(item => item.reason).map(item => [item.series_id, item.reason]))
-    showReview.value = true
+    const result = await workflowApi.confirmSeries(eid, group)
+    if (eid !== examinationId.value) return
+    const issues = group ? { ...reviewIssues.value } : {}
+    for (const item of result.items) {
+      if (item.reason) issues[item.series_id] = item.reason
+      else delete issues[item.series_id]
+    }
+    reviewIssues.value = issues
+    if (!group || result.skipped) showReview.value = true
     await Promise.all([load(true), workflowHeader.value?.refresh()])
-    if (result.skipped) ElMessage.warning('已确认 ' + (result.confirmed + result.already_confirmed) + ' 个序列；' + result.skipped + ' 个待处理，原因已列在序列下方')
+    if (eid !== examinationId.value) return
+    if (result.skipped) {
+      const scope = group ? group.label + '：' : ''
+      ElMessage.warning(`${scope}已核查 ${result.confirmed + result.already_confirmed} 个序列，${result.skipped} 个待处理。请查看序列明细。`)
+    }
+    else if (group) ElMessage.success(`${group.label} 已核查`)
     else if (reviewedCount.value < seriesCount.value) ElMessage.warning('仍有序列未就绪，请查看序列明细。')
     else ElMessage.success('全部序列已核查')
-  } catch (e) { ElMessage.error((e as Error).message) }
-  finally { confirming.value = false }
+  } catch (e) { if (eid === examinationId.value) ElMessage.error((e as Error).message) }
+  finally { reviewingGroup.value = null }
 }
 
 const route = useRoute()
@@ -68,8 +81,20 @@ const analysisAvailable = computed(() => !confirming.value && canEnterAnalysis(w
 const seriesCount = computed(() => workflowState.value?.series.length ?? 0)
 const reviewedCount = computed(() => workflowState.value?.series.filter(row => row.can_analyze).length ?? 0)
 const pendingCount = computed(() => seriesCount.value - reviewedCount.value)
-const analysisRunning = computed(() => Object.values(workflowState.value?.stages ?? {}).some(job => ['queued', 'running'].includes(job.status)))
+const analysisRunning = computed(() => isOneClickActive(workflowState.value?.one_click)
+  || Object.values(workflowState.value?.stages ?? {}).some(job => ['queued', 'running'].includes(job.status)))
 const canConfirm = computed(() => pendingCount.value > 0 && !mutationsDisabled.value && !confirming.value && !importInProgress.value && !analysisRunning.value)
+const reviewByGroup = computed(() => {
+  const states = new Map<string, boolean>()
+  for (const row of workflowState.value?.series ?? []) {
+    const key = `${row.modality}:${row.series_type}`
+    states.set(key, (states.get(key) ?? true) && row.can_analyze)
+  }
+  return states
+})
+function groupReviewed(group: ModalityGroup) {
+  return reviewByGroup.value.get(`${group.modality}:${group.seriesType}`)
+}
 const reviewHint = computed(() => {
   if (importInProgress.value) return '影像正在导入，处理完成后可核查序列。'
   if (confirming.value) return '正在核查序列…'
@@ -181,7 +206,13 @@ async function load(quiet = false) {
 function resumeImports() { void imports.resume(Number(route.params.patientId), examinationId.value) }
 
 onMounted(() => { void load(); resumeImports() })
-watch(() => route.fullPath, () => { showReview.value = false; importVisible.value = false; void load(); resumeImports() })
+watch(() => route.fullPath, () => {
+  showReview.value = false
+  reviewIssues.value = {}
+  importVisible.value = false
+  void load()
+  resumeImports()
+})
 watch(() => imports.revision, () => { void load(true) })
 async function toggleReview() { showReview.value = !showReview.value; if (showReview.value) await load(true) }
 </script>
@@ -222,6 +253,10 @@ async function toggleReview() { showReview.value = !showReview.value; if (showRe
             </div>
             <div class="series-actions">
               <ElButton size="small" plain type="primary" :icon="View" :loading="previewLoading === g.key" @click="viewGroup(g)">查看</ElButton>
+              <ElButton size="small" plain :type="groupReviewed(g) ? 'success' : 'primary'"
+                :aria-label="groupReviewed(g) ? `${g.label} 已核查` : `核查 ${g.label}`"
+                :disabled="!canConfirm || groupReviewed(g) !== false" :loading="reviewingGroup === g.key"
+                @click="confirmSeries(g)">{{ groupReviewed(g) ? '已核查' : '核查' }}</ElButton>
             <ElButton class="series-del" type="danger" link size="small" :icon="Delete" :disabled="mutationsDisabled" @click="removeGroup(g)">删除</ElButton>
             </div>
           </div>
@@ -266,6 +301,10 @@ async function toggleReview() { showReview.value = !showReview.value; if (showRe
             </div>
             <div class="series-actions">
               <ElButton size="small" plain type="primary" :icon="View" :loading="previewLoading === g.key" @click="viewGroup(g)">查看</ElButton>
+              <ElButton size="small" plain :type="groupReviewed(g) ? 'success' : 'primary'"
+                :aria-label="groupReviewed(g) ? `${g.label} 已核查` : `核查 ${g.label}`"
+                :disabled="!canConfirm || groupReviewed(g) !== false" :loading="reviewingGroup === g.key"
+                @click="confirmSeries(g)">{{ groupReviewed(g) ? '已核查' : '核查' }}</ElButton>
             <ElButton class="series-del" type="danger" link size="small" :icon="Delete" :disabled="mutationsDisabled" @click="removeGroup(g)">删除</ElButton>
             </div>
           </div>
@@ -299,11 +338,13 @@ async function toggleReview() { showReview.value = !showReview.value; if (showRe
           <ElButton :aria-expanded="showReview" aria-controls="review-details" @click="toggleReview">
             {{ showReview ? '收起序列明细' : '查看序列明细' }}
           </ElButton>
-          <ElButton class="confirm-series" :loading="confirming" :disabled="!canConfirm" @click="confirmAll">一键核查</ElButton>
+          <ElButton class="confirm-series" :loading="reviewingGroup === 'all'" :disabled="!canConfirm" @click="confirmSeries()">一键核查</ElButton>
           <ElButton type="primary" class="enter-analysis" :disabled="!analysisAvailable"
             @click="router.push(`/patients/${route.params.patientId}/examinations/${examinationId}/analysis`)">进入影像分析<ElIcon aria-hidden="true"><Right /></ElIcon></ElButton>
         </div>
       </div>
+      <ElAlert v-if="workflowState?.one_click_blocker" class="pet-reference-warning" type="warning" show-icon :closable="false"
+        title="PET/CT 空间关系待核验" :description="workflowState.one_click_blocker" />
       <ImagingImportTasks :examination-id="examinationId" />
       <div id="review-details" :hidden="!showReview">
         <ImagingSeriesPanel v-if="showReview" :examination-id="examinationId" :series="series" :review-issues="reviewIssues" :disabled="mutationsDisabled || confirming" @changed="refreshReview" />
@@ -322,6 +363,7 @@ async function toggleReview() { showReview.value = !showReview.value; if (showRe
 .review-heading p { font-size: 13px; line-height: 1.5; color: #526b80; margin: 3px 0 0; }
 .review-summary > .el-icon { flex: none; }
 .review-panel :deep(.import-tasks), #review-details:not([hidden]) { margin: 16px 0 0; }
+.pet-reference-warning { margin-top: 16px; }
 .review-panel :deep(.series-group:first-child) { margin-top: 16px; }
 
 .module-cards { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; align-items: stretch; }
@@ -344,7 +386,7 @@ async function toggleReview() { showReview.value = !showReview.value; if (showRe
 .series-multi { font-size: 11px; color: #98a2b3; }
 .series-desc { font-size: 12px; color: #667085; margin: 6px 0 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .series-stat { font-size: 11px; color: #98a2b3; margin: 0; }
-.series-actions { display:flex; align-items:center; gap:12px; flex-shrink:0; }
+.series-actions { display:flex; align-items:center; gap:8px; flex-shrink:0; }
 .series-actions .el-button + .el-button { margin-left:0; }
 
 .series-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 28px 0; color: #98a2b3; border: 1px dashed #d0d7e2; border-radius: 8px; text-align: center; }

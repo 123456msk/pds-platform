@@ -21,6 +21,7 @@ logs/
 backend/artifacts/
 .env.*
 /backend/application.yml
+/compose.override.yaml
 *.key
 *.pem
 *.nii

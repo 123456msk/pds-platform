@@ -2,6 +2,8 @@
 
 PDS 提供患者与检查管理、MRI / CT / PSMA PET 影像导入、阅片和 Mask 编辑、前列腺分割、跨模态对齐、风险预测、PSMA 摄取与靶点、报告和统计。
 
+容器部署请参阅 [Docker 部署指南](DOCKER.md)。本文为本机安装与启动说明。
+
 Stop-Process -Id 25564 -Force
 
 ```Shell
@@ -12,7 +14,7 @@ Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*C:\1Item\p
 
 - MySQL 8 和 Redis 7。
 - Python 3.11 及 `backend/requirements.txt` 中的依赖。完整模型分析需要匹配的 PyTorch / CUDA 环境和 GPU 驱动。
-- Node.js 22.12 及以上版本（或 Node.js 24）及前端 npm 依赖。
+- Node.js 24 及前端 npm 依赖。
 - 你自行导入的数据库 SQL，包含当前平台的表结构及可登录账号。
 - `backend/artifacts/models/` 中的模型权重和配套文件。
 - 迁移已有病例时，复制数据库引用的影像、分析结果和存储卷配置。默认位置为 `backend/data/imaging/`，其中 `volumes.json` 记录各卷的位置。
@@ -67,6 +69,10 @@ database:
 redis:
   url: redis://127.0.0.1:6379/0
 
+session:
+  idle_minutes: 240
+  absolute_hours: 24
+
 storage:
   imaging_root: data/imaging
 
@@ -77,6 +83,8 @@ models:
 密码使用引号括起，特殊字符无需 URL 编码。文件中的相对路径以配置文件所在目录为基准。
 
 API 和后台任务共用该文件，修改后重启后端。既有 `PDS_*` 环境变量优先于对应文件配置。`application.yml` 包含本机连接信息，已被 Git 忽略。
+
+登录会话默认允许闲置 4 小时，最长有效期为登录后 24 小时。`PDS_IDLE_MINUTES` 和 `PDS_ABSOLUTE_HOURS` 可分别覆盖对应配置。
 
 ## 导入数据库和迁移影像
 

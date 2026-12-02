@@ -28,8 +28,10 @@ def map_heatmap(pet, pet_wg, mri, mri_wg, mri_to_pet):
     # MRI->PET is the pull transform: for every MRI voxel, sample its PET point.
     # Normalize by interpolated support so bright pixels outside the PET mask
     # never bleed into the gland and padding zeros do not darken the boundary.
-    masked = np.zeros(pixels.shape, dtype=np.float64)
-    np.copyto(masked, pixels, where=valid, casting='unsafe')
+    # Keep the source storage type; ITK evaluates linear interpolation in
+    # floating point and writes double-precision results below.
+    masked = np.zeros_like(pixels)
+    np.copyto(masked, pixels, where=valid)
     source = sitk.GetImageFromArray(masked)
     del masked
     source.CopyInformation(pet)
@@ -62,13 +64,14 @@ def map_heatmap(pet, pet_wg, mri, mri_wg, mri_to_pet):
     empty = bool(np.max(samples) <= 0)
     levels = [0., 1.] if empty else [min(0., float(np.min(samples))), float(np.max(samples))]
     # One range for the entire volume, derived from original PET values.
-    peak_by_slice = np.max(np.where(support, values, -np.inf), axis=(1, 2))
+    peak_by_slice = np.max(values, where=support, initial=-np.inf, axis=(1, 2))
+    mapped_count = int(support.sum())
     default_slice = int(np.argmax(peak_by_slice)) if not empty else int(np.argmax(support.sum(axis=(1, 2))))
     total = int(target_mask.sum())
     return image, support_image, {
         'heatmap_range': levels, 'default_slice': default_slice, 'empty_signal': empty,
-        'mask_voxel_count': total, 'mapped_mask_voxel_count': int(support.sum()),
-        'coverage_fraction': float(support.sum() / total),
+        'mask_voxel_count': total, 'mapped_mask_voxel_count': mapped_count,
+        'coverage_fraction': float(mapped_count / total),
         'display_interpolation': 'masked-linear', 'intensity_label': '源 PET 摄取值',
     }
 
