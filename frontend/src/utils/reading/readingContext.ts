@@ -2,10 +2,11 @@ import type { MaskSaveResult, ReadingSource } from '../../api/reading'
 
 export function usesServerPlanes(source: ReadingSource): boolean {
   const image = source.image
-  // CT and PET are read repeatedly during one session. Stage them once so
-  // scrolling is independent of network latency.
-  return source.stage === 'original' && source.kind !== 'ct' && source.kind !== 'pet'
-    && !source.editable && image.streamable === true && !!image.url && !image.file && !image.dicomFiles?.length
+  // Original remote images must open from a header and the selected plane,
+  // including large CT/PET studies. Preparing a whole volume before the first
+  // slice delays opening and competes with importing for browser resources.
+  return source.stage === 'original' && !source.editable
+    && image.streamable === true && !!image.url && !image.file && !image.dicomFiles?.length
 }
 
 export type ReadingEntryMode = 'local' | 'view' | 'review' | 'history'

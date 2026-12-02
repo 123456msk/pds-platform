@@ -22,6 +22,7 @@ _volume_locks = [threading.Lock() for _ in range(32)]
 _active = {}
 MAX_CACHE_BYTES = 4 * 1024 ** 3
 MAX_RESPONSE_BYTES = 64 * 1024 ** 2
+PLANE_READ_BUFFER_BYTES = 1024 ** 2
 
 
 @contextmanager
@@ -96,6 +97,33 @@ def _header(path: Path, revision: str):
     return prefix, image.shape, proxy.offset, proxy.dtype, proxy.order
 
 
+def _sagittal_plane(raw: Path, offset, shape, dtype, index, frame, strides):
+    # A sagittal memmap touches almost every page of an F-order volume, even
+    # though the returned plane is small. Read bounded row blocks instead so a
+    # float64 PET volume cannot temporarily fill the API process working set.
+    nx, ny, nz = shape[:3]
+    sy, sz = strides[1:]
+    row_bytes = nx * dtype.itemsize
+    rows_per_chunk = max(1, PLANE_READ_BUFFER_BYTES // row_bytes)
+    plane = np.empty(((ny + sy - 1) // sy, (nz + sz - 1) // sz), dtype=dtype, order='F')
+    with raw.open('rb') as stream:
+        for iz, z in enumerate(range(0, nz, sz)):
+            for base in range(0, ny, rows_per_chunk):
+                first_y = ((base + sy - 1) // sy) * sy
+                end_y = min(ny, base + rows_per_chunk)
+                if first_y >= end_y:
+                    continue
+                count = (end_y - 1 - first_y) // sy + 1
+                rows = (count - 1) * sy + 1
+                stream.seek(offset + ((frame * nz + z) * ny + first_y) * row_bytes)
+                block = stream.read(rows * row_bytes)
+                if len(block) != rows * row_bytes:
+                    raise HTTPException(422, '影像切片数据不完整')
+                values = np.frombuffer(block, dtype=dtype).reshape((nx, rows), order='F')
+                plane[first_y // sy:first_y // sy + count, iz] = values[index, ::sy]
+    return plane.tobytes(order='F')
+
+
 def slice_response(path: Path, request: Request) -> Response | None:
     mode = request.query_params.get('reading')
     if mode is None:
@@ -155,6 +183,8 @@ def slice_response(path: Path, request: Request) -> Response | None:
                     payload = stream.read(plane_size)
                 if len(payload) != plane_size:
                     raise HTTPException(422, '影像切片数据不完整')
+            elif mode == 'plane' and order == 'F' and axis == 0:
+                payload = _sagittal_plane(raw, offset, shape, dtype, index, frame, strides)
             else:
                 mapped = np.memmap(raw, dtype=dtype, mode='r', offset=offset, shape=shape, order=order)
                 selection = [slice(None, None, step) for step in strides]

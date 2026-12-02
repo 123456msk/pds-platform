@@ -33,12 +33,17 @@ export function isImportActive(task: ImagingImportTask) {
 export const useImagingImportsStore = defineStore('imagingImports', () => {
   const tasks = ref<ImagingImportTask[]>([])
   const revision = ref(0)
+  const examinationRevisions = ref<Record<number, number>>({})
   const summaries = ref<Record<number, ImagingSummary>>({})
   const activeTasks = computed(() => tasks.value.filter(isImportActive))
   const timers = new Map<string, ReturnType<typeof setTimeout>>()
   let generation = 0
   let sequence = 0
   const current = (task: ImagingImportTask) => tasks.value.some(item => item === task)
+  function changed(examinationId: number) {
+    examinationRevisions.value[examinationId] = (examinationRevisions.value[examinationId] || 0) + 1
+    revision.value++
+  }
 
   function clearTimer(id: string) {
     const timer = timers.get(id)
@@ -57,6 +62,7 @@ export const useImagingImportsStore = defineStore('imagingImports', () => {
     for (const id of timers.keys()) clearTimer(id)
     tasks.value = []
     summaries.value = {}
+    examinationRevisions.value = {}
   }
   function acknowledge(ids: string[]) {
     // Clear previews only after a fresh server summary has replaced them.
@@ -76,7 +82,7 @@ export const useImagingImportsStore = defineStore('imagingImports', () => {
       clearTimer(task.id)
       task.stage = job.status
       task.error = job.error || (job.status === 'failed' ? '影像处理失败，请查看序列列表' : '')
-      revision.value++
+      changed(task.examinationId)
       if (task.stage === 'ready') ElMessage.success(`影像导入完成：${job.parsed_files} 个序列`)
       else ElMessage.warning(task.error)
     } else {
@@ -92,7 +98,7 @@ export const useImagingImportsStore = defineStore('imagingImports', () => {
       if (!job) {
         task.stage = 'failed'
         task.error = '导入任务已不存在，请刷新检查记录核对'
-        revision.value++
+        changed(task.examinationId)
         return
       }
       acceptJob(task, job)
@@ -117,7 +123,7 @@ export const useImagingImportsStore = defineStore('imagingImports', () => {
       if (result.status === 'ready') {
         task.stage = 'ready'
         task.parsedCount = result.series.length
-        revision.value++
+        changed(task.examinationId)
         ElMessage.success(`影像导入完成：${task.parsedCount} 个序列`)
       } else {
         task.stage = 'queued'
@@ -127,7 +133,7 @@ export const useImagingImportsStore = defineStore('imagingImports', () => {
       if (!current(task)) return
       task.stage = 'failed'
       task.error = `${(error as Error).message}；请刷新检查核对导入结果后再重试`
-      revision.value++
+      changed(task.examinationId)
       ElMessage.error(task.error)
     }
   }
@@ -181,5 +187,5 @@ export const useImagingImportsStore = defineStore('imagingImports', () => {
       event.returnValue = ''
     }
   })
-  return { tasks, activeTasks, revision, summaries, start, resume, dismiss, reset, acknowledge }
+  return { tasks, activeTasks, revision, examinationRevisions, summaries, start, resume, dismiss, reset, acknowledge }
 })

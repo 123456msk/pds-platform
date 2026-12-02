@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { CircleCheck, Delete, Plus, Upload, View, Right, Warning } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { patientsApi } from '../api/patients'
 import { imagingApi } from '../api/imaging'
+import { ApiError } from '../api/client'
 import WorkflowHeader from '../components/WorkflowHeader.vue'
 import { workflowApi, canEnterAnalysis, isOneClickActive, type Workflow } from '../api/workflow'
 import ImagingImportDialog from '../components/ImagingImportDialog.vue'
@@ -112,6 +113,7 @@ const exam = ref<ExaminationRecord | null>(null)
 const summary = ref<ImagingSummary | null>(null)
 const loading = ref(false)
 const error = ref('')
+const refreshError = ref('')
 const showReview = ref(false)
 const series = ref<ImagingSeriesRecord[]>([])
 
@@ -173,34 +175,60 @@ async function clearModality(modality: Modality) {
 }
 
 let loadVersion = 0
+let disposed = false
+let refreshTimer: ReturnType<typeof setTimeout> | undefined
 async function load(quiet = false) {
   const version = ++loadVersion
+  const eid = examinationId.value
+  const patientId = Number(route.params.patientId)
+  const isCurrent = () => !disposed && version === loadVersion && eid === examinationId.value
   if (!quiet) loading.value = true
-  error.value = ''
+  if (!quiet) error.value = ''
+  refreshError.value = ''
   const terminalIds = examTasks.value.filter(task => ['ready', 'failed'].includes(task.stage)).map(task => task.id)
+  // Import completion can coincide with a brief service outage. Retry only the
+  // failed read; never resubmit an upload or discard a previously loaded page.
+  async function read<T>(operation: () => Promise<T>): Promise<T> {
+    for (let attempt = 0; ; attempt++) {
+      try { return await operation() }
+      catch (e) {
+        const temporary = e instanceof ApiError && (e.status === 0 || e.status === 408 || e.status === 429 || e.status >= 500)
+        if (!temporary || attempt >= 2 || !isCurrent()) throw e
+        await new Promise(resolve => setTimeout(resolve, (attempt + 1) * 600))
+        if (!isCurrent()) throw e
+      }
+    }
+  }
   try {
-    const patientId = Number(route.params.patientId)
-    // 只加载轻量汇总（summary），序列明细按需加载，保证打开详情秒开
+    // The patient and examination do not change when an import completes.
+    // Background refreshes only read the image summary and optional details.
     const [profile, record, sum, detail] = await Promise.all([
-      patientsApi.detail(patientId),
-      patientsApi.examination(patientId, examinationId.value),
-      imagingApi.summary(examinationId.value),
-      showReview.value ? imagingApi.series(examinationId.value) : Promise.resolve({ items: [] as ImagingSeriesRecord[] }),
+      quiet && patient.value?.id === patientId ? Promise.resolve(patient.value) : read(() => patientsApi.detail(patientId)),
+      quiet && exam.value?.id === eid ? Promise.resolve(exam.value) : read(() => patientsApi.examination(patientId, eid)),
+      read(() => imagingApi.summary(eid)),
+      showReview.value ? read(() => imagingApi.series(eid)) : Promise.resolve({ items: [] as ImagingSeriesRecord[] }),
     ])
-    if (version !== loadVersion) return
+    if (!isCurrent()) return
     patient.value = profile
     exam.value = record
+    error.value = ''
     // Keep the pre-import snapshot until all local previews can be replaced.
     // A server job may commit before its next poll, so merging a fresh summary
     // into those previews would count the same upload twice.
-    if (activeImports.value.some(task => task.local.series.length > 0) && imports.summaries[examinationId.value]) summary.value = imports.summaries[examinationId.value]
+    if (activeImports.value.some(task => task.local.series.length > 0) && imports.summaries[eid]) summary.value = imports.summaries[eid]
     else {
       summary.value = sum
-      imports.summaries[examinationId.value] = sum
+      imports.summaries[eid] = sum
       imports.acknowledge(terminalIds)
     }
     series.value = detail.items
-  } catch (e) { if (version === loadVersion) { error.value = (e as Error).message; if (!quiet) exam.value = null } } finally { if (version === loadVersion) loading.value = false }
+  } catch (e) {
+    if (isCurrent()) {
+      const unavailable = e instanceof ApiError && [401, 403, 404].includes(e.status)
+      if (exam.value?.id === eid && !unavailable) refreshError.value = '影像信息暂未刷新：' + (e as Error).message
+      else { error.value = (e as Error).message; exam.value = null }
+    }
+  } finally { if (isCurrent()) loading.value = false }
 }
 
 function resumeImports() { void imports.resume(Number(route.params.patientId), examinationId.value) }
@@ -210,15 +238,31 @@ watch(() => route.fullPath, () => {
   showReview.value = false
   reviewIssues.value = {}
   importVisible.value = false
+  workflowState.value = undefined
+  patient.value = null
+  exam.value = null
+  summary.value = null
+  refreshError.value = ''
   void load()
   resumeImports()
 })
-watch(() => imports.revision, () => { void load(true) })
+watch(() => imports.examinationRevisions[examinationId.value], () => {
+  if (refreshTimer) clearTimeout(refreshTimer)
+  // Several modalities can finish together; update the page once per batch.
+  refreshTimer = setTimeout(() => { void load(true) }, 150)
+})
+onBeforeUnmount(() => {
+  disposed = true
+  loadVersion++
+  previewRequest++
+  if (refreshTimer) clearTimeout(refreshTimer)
+})
 async function toggleReview() { showReview.value = !showReview.value; if (showReview.value) await load(true) }
 </script>
 
 <template>
   <ElAlert v-if="error" :title="error" type="error" show-icon :closable="false" class="page-alert"><template #default><ElButton link type="primary" @click="load()">重新加载</ElButton></template></ElAlert>
+  <ElAlert v-if="refreshError" :title="refreshError" type="warning" show-icon :closable="false" class="page-alert"><template #default><ElButton link type="primary" @click="load(true)">刷新影像信息</ElButton></template></ElAlert>
   <ElSkeleton v-if="loading" :rows="8" animated class="content-panel skeleton-panel" />
 
   <template v-else-if="exam">

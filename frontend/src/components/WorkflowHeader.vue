@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref,onMounted,onBeforeUnmount,computed } from 'vue'
+import { ref,onMounted,onBeforeUnmount,computed,watch } from 'vue'
 import { useRoute,useRouter } from 'vue-router'
 import { workflowApi,canEnterAnalysis,isOneClickActive,type Workflow } from '../api/workflow'
 import { useImagingImportsStore } from '../stores/imagingImports'
@@ -24,6 +24,7 @@ const cards = computed(() => steps.map(step => {
   return { ...step, status, disabled, done: status.startsWith('已') }
 }))
 let timer:ReturnType<typeof setTimeout>|undefined,stopped=false
+let importTimer:ReturnType<typeof setTimeout>|undefined
 let refreshGeneration=0
 async function refresh(force=true){
   const generation=++refreshGeneration
@@ -56,7 +57,11 @@ async function poll(){
 }
 function backToPatient(){void router.push(`/patients/${route.params.patientId}`).catch(()=>ElMessage.error('页面切换失败，请重试'))}
 function backToCases(){void router.push('/patients').catch(()=>ElMessage.error('页面切换失败，请重试'))}
-onMounted(()=>{if(state.value)emit('loaded',state.value);void poll()});onBeforeUnmount(()=>{stopped=true;if(timer)clearTimeout(timer)})
+watch(()=>imports.examinationRevisions[eid],()=>{
+  if(importTimer)clearTimeout(importTimer)
+  importTimer=setTimeout(()=>{if(!stopped)void refresh()},150)
+})
+onMounted(()=>{if(state.value)emit('loaded',state.value);void poll()});onBeforeUnmount(()=>{stopped=true;refreshGeneration++;if(timer)clearTimeout(timer);if(importTimer)clearTimeout(importTimer)})
 defineExpose({refresh})
 </script>
 <template>
