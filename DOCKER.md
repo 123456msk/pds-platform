@@ -10,22 +10,22 @@
 
 ### Ubuntu 24.04
 
-已有可用 Docker Engine 和 Compose 插件时，直接执行本节末尾的验证命令。新机安装如下。
+宿主机准备 **Docker（含 Compose 和 Buildx）、Git、Git LFS** 即可。Python、Node.js、MySQL 和 Redis 由容器提供。已有可用 Docker 时，保留原安装，直接执行本节末尾的验证命令。
+
+全新 Ubuntu 24.04 可直接使用 Ubuntu 软件源安装：
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y ca-certificates curl git git-lfs openssl rsync
-sudo install -m 0755 -d /etc/apt/keyrings
-sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
-sudo chmod a+r /etc/apt/keyrings/docker.asc
-. /etc/os-release
-printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu %s stable\n' "$(dpkg --print-architecture)" "${UBUNTU_CODENAME:-$VERSION_CODENAME}" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
-sudo apt-get update
-sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+sudo apt-get install -y docker.io docker-buildx docker-compose-v2 git git-lfs
 sudo systemctl enable --now docker
+git lfs install
 ```
 
-以下命令需要部署账户可以访问 Docker。若出现 `permission denied`，由管理员授权该账户，随后重新登录终端，或在本指南的 Docker 命令前统一使用 `sudo`。 [Docker Engine 的 Ubuntu 安装说明](https://docs.docker.com/engine/install/ubuntu/) · [Compose 插件安装说明](https://docs.docker.com/compose/install/linux/)
+`docker-buildx` 用于构建项目镜像，`docker-compose-v2` 提供后续使用的 `docker compose` 命令。使用这组 Ubuntu 软件包时，无需手工配置 Docker 官方密钥和软件源。精简系统若提示找不到这些包，先确认已启用 Ubuntu 的 `universe` 软件源。[Ubuntu Docker 软件包](https://packages.ubuntu.com/search?arch=amd64&keywords=docker&searchon=names&suite=noble-updates)
+
+已经通过 Docker 官方源安装 `docker-ce` 的机器继续使用现有版本，不要再混装 `docker.io`。需要安装官方版时，按 [Docker 官方 Ubuntu 安装说明](https://docs.docker.com/engine/install/ubuntu/) 操作。
+
+以下命令需要部署账户可以访问 Docker。若出现 `permission denied`，由管理员授权该账户，随后重新登录终端，或在本指南的 Docker 命令前统一使用 `sudo`。
 
 ### Windows 11
 
@@ -34,8 +34,11 @@ sudo systemctl enable --now docker
 ### 验证安装
 
 ```text
+git --version
+git lfs version
 docker version
 docker compose version
+docker buildx version
 docker info --format '{{.OSType}}/{{.Architecture}}'
 ```
 
@@ -98,7 +101,7 @@ Copy-Item deploy/docker/env.example .env
 New-Item -ItemType Directory -Force .runtime/docker/imaging | Out-Null
 ```
 
-编辑根目录的 `.env`，先填写两个独立的数据库密码。建议使用各 32 字符以上的随机十六进制值，以便安全放进数据库连接串。Ubuntu 可分别运行两次 `openssl rand -hex 24`。Windows PowerShell 可用下面的命令生成，复制输出，再执行一次生成另一组。
+编辑根目录的 `.env`，先填写两个独立的数据库密码。建议使用各 32 字符以上的随机十六进制值，以便安全放进数据库连接串。Ubuntu 可分别运行两次 `openssl rand -hex 24`；若提示未找到 `openssl`，先执行 `sudo apt-get install -y openssl`。Windows PowerShell 可用下面的命令生成，复制输出，再执行一次生成另一组。
 
 ```powershell
 [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(24))
@@ -129,7 +132,8 @@ Ubuntu 上先确认宿主机的 `nvidia-smi` 能看到显卡，再用下面的�
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y gnupg
+sudo apt-get install -y ca-certificates curl gnupg
+sudo install -m 0755 -d /etc/apt/keyrings
 curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey | sudo gpg --dearmor -o /etc/apt/keyrings/nvidia-container-toolkit.gpg
 printf '%s\n' 'deb [signed-by=/etc/apt/keyrings/nvidia-container-toolkit.gpg] https://nvidia.github.io/libnvidia-container/stable/deb/$(ARCH) /' | sudo tee /etc/apt/sources.list.d/nvidia-container-toolkit.list > /dev/null
 sudo apt-get update
@@ -217,6 +221,7 @@ docker compose exec -T db rm /tmp/pds-age.sql
 
 ```bash
 # Ubuntu / WSL。-H 保留硬链接，源目录结尾的 / 表示复制目录内容
+sudo apt-get install -y rsync
 rsync -aH /path/to/backup/imaging/ .runtime/docker/imaging/
 ```
 
@@ -253,7 +258,7 @@ docker compose logs --tail=80 api imaging analysis
 
 预期 `db`、`redis` 和 `api` 为 `healthy`，`web`、`imaging` 和 `analysis` 为运行状态。
 
-1. **验证 API 和 Web。** Ubuntu 执行 `curl -fsS http://127.0.0.1:8080/api/health`，Windows 执行 `Invoke-RestMethod http://127.0.0.1:8080/api/health`。应得到 `status=ok`。浏览器打开 [本机登录页](http://127.0.0.1:8080/login)。使用临时密码时，按页面提示先修改密码，再刷新「病例中心」确认路由可用。
+1. **验证 API 和 Web。** Ubuntu 执行 `curl -fsS http://127.0.0.1:8080/api/health`（若未安装 curl，先执行 `sudo apt-get install -y curl`），Windows 执行 `Invoke-RestMethod http://127.0.0.1:8080/api/health`。应得到 `status=ok`。浏览器打开 [本机登录页](http://127.0.0.1:8080/login)。使用临时密码时，按页面提示先修改密码，再刷新「病例中心」确认路由可用。
 2. **验证两个 Worker。** 执行下方的 Celery 命令。预期分别看到 `imaging@...` 和 `analysis@...` 返回 `pong`。刚启动时等数秒再查一次。
 3. **验证中文 PDF 与影像目录。** 执行下方的 Python 命令。预期输出 `ReportChinese` 并成功在挂载目录创建、删除临时测试文件。这一步检查容器中的实际字体和写权限。
 4. **验证导入和阅片。** 新建测试患者及检查，用合成或获准用于测试的影像导入 MRI、CT、PET。等待转换完成，核查序列，点击「查看」并翻层。恢复旧病例时，再抽查一个已有病例能打开原图和结果。
