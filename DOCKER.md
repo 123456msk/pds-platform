@@ -55,7 +55,7 @@ cd pds-platform
 git lfs pull
 ```
 
-项目根目录应有 `compose.yaml`、`deploy/docker/`、`backend/`、`frontend/`。如果克隆后缺少部署文件，切换至含本指南的交付分支或提交，随后再次执行 `git lfs pull`。完整 AI 部署需要模型目录中的下列文件。两个 MRI 检查点和 PET 模型由 Git LFS 管理。CT Dataset701 从交接包的 `assets/nnunet/Dataset701_ProstateCT` 复制。
+项目根目录应有 `compose.yaml`、`deploy/docker/`、`backend/`、`frontend/`。如果克隆后缺少部署文件，切换至含本指南的交付分支或提交，随后再次执行 `git lfs pull`。完整 AI 部署需要模型目录中的下列文件。两个 MRI 检查点、CT Dataset701 检查点和 PET 预测模型都由 Git LFS 管理，配套的 `dataset.json`、`plans.json` 和 `radiomics_params.yaml` 随源码下载。
 
 ```text
 backend/artifacts/models/
@@ -348,6 +348,23 @@ docker compose build api web
 docker compose up -d --wait
 ```
 
+### 从 GitHub 更新模型权重
+
+在当前部署的项目根目录执行。先等待导入和分析任务全部完成，再更新；停止业务容器期间网页暂不可用。以下步骤适用于 `.env` 的 `PDS_MODELS_DIR` 使用默认仓库模型目录的部署。
+
+```bash
+docker compose stop web api imaging analysis
+git pull --ff-only origin main
+git lfs pull origin main
+git lfs fsck
+docker compose up -d --wait
+docker compose ps
+```
+
+每条命令成功后再执行下一条；若 Git 提示本地有修改或 LFS 下载失败，先解决报错，不要继续启动分析。MySQL 和 Redis 在此过程中继续运行。权重以只读目录挂载到 `/models`，仅替换权重时无需重建镜像；重新启动分析 Worker 后，常驻模型进程会从更新后的文件加载权重。若此次拉取还包含应用代码或依赖的变化，在 `docker compose up -d --wait` 前先执行 `docker compose build api web`。
+
+如果 `PDS_MODELS_DIR` 指向自定义目录，`git lfs pull` 只更新仓库中的模型，须将上面第 2 节列出的模型及配套配置同步到自定义目录，再启动服务；也可把 `.env` 改回 `PDS_MODELS_DIR=./backend/artifacts/models` 后重新创建容器。更新模型会影响之后生成的分析，已有病例的结果需要重新执行分析才会更新。
+
 ### 导出数据库并备份影像
 
 确认所有导入和分析任务结束。临时停止业务入口和 Worker，让数据库与影像备份保持一致。
@@ -374,6 +391,6 @@ docker compose exec -T db rm /tmp/pds-backup.sql
 | 导入或分析长时间显示排队                              | 执行 Celery ping，分别查 `imaging` 或 `analysis` 的日志，确认 MySQL 和 Redis 健康                                               |
 | 上传返回 413 或大文件传到一半停住                     | 检查外层和容器 Nginx 的请求体上限与超时，应用默认单批 20 GiB。若出现磁盘空间不足，检查 Docker 数据盘和影像盘的可用空间              |
 | 报“存储卷不存在”或已有影像打不开                    | 核对 `volumes.json` 中的容器路径、卷 ID 和原有相对目录，以及容器是否能读写影像根                                                  |
-| 量化分析缺模型，或报 checkpoint 损坏                  | 核对第 2 步精确路径，执行 `git lfs pull`，检查 CT 是否取自交接包。改模型目录后重新创建容器                                        |
+| 量化分析缺模型，或报 checkpoint 损坏                  | 核对第 2 步精确路径，执行 `git lfs pull` 和 `git lfs fsck`。检查模型实际大小及 `PDS_MODELS_DIR`；更换权重后重启分析 Worker，改模型挂载路径后重新创建容器                                        |
 | 预期 GPU 但显示 CPU                                   | 检查宿主机 `nvidia-smi`、GPU 覆盖配置与 `PDS_TORCH_FLAVOR=cu126`，用第 6 步的容器命令核对                                       |
 | 只导入 CT/PET 两个 NIfTI，一键分析提示空间关系待核验  | 完整流程使用同次检查且具备共同坐标关系的 PET/CT DICOM。风险评估还要求对应的 PET 原始存储强度                                        |
